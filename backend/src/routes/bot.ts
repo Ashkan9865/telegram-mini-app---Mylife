@@ -1,0 +1,125 @@
+import type { Env } from "../types";
+import { isAllowedTelegramUser, verifyWebhookSecret } from "../lib/auth";
+import { escapeHtml, sendTelegramDocument, sendTelegramMessage } from "../lib/telegram";
+import { toLocalDate } from "../lib/time";
+import { getTodaySummary } from "../routes/analytics";
+import { generateTradesCsv } from "../routes/trading";
+import { runAiAnalysis } from "../services/ai";
+import { runFullBackup } from "../services/backup";
+
+interface TelegramUpdate {
+  message?: {
+    chat?: { id?: number };
+    from?: { id?: number };
+    text?: string;
+  };
+}
+
+export async function handleBotWebhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  // Verify Telegram webhook secret token
+  if (!verifyWebhookSecret(request, env)) {
+    return new Response("Forbidden", { status: 403 });
+  }
+
+  let update: TelegramUpdate;
+  try {
+    update = (await request.json()) as TelegramUpdate;
+  } catch {
+    return new Response("Bad Request", { status: 400 });
+  }
+
+  const msg = update.message;
+  const fromId = msg?.from?.id;
+  const chatId = msg?.chat?.id;
+  const text = msg?.text?.trim() ?? "";
+
+  if (!msg || !chatId || !text) {
+    return new Response("ok");
+  }
+
+  // Strictly single-user allowlist
+  if (!isAllowedTelegramUser(fromId, env)) {
+    console.warn("Unauthorized bot access attempt from user:", fromId);
+    return new Response("ok");
+  }
+
+  const tz = env.TIMEZONE || "Asia/Tehran";
+  const command = text.split(/\s+/)[0]?.toLowerCase() ?? "";
+
+  if (command === "/start" || command === "/help") {
+    await sendTelegramMessage(
+      env.BOT_TOKEN,
+      chatId,
+      "سلام! به <b>مرکز کنترل زندگی و ترید</b> خوش اومدی.\n\n" +
+        "از دکمه Menu پایین برای باز کردن مینی‌اپ استفاده کن.\n\n" +
+        "دستورات سریع:\n" +
+        "/status — خلاصه امروز\n" +
+        "/backup — اجرای دستی بکاپ CSV + AI Digest\n" +
+        "/ai — تحلیل هوشمند ۱۴ روز اخیر با Gemini\n" +
+        "/export_personal — دریافت CSV کامل تریدها (با احساسات)\n" +
+        "/export_trade — دریافت CSV تمیز تریدها (مناسب کارفرما)"
+    );
+  } else if (command === "/ai") {
+    await sendTelegramMessage(env.BOT_TOKEN, chatId, "🧠 در حال تحلیل الگوهای ۱۴ روز اخیر...");
+    ctx.waitUntil(
+      runAiAnalysis(env, 14, "overview", tz)
+        .then(async ({ report }) => {
+          const actionsText = report.action_plan
+            .slice(0, 3)
+            .map((a) => `• <b>${escapeHtml(a.title)}</b>: ${escapeHtml(a.reason)}`)
+            .join("\n");
+          await sendTelegramMessage(
+            env.BOT_TOKEN,
+            chatId,
+            `🧠 <b>${escapeHtml(report.headline)}</b>\n\n${escapeHtml(report.summary_fa)}` +
+              (actionsText ? `\n\n<b>اقدام‌های پیشنهادی:</b>\n${actionsText}` : "") +
+              (report.confidence_note ? `\n\n<i>${escapeHtml(report.confidence_note)}</i>` : "")
+          );
+        })
+        .catch(async (err) => {
+          await sendTelegramMessage(
+            env.BOT_TOKEN,
+            chatId,
+            `❌ خطا در تحلیل AI: ${escapeHtml(err instanceof Error ? err.message : String(err))}`
+          );
+        })
+    );
+  } else if (command === "/status") {
+    const s = await getTodaySummary(env, tz);
+    await sendTelegramMessage(
+      env.BOT_TOKEN,
+      chatId,
+      `📊 <b>خلاصه امروز (${s.today})</b>\n` +
+        `تسک‌ها: ${s.tasks.done}/${s.tasks.total} (مهم باقی‌مانده: ${s.tasks.high_pending})\n` +
+        `تریدهای امروز: ${s.trades_today.total} | PnL: <code>${s.trades_today.net_pnl_usdt} USDT</code> | باز: ${s.trades_today.open_count}\n` +
+        `جلسه تمرین فعال: ${s.active_workout ? "بله 🏋️" : "خیر"}`
+    );
+  } else if (command === "/backup") {
+    await sendTelegramMessage(env.BOT_TOKEN, chatId, "⏳ در حال تهیه بکاپ CSV و ارسال...");
+    ctx.waitUntil(runFullBackup(env, "bot", true));
+  } else if (command === "/export_personal") {
+    const csv = await generateTradesCsv(env, "personal");
+    const date = toLocalDate(new Date(), tz);
+    await sendTelegramDocument(
+      env.BOT_TOKEN,
+      chatId,
+      `trades_personal_${date}.csv`,
+      csv,
+      "text/csv;charset=utf-8",
+      "خروجی کامل تریدها (شامل احساسات و یادداشت‌های شخصی)"
+    );
+  } else if (command === "/export_trade") {
+    const csv = await generateTradesCsv(env, "external");
+    const date = toLocalDate(new Date(), tz);
+    await sendTelegramDocument(
+      env.BOT_TOKEN,
+      chatId,
+      `trades_clean_${date}.csv`,
+      csv,
+      "text/csv;charset=utf-8",
+      "خروجی تمیز عملکرد تریدها (بدون داده‌های شخصی/احساسی)"
+    );
+  }
+
+  return new Response("ok");
+}

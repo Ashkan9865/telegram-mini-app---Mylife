@@ -1,0 +1,208 @@
+export type TabId = "today" | "checkin" | "gym" | "trading" | "finance" | "analytics";
+
+export type TaskPriority = "low" | "medium" | "high" | "critical";
+export type TaskCategory = "trading" | "health" | "work" | "finance" | "learning" | "personal";
+export type TaskRecurrence = "none" | "daily" | "weekdays" | "weekly";
+
+export interface DailyTask {
+  id: number;
+  local_date: string;
+  title: string;
+  category: TaskCategory;
+  priority: TaskPriority;
+  is_done: number;
+  done_at: string | null;
+  due_time: string | null;
+  recurrence: TaskRecurrence;
+  estimated_minutes: number | null;
+  note: string;
+}
+
+export interface SleepLog {
+  id: number;
+  pair_id: string;
+  type: "pre_sleep" | "post_sleep";
+  timestamp: string;
+  local_date: string;
+  energy_level: number | null;
+  stress_level: number | null;
+  quality_score: number | null;
+  duration_minutes: number | null;
+  wake_count: number | null;
+  caffeine_before: boolean;
+  screen_before: boolean;
+  mood_tags: string[];
+  note: string;
+}
+
+export interface MealLog {
+  id: number;
+  pair_id: string;
+  type: "pre_meal" | "post_meal";
+  timestamp: string;
+  local_date: string;
+  meal_slot: "breakfast" | "lunch" | "dinner" | "snack" | "pre_workout" | "post_workout" | "other";
+  meal_name: string;
+  hunger_level: number | null;
+  fullness_level: number | null;
+  energy_level: number | null;
+  quality_score: number | null;
+  protein_g: number | null;
+  carbs_g: number | null;
+  fats_g: number | null;
+  note: string;
+}
+
+export interface WorkoutExercise {
+  id: number;
+  session_id: number;
+  exercise_name: string;
+  sets: number;
+  reps: number;
+  weight: number;
+  weight_unit: "kg" | "lb";
+  rpe: number | null;
+  note: string;
+}
+
+export interface WorkoutSession {
+  id: number;
+  local_date: string;
+  check_in_time: string;
+  check_out_time: string | null;
+  workout_type: string;
+  pre_energy: number | null;
+  pre_mood: string;
+  pre_stress: number | null;
+  post_energy: number | null;
+  post_pump: number | null;
+  post_soreness: number | null;
+  post_mood: string;
+  note: string;
+  exercise_count?: number;
+  total_volume?: number;
+}
+
+export interface TradingVariable {
+  id: number;
+  kind: string;
+  value: string;
+  label: string;
+  meta: Record<string, unknown>;
+}
+
+export interface TradeExit {
+  id: number;
+  trade_id: number;
+  exit_at: string;
+  exit_price: number;
+  pct_of_margin_closed: number;
+  exit_type: "TP" | "SL" | "BE" | "MANUAL" | "LIQ";
+  exit_fee_rate_pct: number;
+  tracking: string;
+  gross_pnl_usdt: number;
+  fees_usdt: number;
+  net_pnl_usdt: number;
+  actual_rr: number | null;
+  note: string;
+}
+
+export interface TradeCheckin {
+  id: number;
+  trade_id: number;
+  phase: "pre_trade" | "in_trade" | "post_trade";
+  timestamp: string;
+  primary_emotion: string;
+  emotion_tags: string[];
+  energy_level: number | null;
+  stress_level: number | null;
+  confidence_level: number | null;
+  focus_level: number | null;
+  fomo_urge: number | null;
+  rule_adherence: number | null;
+  followed_checklist: boolean | null;
+  followed_plan: boolean | null;
+  body_state_note: string;
+  trigger_note: string;
+  self_talk: string;
+  mistake_tags: string[];
+  lesson_learned: string;
+}
+
+export interface Trade {
+  id: number;
+  trade_number: number | null;
+  tag: string;
+  ps_tag: string;
+  exchange: string;
+  market_type: "crypto" | "commodity" | "forex" | "stock" | "index" | "other";
+  symbol: string;
+  strategy: string;
+  side: "LONG" | "SHORT";
+  order_type: "Market" | "Limit" | "Stop";
+  timeframe: string;
+  entry_at: string;
+  entry_local_date: string;
+  entry_price: number;
+  margin_usdt: number;
+  leverage: number;
+  order_value_usdt: number;
+  qty: number;
+  entry_fee_rate_pct: number;
+  stop_loss_price: number | null;
+  take_profit_price: number | null;
+  entry_screenshot_url: string;
+  checklist: Record<string, boolean>;
+  checklist_score: number;
+  position_to_acc_pct: number | null;
+  planned_sl_pct: number | null;
+  risk_amount_usdt: number | null;
+  acc_risked_pct: number | null;
+  planned_rr: number | null;
+  status: "open" | "partial" | "closed";
+  closed_pct: number;
+  avg_exit_price: number | null;
+  total_gross_pnl_usdt: number;
+  total_fees_usdt: number;
+  total_net_pnl_usdt: number;
+  actual_rr: number | null;
+  trade_gain_pct: number | null;
+  duration_minutes: number | null;
+  outcome: "open" | "win" | "loss" | "breakeven";
+  primary_tracking: string;
+  rating: number | null;
+  mistake_tags: string[];
+  memo: string;
+  lesson: string;
+  exits: TradeExit[];
+  checkins: TradeCheckin[];
+}
+
+export interface FinanceLog {
+  id: number;
+  timestamp: string;
+  local_date: string;
+  kind: "expense" | "income" | "saving";
+  currency: "IRT" | "USD" | "USDT";
+  category: string;
+  amount: number;
+  payment_method: string;
+  note: string;
+}
+
+export interface TodaySummary {
+  today: string;
+  tasks: { total: number; done: number; high_pending: number };
+  last_sleep: SleepLog | null;
+  last_meal: MealLog | null;
+  active_workout: { id: number; check_in_time: string; workout_type: string } | null;
+  finance_week: { currency: string; kind: string; total: number }[];
+  trades_today: { total: number; net_pnl_usdt: number; open_count: number };
+  last_backup: {
+    id: number;
+    started_at: string;
+    status: string;
+    gdrive_status: string;
+    error_message: string;
+  } | null;
+}

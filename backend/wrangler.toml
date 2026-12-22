@@ -1,0 +1,40 @@
+name = "life-tracker-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-19"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "life_tracker_db"
+database_id = "97acfacc-22ed-439b-a0f3-bae7467e9aab"
+
+# Optional secondary durable backup storage (Requires enabling R2 in Cloudflare Dashboard)
+# If you enable R2, create bucket: npx.cmd wrangler r2 bucket create life-tracker-backups
+# and then uncomment the lines below:
+# [[r2_buckets]]
+# binding = "BACKUP_BUCKET"
+# bucket_name = "life-tracker-backups"
+
+[triggers]
+# 23:00 Asia/Tehran (UTC+3:30, no DST) = 19:30 UTC
+crons = ["30 19 * * *"]
+
+[vars]
+# Replace with your deployed Cloudflare Pages origin after deploy (no trailing slash)
+ALLOWED_ORIGIN = "https://YOUR_PAGES_PROJECT.pages.dev"
+TIMEZONE = "Asia/Tehran"
+GEMINI_MODEL = "gemini-3.8-flash"
+# Secrets (DO NOT commit values here — set via `wrangler secret put`):
+# - BOT_TOKEN
+# - ALLOWED_TELEGRAM_USER_ID
+# - BOT_WEBHOOK_SECRET
+# - GDRIVE_WEBHOOK_URL
+# - GDRIVE_BACKUP_SECRET
+# - GEMINI_API_KEY (optional, reserved for future AI analysis phase)

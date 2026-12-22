@@ -1,0 +1,32 @@
+export interface Env {
+  DB: D1Database;
+  BACKUP_BUCKET?: R2Bucket;
+  ALLOWED_ORIGIN: string;
+  TIMEZONE?: string;
+  BOT_TOKEN: string;
+  ALLOWED_TELEGRAM_USER_ID: string;
+  BOT_WEBHOOK_SECRET: string;
+  GDRIVE_WEBHOOK_URL: string;
+  GDRIVE_BACKUP_SECRET: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+}
+
+export interface TelegramUser {
+  id: number;
+  first_name?: string;
+  last_name?: string;
+  username?: string;
+  language_code?: string;
+}
+
+export interface AuthContext {
+  user: TelegramUser;
+  authDate: number;
+}
+
+export type MarketType = "crypto" | "commodity" | "forex" | "stock" | "index" | "other";
+export type TradeSide = "LONG" | "SHORT";
+export type TradeExportMode = "personal" | "external";
+export type Currency = "IRT" | "USD" | "USDT";
+export type FinanceKind = "expense" | "income" | "saving";
