@@ -3,6 +3,7 @@ import { Moon, Utensils, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { formatDuration, formatTimeTehran } from "../lib/format";
 import { haptic } from "../lib/telegram";
+import { useFormDraft } from "../lib/draft";
 import type { MealLog, SleepLog } from "../types";
 import { ChipMultiSelect, ScorePicker, SectionTitle, SubmitButton } from "../components/ui";
 
@@ -50,6 +51,39 @@ export function CheckInTab({ onToast }: { onToast: (msg: string, err?: boolean) 
   const [mealSaving, setMealSaving] = useState(false);
   const [mealLogs, setMealLogs] = useState<MealLog[]>([]);
 
+  // Phase 2 drafts: survive tab switch / app close; cleared after save.
+  const sleepDirty = sleepNote.trim() !== "" || sleepMoods.length > 0 || wakeCount !== "" || caffeine || screen;
+  const clearSleepDraft = useFormDraft(
+    "checkin-sleep",
+    { sleepEnergy, sleepStress, sleepQuality, wakeCount, caffeine, screen, sleepMoods, sleepNote },
+    sleepDirty,
+    (d) => {
+      if (typeof d.sleepEnergy === "number") setSleepEnergy(d.sleepEnergy);
+      if (typeof d.sleepStress === "number") setSleepStress(d.sleepStress);
+      if (typeof d.sleepQuality === "number") setSleepQuality(d.sleepQuality);
+      if (typeof d.wakeCount === "string") setWakeCount(d.wakeCount);
+      if (typeof d.caffeine === "boolean") setCaffeine(d.caffeine);
+      if (typeof d.screen === "boolean") setScreen(d.screen);
+      if (Array.isArray(d.sleepMoods)) setSleepMoods(d.sleepMoods as string[]);
+      if (typeof d.sleepNote === "string") setSleepNote(d.sleepNote);
+    }
+  );
+  const mealDirty = mealName.trim() !== "" || mealNote.trim() !== "";
+  const clearMealDraft = useFormDraft(
+    "checkin-meal",
+    { mealSlot, mealName, hungerLevel, fullnessLevel, mealEnergy, mealQuality, mealNote },
+    mealDirty,
+    (d) => {
+      if (typeof d.mealSlot === "string") setMealSlot(d.mealSlot as MealLog["meal_slot"]);
+      if (typeof d.mealName === "string") setMealName(d.mealName);
+      if (typeof d.hungerLevel === "number") setHungerLevel(d.hungerLevel);
+      if (typeof d.fullnessLevel === "number") setFullnessLevel(d.fullnessLevel);
+      if (typeof d.mealEnergy === "number") setMealEnergy(d.mealEnergy);
+      if (typeof d.mealQuality === "number") setMealQuality(d.mealQuality);
+      if (typeof d.mealNote === "string") setMealNote(d.mealNote);
+    }
+  );
+
   const loadHistory = useCallback(async () => {
     try {
       const [s, m] = await Promise.all([
@@ -82,6 +116,7 @@ export function CheckInTab({ onToast }: { onToast: (msg: string, err?: boolean) 
         note: sleepNote.trim(),
       });
       haptic("success");
+      clearSleepDraft();
       setSleepNote("");
       setSleepMoods([]);
       setWakeCount("");
@@ -110,6 +145,7 @@ export function CheckInTab({ onToast }: { onToast: (msg: string, err?: boolean) 
         note: mealNote.trim(),
       });
       haptic("success");
+      clearMealDraft();
       setMealNote("");
       if (type === "post_meal") setMealName("");
       onToast(type === "pre_meal" ? "چک‌این قبل غذا ثبت شد" : "چک‌این بعد غذا ثبت شد");

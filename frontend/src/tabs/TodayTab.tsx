@@ -3,6 +3,7 @@ import { CheckCircle2, Circle, Plus, Trash2, Clock, Repeat } from "lucide-react"
 import { api } from "../lib/api";
 import { formatDuration, formatMoney } from "../lib/format";
 import { haptic } from "../lib/telegram";
+import { useFormDraft } from "../lib/draft";
 import type { DailyTask, TaskCategory, TaskPriority, TaskRecurrence, TodaySummary } from "../types";
 import { SectionTitle, SubmitButton } from "../components/ui";
 
@@ -33,6 +34,19 @@ export function TodayTab({ onToast }: { onToast: (msg: string, err?: boolean) =>
   const [category, setCategory] = useState<TaskCategory>("trading");
   const [recurrence, setRecurrence] = useState<TaskRecurrence>("none");
   const [dueTime, setDueTime] = useState("");
+
+  const clearDraft = useFormDraft(
+    "today-task",
+    { title, priority, category, recurrence, dueTime },
+    title.trim() !== "",
+    (d) => {
+      if (typeof d.title === "string") setTitle(d.title);
+      if (typeof d.priority === "string") setPriority(d.priority as TaskPriority);
+      if (typeof d.category === "string") setCategory(d.category as TaskCategory);
+      if (typeof d.recurrence === "string") setRecurrence(d.recurrence as TaskRecurrence);
+      if (typeof d.dueTime === "string") setDueTime(d.dueTime);
+    }
+  );
 
   const load = useCallback(async () => {
     try {
@@ -66,6 +80,7 @@ export function TodayTab({ onToast }: { onToast: (msg: string, err?: boolean) =>
         due_time: dueTime || null,
       });
       haptic("success");
+      clearDraft();
       setTitle("");
       setDueTime("");
       onToast("تسک ثبت شد");

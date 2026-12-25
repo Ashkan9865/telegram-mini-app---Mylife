@@ -15,6 +15,29 @@ import {
   updateTradingAccountSchema,
 } from "../lib/validation";
 
+
+// D1/SQLite bind-parameter limits: never put more than 50 ids in one IN (...).
+async function fetchRowsByTradeIds(
+  env: Env,
+  table: "trade_exits" | "trade_checkins",
+  columns: string,
+  orderBy: string,
+  ids: number[]
+): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    const ph = chunk.map(() => "?").join(",");
+    const res = await env.DB.prepare(
+      `SELECT ${columns} FROM ${table} WHERE trade_id IN (${ph}) ORDER BY ${orderBy}`
+    )
+      .bind(...chunk)
+      .all<Record<string, unknown>>();
+    rows.push(...res.results);
+  }
+  return rows;
+}
+
 async function getCurrentAccountBalance(env: Env, accountId = 1): Promise<{
   account: Record<string, unknown>;
   startingBalanceUsdt: number;
@@ -235,22 +258,21 @@ export async function getTradingStats(env: Env) {
     env.DB.prepare(
       `SELECT
          COUNT(*) AS total_trades,
-         SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END) AS wins,
-         SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
-         SUM(CASE WHEN outcome = 'breakeven' THEN 1 ELSE 0 END) AS breakevens,
+         SUM(CASE WHEN status = 'closed' AND outcome = 'win' THEN 1 ELSE 0 END) AS wins,
+         SUM(CASE WHEN status = 'closed' AND outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
+         SUM(CASE WHEN status = 'closed' AND outcome = 'breakeven' THEN 1 ELSE 0 END) AS breakevens,
          SUM(CASE WHEN status IN ('open', 'partial') THEN 1 ELSE 0 END) AS open_positions,
-         SUM(CASE WHEN total_net_pnl_usdt > 0 THEN total_net_pnl_usdt ELSE 0 END) AS gross_wins,
-         SUM(CASE WHEN total_net_pnl_usdt < 0 THEN ABS(total_net_pnl_usdt) ELSE 0 END) AS gross_losses,
-         AVG(CASE WHEN actual_rr IS NOT NULL THEN actual_rr END) AS avg_rr,
-         AVG(CASE WHEN duration_minutes IS NOT NULL THEN duration_minutes END) AS avg_duration_min
+         SUM(CASE WHEN status = 'closed' AND total_net_pnl_usdt > 0 THEN total_net_pnl_usdt ELSE 0 END) AS gross_wins,
+         SUM(CASE WHEN status = 'closed' AND total_net_pnl_usdt < 0 THEN ABS(total_net_pnl_usdt) ELSE 0 END) AS gross_losses,
+         AVG(CASE WHEN status = 'closed' AND actual_rr IS NOT NULL THEN actual_rr END) AS avg_rr,
+         AVG(CASE WHEN status = 'closed' AND duration_minutes IS NOT NULL THEN duration_minutes END) AS avg_duration_min
        FROM trades WHERE account_id = 1 AND deleted_at IS NULL`
     ).first<Record<string, number | null>>(),
     env.DB.prepare(
       `SELECT id, entry_local_date, symbol, total_net_pnl_usdt, status
        FROM trades
-       WHERE account_id = 1 AND deleted_at IS NULL AND status != 'open'
-       ORDER BY COALESCE(last_exit_at, entry_at) ASC, id ASC
-       LIMIT 200`
+       WHERE account_id = 1 AND deleted_at IS NULL AND status = 'closed'
+       ORDER BY COALESCE(last_exit_at, entry_at) ASC, id ASC`
     ).all<{ id: number; entry_local_date: string; symbol: string; total_net_pnl_usdt: number }>(),
   ]);
 
@@ -260,7 +282,7 @@ export async function getTradingStats(env: Env) {
   const winRatePct = decided > 0 ? round((wins / decided) * 100, 1) : 0;
   const grossWins = Number(aggRow?.gross_wins ?? 0);
   const grossLosses = Number(aggRow?.gross_losses ?? 0);
-  const profitFactor = grossLosses > 0 ? round(grossWins / grossLosses, 2) : grossWins > 0 ? 999 : 0;
+  const profitFactor = grossLosses > 0 ? round(grossWins / grossLosses, 2) : null; // no losses yet: undefined, not 999
 
   let running = bal.startingBalanceUsdt + bal.netTransfersUsdt;
   let peak = running;
@@ -412,30 +434,20 @@ export async function listTrades(request: Request, env: Env) {
   if (trades.length === 0) return { ok: true, items: [] };
 
   const ids = trades.map((t) => Number(t.id));
-  const placeholders = ids.map(() => "?").join(",");
-
-  const [exitsRes, checkinsRes] = await Promise.all([
-    env.DB.prepare(
-      `SELECT * FROM trade_exits WHERE trade_id IN (${placeholders}) ORDER BY exit_at ASC, id ASC`
-    )
-      .bind(...ids)
-      .all<Record<string, unknown>>(),
-    env.DB.prepare(
-      `SELECT * FROM trade_checkins WHERE trade_id IN (${placeholders}) ORDER BY timestamp ASC, id ASC`
-    )
-      .bind(...ids)
-      .all<Record<string, unknown>>(),
+  const [exitRows, checkinRows] = await Promise.all([
+    fetchRowsByTradeIds(env, "trade_exits", "*", "exit_at ASC, id ASC", ids),
+    fetchRowsByTradeIds(env, "trade_checkins", "*", "timestamp ASC, id ASC", ids),
   ]);
 
   const exitsByTrade = new Map<number, Record<string, unknown>[]>();
-  for (const ex of exitsRes.results) {
+  for (const ex of exitRows) {
     const tid = Number(ex.trade_id);
     if (!exitsByTrade.has(tid)) exitsByTrade.set(tid, []);
     exitsByTrade.get(tid)!.push(ex);
   }
 
   const checkinsByTrade = new Map<number, Record<string, unknown>[]>();
-  for (const ch of checkinsRes.results) {
+  for (const ch of checkinRows) {
     const tid = Number(ch.trade_id);
     if (!checkinsByTrade.has(tid)) checkinsByTrade.set(tid, []);
     checkinsByTrade.get(tid)!.push(ch);
@@ -606,6 +618,30 @@ export async function updateTrade(request: Request, env: Env, idRaw: string | un
       id
     )
     .run();
+
+  // Entry/margin/leverage/fee edits invalidate stored exit PnL: recompute
+  // every exit from its own exit_price/pct/fee-rate against the new entry.
+  const exitsRes = await env.DB.prepare("SELECT * FROM trade_exits WHERE trade_id = ?")
+    .bind(id)
+    .all<Record<string, unknown>>();
+  for (const ex of exitsRes.results) {
+    const calc = computeTradeExit({
+      side: nextSide,
+      entryPrice: nextEntry,
+      exitPrice: Number(ex.exit_price),
+      totalQty: metrics.qty,
+      totalMarginUsdt: nextMargin,
+      pctOfMarginClosed: Number(ex.pct_of_margin_closed),
+      entryFeeRatePct: nextFee,
+      exitFeeRatePct: Number(ex.exit_fee_rate_pct),
+      stopLossPrice: nextSl,
+    });
+    await env.DB.prepare(
+      "UPDATE trade_exits SET gross_pnl_usdt = ?, fees_usdt = ?, net_pnl_usdt = ?, actual_rr = ? WHERE id = ?"
+    )
+      .bind(calc.grossPnlUsdt, calc.feesUsdt, calc.netPnlUsdt, calc.actualRr, ex.id)
+      .run();
+  }
 
   await recomputeTradeAggregates(env, id);
   return { ok: true, id };
@@ -886,7 +922,7 @@ export async function generateTradesCsv(
 
   if (allTrades.length > 0) {
     // Query exits & checkins in chunks to respect D1 parameter limits
-    const chunkSize = 80;
+    const chunkSize = 50;
     for (let i = 0; i < allTrades.length; i += chunkSize) {
       const ids = allTrades.slice(i, i + chunkSize).map((t) => Number(t.id));
       const ph = ids.map(() => "?").join(",");

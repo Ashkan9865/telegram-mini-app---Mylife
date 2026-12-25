@@ -4,17 +4,48 @@ import { AppError, parseJsonSafe } from "../lib/errors";
 import { addDaysToLocalDate, nowIso, toLocalDate } from "../lib/time";
 import { round } from "../lib/tradeMath";
 import { buildAiDailyDigest } from "../routes/analytics";
+import { aiReportOutputSchema, parseAiDataLevel, type AiDataLevel } from "../lib/aiData";
 
 export const aiAnalyzeRequestSchema = z.object({
   days: z.number().int().min(3).max(180).default(30),
   focus: z.enum(["overview", "trading", "health", "finance"]).default("overview"),
+  // Optional per-request override; otherwise the saved setting (default 2).
+  data_level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+  force: z.boolean().default(false),
 });
+
+export const aiDataLevelSchema = z.object({
+  level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+});
+
+/** Saved AI data level (app_settings); defaults to 2 = aggregates + tags. */
+export async function getAiDataLevel(env: Env): Promise<AiDataLevel> {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM app_settings WHERE key = 'ai_data_level'"
+    ).first<{ value: string }>();
+    return parseAiDataLevel(row?.value);
+  } catch {
+    return 2;
+  }
+}
+
+export async function setAiDataLevel(env: Env, level: AiDataLevel) {
+  await env.DB.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_data_level', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  )
+    .bind(String(level), nowIso())
+    .run();
+  return { ok: true, level };
+}
 
 export interface AiCorrelation {
   domains: string;
   finding: string;
   strength: "weak" | "moderate" | "strong";
   evidence: string;
+  sample_size: number;
 }
 
 export interface AiActionItem {
@@ -79,7 +110,7 @@ async function computeDeterministicStats(
     const sleep = d.sleep as { duration_minutes: number | null; pre_sleep_stress: number | null } | undefined;
     const trading = d.trading as { trades_count: number; net_pnl_usdt: number; avg_stress: number | null } | undefined;
     const meals = d.meals as { avg_energy_delta: number | null } | undefined;
-    const finance = d.finance as Record<string, Record<string, number>> | undefined;
+    const finance = (d.finance as { totals?: Record<string, Record<string, number>> } | null)?.totals;
 
     if (meals?.avg_energy_delta !== null && meals?.avg_energy_delta !== undefined) {
       mealDeltas.push(meals.avg_energy_delta);
@@ -163,7 +194,7 @@ async function computeDeterministicStats(
     .slice(0, 8);
 
   return {
-    days_with_data: days.length,
+    days_with_data: days.filter((d) => d.has_data).length,
     sleep_vs_trading: {
       good_sleep_days: goodSleepPnls.length,
       good_sleep_avg_pnl: avg(goodSleepPnls),
@@ -205,8 +236,9 @@ const RESPONSE_SCHEMA = {
           finding: { type: "string" },
           strength: { type: "string", enum: ["weak", "moderate", "strong"] },
           evidence: { type: "string" },
+          sample_size: { type: "integer" },
         },
-        required: ["domains", "finding", "strength", "evidence"],
+        required: ["domains", "finding", "strength", "evidence", "sample_size"],
       },
     },
     risk_alerts: {
@@ -230,33 +262,48 @@ const RESPONSE_SCHEMA = {
   required: ["headline", "summary", "correlations", "risk_alerts", "next_actions", "confidence_note"],
 };
 
-async function callGeminiInteractions(
+const GEMINI_TIMEOUT_MS = 12_000;
+
+async function callGeminiOnce(
   env: Env,
+  model: string,
   prompt: string
-): Promise<{ model: string; output: AiReportOutput }> {
-  const model = env.GEMINI_MODEL || "gemini-3.8-flash";
-  const res = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": env.GEMINI_API_KEY!,
-      "Api-Revision": "2026-05-20",
-    },
-    body: JSON.stringify({
-      model,
-      input: prompt,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: RESPONSE_SCHEMA,
+): Promise<AiReportOutput> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": env.GEMINI_API_KEY!,
+        "Api-Revision": "2026-05-20",
       },
-    }),
-  });
+      body: JSON.stringify({
+        model,
+        input: prompt,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: RESPONSE_SCHEMA,
+        },
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new AppError("پاسخ Gemini طول کشید (timeout)", 504, "GEMINI_TIMEOUT");
+    }
+    throw new AppError("اتصال به Gemini برقرار نشد", 502, "GEMINI_NETWORK_ERROR");
+  } finally {
+    clearTimeout(timer);
+  }
 
   const rawText = await res.text();
   if (!res.ok) {
-    console.error("Gemini API error:", res.status, rawText.slice(0, 500));
-    throw new AppError(`خطا در ارتباط با Gemini API (${res.status})`, 502, "GEMINI_API_ERROR");
+    console.error("Gemini API error:", res.status);
+    throw new AppError(`خطا در ارتباط با Gemini API (${res.status})`, res.status, "GEMINI_API_ERROR");
   }
 
   let envelope: { output_text?: string; outputs?: { text?: string }[] };
@@ -279,17 +326,42 @@ async function callGeminiInteractions(
     throw new AppError("پاسخ متنی از Gemini دریافت نشد", 502, "GEMINI_EMPTY_RESPONSE");
   }
 
-  let output: AiReportOutput;
+  let parsed: unknown;
   try {
-    output = JSON.parse(text) as AiReportOutput;
+    parsed = JSON.parse(text);
   } catch {
     throw new AppError("خروجی JSON ساخت‌یافته Gemini نامعتبر بود", 502, "GEMINI_JSON_ERROR");
   }
-
-  return { model, output };
+  const validated = aiReportOutputSchema.safeParse(parsed);
+  if (!validated.success) {
+    throw new AppError("خروجی Gemini با schema مورد انتظار مطابقت نداشت", 502, "GEMINI_SCHEMA_ERROR");
+  }
+  return validated.data;
 }
 
-function buildFallbackReport(stats: DeterministicStats): AiReportOutput {
+/** Timeout + retry only on 429/5xx/timeout, with backoff. */
+async function callGeminiInteractions(
+  env: Env,
+  prompt: string
+): Promise<{ model: string; output: AiReportOutput }> {
+  const model = env.GEMINI_MODEL || "gemini-3.8-flash";
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const output = await callGeminiOnce(env, model, prompt);
+      return { model, output };
+    } catch (err) {
+      lastErr = err;
+      const status = err instanceof AppError ? err.status : 0;
+      const retryable = status === 429 || status >= 500;
+      if (!retryable || attempt === 2) throw err;
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1) * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+function buildFallbackReport(stats: DeterministicStats, reason?: string): AiReportOutput {
   const correlations: AiCorrelation[] = [];
   if (stats.sleep_vs_trading.good_sleep_days > 0 || stats.sleep_vs_trading.short_sleep_days > 0) {
     correlations.push({
@@ -300,6 +372,7 @@ function buildFallbackReport(stats: DeterministicStats): AiReportOutput {
           ? "moderate"
           : "weak",
       evidence: `${stats.sleep_vs_trading.good_sleep_days} روز خواب کافی، ${stats.sleep_vs_trading.short_sleep_days} روز خواب کوتاه`,
+      sample_size: stats.sleep_vs_trading.good_sleep_days + stats.sleep_vs_trading.short_sleep_days,
     });
   }
   if (stats.top_mistakes.length > 0) {
@@ -309,54 +382,124 @@ function buildFallbackReport(stats: DeterministicStats): AiReportOutput {
       finding: `پرتکرارترین اشتباه: ${top.mistake} (${top.count} بار) با اثر مالی ${top.total_pnl_usdt} USDT`,
       strength: top.count >= 3 ? "moderate" : "weak",
       evidence: `${top.count} ترید ثبت‌شده با این تگ`,
+      sample_size: top.count,
     });
   }
   return {
     headline: `تحلیل آماری محلی (${stats.days_with_data} روز داده)`,
-    summary:
-      "کلید GEMINI_API_KEY هنوز روی Worker تنظیم نشده است؛ این گزارش بر اساس محاسبات آماری دقیق و مستقیم از دیتابیس D1 تولید شده است. پس از تنظیم GEMINI_API_KEY، تحلیل عمیق الگوها و توصیه‌های شخصی‌سازی‌شده فعال می‌شود.",
+    summary: reason
+      ? `تحلیل Gemini این بار کامل نشد (${reason})؛ این گزارش جایگزین بر اساس محاسبات آماری دقیق و مستقیم از دیتابیس D1 تولید شده است تا بدون گزارش نمانی.`
+      : "کلید GEMINI_API_KEY هنوز روی Worker تنظیم نشده است؛ این گزارش بر اساس محاسبات آماری دقیق و مستقیم از دیتابیس D1 تولید شده است. پس از تنظیم GEMINI_API_KEY، تحلیل عمیق الگوها و توصیه‌های شخصی‌سازی‌شده فعال می‌شود.",
     correlations,
     risk_alerts:
       stats.days_with_data < 7
         ? ["حجم داده هنوز برای نتیجه‌گیری قطعی کم است؛ حداقل ۷ تا ۱۴ روز ثبت مداوم توصیه می‌شود."]
         : [],
-    next_actions: [
-      {
-        title: "تنظیم GEMINI_API_KEY روی Cloudflare Worker",
-        reason: "برای فعال شدن کشف الگوهای پیشرفته با Gemini Interactions API",
-        priority: "medium",
-      },
-    ],
-    confidence_note: "حالت آماری محلی (بدون فراخوانی LLM).",
+    next_actions: reason
+      ? [
+          {
+            title: "تلاش دوباره تحلیل Gemini کمی بعد",
+            reason: "خطای موقت شبکه/سرویس یا خروجی نامعتبر مدل؛ داده‌ها سالم‌اند",
+            priority: "low" as const,
+          },
+        ]
+      : [
+          {
+            title: "تنظیم GEMINI_API_KEY روی Cloudflare Worker",
+            reason: "برای فعال شدن کشف الگوهای پیشرفته با Gemini Interactions API",
+            priority: "medium" as const,
+          },
+        ],
+    confidence_note: reason
+      ? "گزارش جایگزین آماری محلی؛ خروجی Gemini معتبر نبود و به‌عنوان گزارش معتبر ذخیره نشد."
+      : "حالت آماری محلی (بدون فراخوانی LLM).",
   };
+}
+
+const AI_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const AI_COOLDOWN_MS = 60 * 1000;
+const AI_DAILY_LIMIT = 20;
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 export async function runAiAnalysis(
   env: Env,
   daysCount: number,
   focus: "overview" | "trading" | "health" | "finance",
-  tz = "Asia/Tehran"
+  tz = "Asia/Tehran",
+  opts: { dataLevel?: AiDataLevel; force?: boolean } = {}
 ) {
   const toDate = toLocalDate(new Date(), tz);
   const fromDate = addDaysToLocalDate(toDate, -(daysCount - 1));
+  const level = opts.dataLevel ?? (await getAiDataLevel(env));
 
-  const digest = await buildAiDailyDigest(env, fromDate, toDate);
+  const digest = await buildAiDailyDigest(env, fromDate, toDate, level, tz);
   const stats = await computeDeterministicStats(env, fromDate, toDate, digest.days);
+
+  // Cache: identical range+focus+level+data within 24h reuses the stored
+  // report instead of paying for another Gemini call.
+  const cacheKey = await sha256Hex(
+    JSON.stringify({ fromDate, toDate, focus, level, days: digest.days, stats })
+  );
+  if (!opts.force) {
+    try {
+      const cached = await env.DB.prepare(
+        "SELECT * FROM ai_reports WHERE cache_key = ? ORDER BY created_at DESC LIMIT 1"
+      )
+        .bind(cacheKey)
+        .first<Record<string, unknown>>();
+      if (cached && Date.now() - new Date(String(cached.created_at)).getTime() < AI_CACHE_TTL_MS) {
+        return { ok: true, cached: true, data_level: level, report: mapAiReport(cached) };
+      }
+    } catch {
+      // cache_key column missing before migration 0003: proceed uncached.
+    }
+  }
+
+  // Cooldown + daily rate limit on real (non-cached) analyses.
+  const recent = await env.DB.prepare(
+    "SELECT created_at FROM ai_reports ORDER BY created_at DESC LIMIT 1"
+  ).first<{ created_at: string }>();
+  if (!opts.force && recent && Date.now() - new Date(recent.created_at).getTime() < AI_COOLDOWN_MS) {
+    throw new AppError("تحلیل قبلی تازه انجام شده؛ یک دقیقه صبر کن یا از گزارش قبلی استفاده کن", 429, "AI_COOLDOWN");
+  }
+  const todayCount = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM ai_reports WHERE created_at >= ?"
+  )
+    .bind(`${toDate}T00:00:00.000Z`)
+    .first<{ c: number }>();
+  if ((todayCount?.c ?? 0) >= AI_DAILY_LIMIT) {
+    throw new AppError("سقف تحلیل روزانه AI پر شده است؛ فردا دوباره تلاش کن", 429, "AI_DAILY_LIMIT");
+  }
 
   let model = "local-stats-only";
   let output: AiReportOutput;
 
   if (env.GEMINI_API_KEY) {
+    const levelNote =
+      level === 1
+        ? "سطح داده ۱ (فقط اعداد): هیچ برچسب یا متن آزادی در داده نیست."
+        : level === 2
+          ? "سطح داده ۲ (تجمیع + برچسب): نام غذا و یادداشت خام حذف شده و به‌جای آن برچسب‌های دسته‌ای (مثل heavy/light/high_protein/caffeine و note_tags) آمده است؛ از روی برچسب‌ها الگو بگیر."
+          : "سطح داده ۳ (متن کامل): کاربر ارسال متن خام را فعال کرده است.";
     const prompt = [
       "تو یک تحلیلگر ارشد داده شخصی و مربی حرفه‌ای روانشناسی ترید هستی.",
       "تمام خروجی را به **فارسی روان، دقیق، صادقانه و عمل‌گرا** بنویس (فقط نام نمادها/اصطلاحات فنی انگلیسی بماند).",
       `تمرکز تحلیل: ${FOCUS_LABELS[focus]}`,
-      `بازه زمانی: ${fromDate} تا ${toDate} (${daysCount} روز).`,
+      `بازه زمانی: ${fromDate} تا ${toDate} (${daysCount} روز، شامل روزهای بدون داده که has_data=false و بخش‌هایشان null است).`,
+      levelNote,
       "قوانین حیاتی:",
       "1) فقط بر اساس داده‌های زیر و آمار قطعی محاسبه‌شده تحلیل کن؛ هیچ عددی را حدس نزن یا جعل نکن.",
-      "2) اگر تعداد روزها یا تریدها کم است، حتماً در confidence_note با صراحت بگو و قدرت همبستگی را weak نگه دار.",
-      "3) از مقایسه‌های دقیق بین خواب، تغذیه/انرژی، باشگاه، استرس/احساسات ترید، اشتباهات و مخارج استفاده کن.",
-      "4) ۲ تا ۴ اقدام مشخص و قابل اجرا در next_actions بده.",
+      "2) همبستگی مساوی علیت نیست؛ هرگز ادعای علت قطعی نکن و در متن هر یافته این را روشن نگه دار.",
+      "3) برای هر همبستگی sample_size واقعی (تعداد روز/ترید پشتیبان) را بنویس؛ اگر کم است strength را weak نگه دار و در confidence_note صریح بگو.",
+      "4) اولویت با این پرسش‌ها: خواب شب قبل ↔ انضباط و winrate ترید فردا (avg_rule_adherence و checklist)؛ برچسب و زمان وعده غذا ↔ کیفیت تمرین همان روز؛ استرس پیش از خواب ↔ خرج و ترید فردا.",
+      "5) روزهای بدون داده خودشان سیگنال‌اند؛ اگر الگوی غیبت ثبت دیدی در risk_alerts بگو.",
+      "6) ۲ تا ۴ اقدام مشخص و قابل اجرا در next_actions بده.",
       "",
       "آمار قطعی محاسبه‌شده:",
       JSON.stringify(stats),
@@ -365,42 +508,68 @@ export async function runAiAnalysis(
       JSON.stringify(digest.days.slice(-60)),
     ].join("\n");
 
-    const aiRes = await callGeminiInteractions(env, prompt);
-    model = aiRes.model;
-    output = aiRes.output;
+    try {
+      const aiRes = await callGeminiInteractions(env, prompt);
+      model = aiRes.model;
+      output = aiRes.output;
+    } catch (err) {
+      // Graceful fallback: deterministic stats, clearly labeled. The invalid
+      // or failed Gemini output is never stored as a valid AI report.
+      model = "local-stats-fallback";
+      output = buildFallbackReport(stats, err instanceof Error ? err.message : "خطای نامشخص");
+    }
   } else {
     output = buildFallbackReport(stats);
   }
 
   const createdAt = nowIso();
-  const ins = await env.DB.prepare(
-    `INSERT INTO ai_reports (
-      range_from, range_to, focus, model, headline, summary_fa,
-      correlations_json, risk_alerts_json, action_plan_json,
-      deterministic_stats_json, confidence_note, data_points_count, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      fromDate,
-      toDate,
-      focus,
-      model,
-      output.headline,
-      output.summary,
-      JSON.stringify(output.correlations ?? []),
-      JSON.stringify(output.risk_alerts ?? []),
-      JSON.stringify(output.next_actions ?? []),
-      JSON.stringify(stats),
-      output.confidence_note ?? "",
-      digest.days.length,
-      createdAt
+  let reportId: number;
+  try {
+    const ins = await env.DB.prepare(
+      `INSERT INTO ai_reports (
+        range_from, range_to, focus, model, headline, summary_fa,
+        correlations_json, risk_alerts_json, action_plan_json,
+        deterministic_stats_json, confidence_note, data_points_count, created_at,
+        data_level, cache_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run();
+      .bind(
+        fromDate, toDate, focus, model, output.headline, output.summary,
+        JSON.stringify(output.correlations ?? []),
+        JSON.stringify(output.risk_alerts ?? []),
+        JSON.stringify(output.next_actions ?? []),
+        JSON.stringify(stats), output.confidence_note ?? "",
+        stats.days_with_data, createdAt, level, cacheKey
+      )
+      .run();
+    reportId = Number(ins.meta.last_row_id);
+  } catch {
+    // Pre-migration database (no data_level/cache_key columns yet).
+    const ins = await env.DB.prepare(
+      `INSERT INTO ai_reports (
+        range_from, range_to, focus, model, headline, summary_fa,
+        correlations_json, risk_alerts_json, action_plan_json,
+        deterministic_stats_json, confidence_note, data_points_count, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        fromDate, toDate, focus, model, output.headline, output.summary,
+        JSON.stringify(output.correlations ?? []),
+        JSON.stringify(output.risk_alerts ?? []),
+        JSON.stringify(output.next_actions ?? []),
+        JSON.stringify(stats), output.confidence_note ?? "",
+        stats.days_with_data, createdAt
+      )
+      .run();
+    reportId = Number(ins.meta.last_row_id);
+  }
 
   return {
     ok: true,
+    cached: false,
+    data_level: level,
     report: {
-      id: Number(ins.meta.last_row_id),
+      id: reportId,
       range_from: fromDate,
       range_to: toDate,
       focus,
@@ -412,9 +581,51 @@ export async function runAiAnalysis(
       action_plan: output.next_actions ?? [],
       deterministic_stats: stats,
       confidence_note: output.confidence_note ?? "",
-      data_points_count: digest.days.length,
+      data_points_count: stats.days_with_data,
+      data_level: level,
       created_at: createdAt,
     },
+  };
+}
+
+interface MappedAiReport {
+  id: number;
+  range_from: string;
+  range_to: string;
+  focus: string;
+  model: string;
+  headline: string;
+  summary_fa: string;
+  correlations: AiCorrelation[];
+  risk_alerts: string[];
+  action_plan: AiActionItem[];
+  deterministic_stats: DeterministicStats;
+  confidence_note: string;
+  data_points_count: number;
+  data_level: number | null;
+  created_at: string;
+}
+
+function mapAiReport(r: Record<string, unknown>): MappedAiReport {
+  return {
+    id: r.id as MappedAiReport["id"],
+    range_from: r.range_from as MappedAiReport["range_from"],
+    range_to: r.range_to as MappedAiReport["range_to"],
+    focus: r.focus as MappedAiReport["focus"],
+    model: r.model as MappedAiReport["model"],
+    headline: r.headline as MappedAiReport["headline"],
+    summary_fa: r.summary_fa as MappedAiReport["summary_fa"],
+    correlations: parseJsonSafe<AiCorrelation[]>(r.correlations_json as string, []),
+    risk_alerts: parseJsonSafe<string[]>(r.risk_alerts_json as string, []),
+    action_plan: parseJsonSafe<AiActionItem[]>(r.action_plan_json as string, []),
+    deterministic_stats: parseJsonSafe<DeterministicStats>(
+      r.deterministic_stats_json as string,
+      {} as DeterministicStats
+    ),
+    confidence_note: r.confidence_note as MappedAiReport["confidence_note"],
+    data_points_count: r.data_points_count as MappedAiReport["data_points_count"],
+    data_level: (r.data_level as number | undefined) ?? null,
+    created_at: r.created_at as MappedAiReport["created_at"],
   };
 }
 
@@ -426,25 +637,8 @@ export async function listAiReports(env: Env) {
   return {
     ok: true,
     ai_configured: Boolean(env.GEMINI_API_KEY),
-    items: res.results.map((r) => ({
-      id: r.id,
-      range_from: r.range_from,
-      range_to: r.range_to,
-      focus: r.focus,
-      model: r.model,
-      headline: r.headline,
-      summary_fa: r.summary_fa,
-      correlations: parseJsonSafe<AiCorrelation[]>(r.correlations_json as string, []),
-      risk_alerts: parseJsonSafe<string[]>(r.risk_alerts_json as string, []),
-      action_plan: parseJsonSafe<AiActionItem[]>(r.action_plan_json as string, []),
-      deterministic_stats: parseJsonSafe<DeterministicStats>(
-        r.deterministic_stats_json as string,
-        {} as DeterministicStats
-      ),
-      confidence_note: r.confidence_note,
-      data_points_count: r.data_points_count,
-      created_at: r.created_at,
-    })),
+    data_level: await getAiDataLevel(env),
+    items: res.results.map(mapAiReport),
   };
 }
 

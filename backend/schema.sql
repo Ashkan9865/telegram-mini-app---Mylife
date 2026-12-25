@@ -422,7 +422,7 @@ CREATE TABLE IF NOT EXISTS backup_runs (
   trigger_source TEXT NOT NULL CHECK(trigger_source IN ('cron', 'bot', 'api')),
   started_at TEXT NOT NULL,
   finished_at TEXT,
-  status TEXT NOT NULL CHECK(status IN ('running', 'ok', 'partial', 'failed')),
+  status TEXT NOT NULL CHECK(status IN ('running', 'ok', 'partial', 'failed', 'not_configured')),
   r2_prefix TEXT NOT NULL DEFAULT '',
   gdrive_status TEXT NOT NULL DEFAULT '',
   row_counts_json TEXT NOT NULL DEFAULT '{}',
@@ -449,7 +449,42 @@ CREATE TABLE IF NOT EXISTS ai_reports (
   deterministic_stats_json TEXT NOT NULL DEFAULT '{}',
   confidence_note TEXT NOT NULL DEFAULT '',
   data_points_count INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  data_level INTEGER CHECK(data_level IS NULL OR data_level IN (1, 2, 3)),
+  cache_key TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_ai_reports_created ON ai_reports(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_reports_cache ON ai_reports(cache_key, created_at DESC);
+
+-- ---------------------------------------------------------------------
+-- 9. Idempotency keys (Phase 1): one row per client submit attempt.
+-- response_json NULL = in progress; filled = replayable original response.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  route TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  response_json TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(route, idempotency_key)
+);
+
+-- One pre/post record per pair (soft-deleted rows excluded).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sleep_pair_type
+  ON sleep_logs(pair_id, type) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_meal_pair_type
+  ON meal_logs(pair_id, type) WHERE deleted_at IS NULL;
+
+-- At most one active (not checked out) workout session.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_one_active_workout
+  ON workout_sessions((1)) WHERE check_out_time IS NULL AND deleted_at IS NULL;
+
+-- ---------------------------------------------------------------------
+-- 10. App settings (Phase 3): key/value, e.g. ai_data_level (1|2|3).
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

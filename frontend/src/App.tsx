@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { CalendarCheck2, MoonStar, Dumbbell, CandlestickChart, Wallet, BarChart3 } from "lucide-react";
-import { initTelegramApp, haptic } from "./lib/telegram";
+import { initTelegramApp, haptic, setBackButtonHandler } from "./lib/telegram";
 import type { TabId } from "./types";
 import { TodayTab } from "./tabs/TodayTab";
 import { CheckInTab } from "./tabs/CheckInTab";
@@ -25,6 +25,17 @@ export default function App() {
     initTelegramApp();
   }, []);
 
+  // Native Telegram BackButton: visible on every non-Today tab, returns to
+  // Today instead of closing the Mini App (drafts survive either way).
+  useEffect(() => {
+    if (tab !== "trading") {
+      setBackButtonHandler(tab === "today" ? null : () => setTab("today"));
+    }
+    const onBack = () => setTab("today");
+    window.addEventListener("mylife:back-to-today", onBack);
+    return () => window.removeEventListener("mylife:back-to-today", onBack);
+  }, [tab]);
+
   const showToast = useCallback((msg: string, err = false) => {
     setToast({ msg, err });
     window.setTimeout(() => {
@@ -33,7 +44,7 @@ export default function App() {
   }, []);
 
   return (
-    <div dir="rtl" className="min-h-screen max-w-lg mx-auto px-3.5 pt-3.5 pb-24">
+    <div dir="rtl" className="app-shell max-w-lg mx-auto">
       <header className="flex items-center justify-between mb-4">
         <div>
           <h1 className="text-base font-bold tracking-tight">مرکز کنترل زندگی و ترید</h1>

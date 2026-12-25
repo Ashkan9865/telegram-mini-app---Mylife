@@ -9,7 +9,7 @@ import { runFullBackup } from "../services/backup";
 
 interface TelegramUpdate {
   message?: {
-    chat?: { id?: number };
+    chat?: { id?: number; type?: string };
     from?: { id?: number };
     text?: string;
   };
@@ -44,7 +44,19 @@ export async function handleBotWebhook(request: Request, env: Env, ctx: Executio
   }
 
   const tz = env.TIMEZONE || "Asia/Tehran";
-  const command = text.split(/\s+/)[0]?.toLowerCase() ?? "";
+  const command = (text.split(/\s+/)[0]?.toLowerCase() ?? "").split("@")[0] ?? "";
+
+  // Personal data must never be sent to a group/channel: private chats only.
+  if (msg.chat?.type !== "private") {
+    if (command.startsWith("/")) {
+      await sendTelegramMessage(
+        env.BOT_TOKEN,
+        chatId,
+        "🔒 این ربات فقط در چت خصوصی کار می‌کند. لطفاً دستور را در پیام خصوصی بفرست."
+      );
+    }
+    return new Response("ok");
+  }
 
   if (command === "/start" || command === "/help") {
     await sendTelegramMessage(

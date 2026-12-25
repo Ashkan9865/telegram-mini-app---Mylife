@@ -3,6 +3,7 @@ import { Plus, Trash2, Dumbbell } from "lucide-react";
 import { api } from "../lib/api";
 import { formatDuration, formatNum, formatTimeTehran } from "../lib/format";
 import { haptic } from "../lib/telegram";
+import { useFormDraft } from "../lib/draft";
 import type { WorkoutExercise, WorkoutSession } from "../types";
 import { ScorePicker, SectionTitle, SubmitButton } from "../components/ui";
 
@@ -32,6 +33,43 @@ export function GymTab({ onToast }: { onToast: (msg: string, err?: boolean) => v
   const [postPump, setPostPump] = useState(4);
   const [postSoreness, setPostSoreness] = useState(2);
   const [postMood, setPostMood] = useState("");
+
+  // Phase 2 drafts for pre-workout, exercise entry, and post-workout forms.
+  const clearPreDraft = useFormDraft(
+    "gym-pre",
+    { workoutType, preEnergy, preStress, preMood, preNote },
+    preMood.trim() !== "" || preNote.trim() !== "" || workoutType !== "بالاتنه / Push",
+    (d) => {
+      if (typeof d.workoutType === "string") setWorkoutType(d.workoutType);
+      if (typeof d.preEnergy === "number") setPreEnergy(d.preEnergy);
+      if (typeof d.preStress === "number") setPreStress(d.preStress);
+      if (typeof d.preMood === "string") setPreMood(d.preMood);
+      if (typeof d.preNote === "string") setPreNote(d.preNote);
+    }
+  );
+  const clearExerciseDraft = useFormDraft(
+    "gym-exercise",
+    { exName, sets, reps, weight, rpe },
+    exName.trim() !== "",
+    (d) => {
+      if (typeof d.exName === "string") setExName(d.exName);
+      if (typeof d.sets === "string") setSets(d.sets);
+      if (typeof d.reps === "string") setReps(d.reps);
+      if (typeof d.weight === "string") setWeight(d.weight);
+      if (typeof d.rpe === "string") setRpe(d.rpe);
+    }
+  );
+  const clearPostDraft = useFormDraft(
+    "gym-post",
+    { postEnergy, postPump, postSoreness, postMood },
+    postMood.trim() !== "",
+    (d) => {
+      if (typeof d.postEnergy === "number") setPostEnergy(d.postEnergy);
+      if (typeof d.postPump === "number") setPostPump(d.postPump);
+      if (typeof d.postSoreness === "number") setPostSoreness(d.postSoreness);
+      if (typeof d.postMood === "string") setPostMood(d.postMood);
+    }
+  );
 
   const load = useCallback(async () => {
     try {
@@ -64,6 +102,7 @@ export function GymTab({ onToast }: { onToast: (msg: string, err?: boolean) => v
         note: preNote.trim(),
       });
       haptic("success");
+      clearPreDraft();
       onToast("ورود به باشگاه ثبت شد");
       await load();
     } catch (err) {
@@ -88,6 +127,7 @@ export function GymTab({ onToast }: { onToast: (msg: string, err?: boolean) => v
         rpe: rpe ? Number(rpe) : null,
       });
       haptic("success");
+      clearExerciseDraft();
       setExName("");
       setRpe("");
       await load();
@@ -120,6 +160,7 @@ export function GymTab({ onToast }: { onToast: (msg: string, err?: boolean) => v
         post_mood: postMood.trim(),
       });
       haptic("success");
+      clearPostDraft();
       onToast("جلسه تمرین بسته شد");
       await load();
     } catch (err) {
@@ -248,7 +289,7 @@ export function GymTab({ onToast }: { onToast: (msg: string, err?: boolean) => v
                 <div>
                   <div className="font-semibold text-zinc-200">{s.workout_type}</div>
                   <div className="text-zinc-400 mt-0.5 tabular-nums">
-                    {s.local_date} • {mins ? formatDuration(mins) : "—"} • {s.exercise_count ?? 0} حرکت • حجم: {formatNum(s.total_volume ?? 0, 0)} kg
+                    {s.local_date} • {mins ? formatDuration(mins) : "—"} • {s.exercise_count ?? 0} حرکت • حجم: {formatNum(s.total_volume_kg ?? 0, 0)} kg
                   </div>
                 </div>
                 <div className="text-left text-[11px] text-zinc-400 tabular-nums">

@@ -3,6 +3,7 @@ import { Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { formatMoney } from "../lib/format";
 import { haptic } from "../lib/telegram";
+import { useFormDraft } from "../lib/draft";
 import type { FinanceLog } from "../types";
 import { SectionTitle, SubmitButton } from "../components/ui";
 
@@ -25,6 +26,19 @@ export function FinanceTab({ onToast }: { onToast: (msg: string, err?: boolean) 
   const [amount, setAmount] = useState("");
   const [category, setCategory] = useState("غذا");
   const [note, setNote] = useState("");
+
+  const clearDraft = useFormDraft(
+    "finance-entry",
+    { kind, currency, amount, category, note },
+    amount.trim() !== "" || note.trim() !== "",
+    (d) => {
+      if (typeof d.kind === "string") setKind(d.kind as FinanceLog["kind"]);
+      if (typeof d.currency === "string") setCurrency(d.currency as FinanceLog["currency"]);
+      if (typeof d.amount === "string") setAmount(d.amount);
+      if (typeof d.category === "string") setCategory(d.category);
+      if (typeof d.note === "string") setNote(d.note);
+    }
+  );
 
   const load = useCallback(async () => {
     try {
@@ -63,6 +77,7 @@ export function FinanceTab({ onToast }: { onToast: (msg: string, err?: boolean) 
         note: note.trim(),
       });
       haptic("success");
+      clearDraft();
       setAmount("");
       setNote("");
       onToast("تراکنش ثبت شد");

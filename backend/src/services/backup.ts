@@ -12,11 +12,15 @@ const BACKUP_TABLES = [
   "workout_sessions",
   "workout_exercises",
   "trading_accounts",
+  "trading_variables",
   "trading_transfers",
+  "trades",
   "trade_exits",
   "trade_checkins",
   "finance_logs",
   "ai_reports",
+  "backup_runs",
+  "app_settings",
 ] as const;
 
 /**
@@ -40,7 +44,7 @@ async function fetchAllRows(env: Env, tableName: string): Promise<Record<string,
 export interface BackupResult {
   ok: boolean;
   runId: number;
-  status: "ok" | "partial" | "failed";
+  status: "ok" | "partial" | "failed" | "not_configured";
   r2Prefix: string;
   gdriveStatus: string;
   rowCounts: Record<string, number>;
@@ -167,12 +171,21 @@ export async function runFullBackup(
       gdriveStatus = "unconfigured";
     }
 
-    const status: "ok" | "partial" | "failed" =
-      errors.length === 0
-        ? "ok"
-        : (r2Prefix && !errors.some((e) => e.startsWith("R2:"))) || gdriveStatus.startsWith("ok")
-          ? "partial"
-          : "failed";
+    const r2Configured = Boolean(env.BACKUP_BUCKET);
+    const gdriveConfigured = Boolean(env.GDRIVE_WEBHOOK_URL && env.GDRIVE_BACKUP_SECRET);
+    const r2Ok = r2Configured && Boolean(r2Prefix) && !errors.some((e) => e.startsWith("R2:"));
+    const gdriveOk = gdriveStatus.startsWith("ok");
+    if (!r2Configured && !gdriveConfigured) {
+      errors.push("not_configured: no backup destination (R2 bucket or Google Drive webhook) is configured");
+    }
+    const status: "ok" | "partial" | "failed" | "not_configured" =
+      !r2Configured && !gdriveConfigured
+        ? "not_configured"
+        : errors.length === 0
+          ? "ok"
+          : r2Ok || gdriveOk
+            ? "partial"
+            : "failed";
 
     const errorMessage = errors.join(" | ").slice(0, 1000);
     await env.DB.prepare(
@@ -196,7 +209,7 @@ export async function runFullBackup(
       await sendTelegramMessage(env.BOT_TOKEN, chatId, summary);
     }
 
-    return { ok: status !== "failed", runId, status, r2Prefix, gdriveStatus, rowCounts, errorMessage };
+    return { ok: status === "ok" || status === "partial", runId, status, r2Prefix, gdriveStatus, rowCounts, errorMessage };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await env.DB.prepare(

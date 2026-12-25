@@ -1,1 +1,26 @@
-/gitignore.gitignore
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+
+# Cloudflare / Wrangler local state
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & temp
+*.log
+npm-debug.log*
+.DS_Store
+*.tmp
+
+# Editor
+.vscode/
+.idea/

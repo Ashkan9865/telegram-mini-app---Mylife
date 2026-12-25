@@ -37,8 +37,9 @@ import {
   updateExercise,
 } from "./routes/workout";
 import { listBackupRuns, runFullBackup } from "./services/backup";
-import { aiAnalyzeRequestSchema, deleteAiReport, listAiReports, runAiAnalysis } from "./services/ai";
+import { aiAnalyzeRequestSchema, aiDataLevelSchema, deleteAiReport, getAiDataLevel, listAiReports, runAiAnalysis, setAiDataLevel } from "./services/ai";
 import { parseBody, parsePositiveIntId } from "./lib/validation";
+import { idempotent } from "./lib/idempotency";
 
 function matchId(pathname: string, regex: RegExp): string | null {
   const m = pathname.match(regex);
@@ -85,7 +86,7 @@ export default {
           return jsonResponse(await listTasks(request, env, tz), cors);
         }
         if (pathname === "/api/tasks" && method === "POST") {
-          return jsonResponse(await createTask(request, env, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/tasks", () => createTask(request, env, tz)), cors, 201);
         }
         const taskId = matchId(pathname, /^\/api\/tasks\/(\d+)$/);
         if (taskId) {
@@ -98,7 +99,7 @@ export default {
           return jsonResponse(await listSleep(request, env), cors);
         }
         if (pathname === "/api/sleep" && method === "POST") {
-          return jsonResponse(await createSleep(request, env, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/sleep", () => createSleep(request, env, tz)), cors, 201);
         }
         const sleepId = matchId(pathname, /^\/api\/sleep\/(\d+)$/);
         if (sleepId) {
@@ -111,7 +112,7 @@ export default {
           return jsonResponse(await listMeals(request, env), cors);
         }
         if (pathname === "/api/meals" && method === "POST") {
-          return jsonResponse(await createMeal(request, env, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/meals", () => createMeal(request, env, tz)), cors, 201);
         }
         const mealId = matchId(pathname, /^\/api\/meals\/(\d+)$/);
         if (mealId) {
@@ -127,13 +128,13 @@ export default {
           return jsonResponse(await listWorkouts(request, env), cors);
         }
         if (pathname === "/api/workout/start" && method === "POST") {
-          return jsonResponse(await startWorkout(request, env, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/workout/start", () => startWorkout(request, env, tz)), cors, 201);
         }
         if (pathname === "/api/workout/end" && method === "POST") {
           return jsonResponse(await endWorkout(request, env), cors);
         }
         if (pathname === "/api/workout/exercise" && method === "POST") {
-          return jsonResponse(await addExercise(request, env), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/workout/exercise", () => addExercise(request, env)), cors, 201);
         }
         const exId = matchId(pathname, /^\/api\/workout\/exercise\/(\d+)$/);
         if (exId) {
@@ -150,7 +151,7 @@ export default {
           return jsonResponse(await listVariables(env), cors);
         }
         if (pathname === "/api/trading/variables" && method === "POST") {
-          return jsonResponse(await createVariable(request, env), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/trading/variables", () => createVariable(request, env)), cors, 201);
         }
         if (pathname === "/api/trading/stats" && method === "GET") {
           return jsonResponse(await getTradingStats(env), cors);
@@ -162,7 +163,7 @@ export default {
           return jsonResponse(await listTransfers(env), cors);
         }
         if (pathname === "/api/trading/transfers" && method === "POST") {
-          return jsonResponse(await createTransfer(request, env, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/trading/transfers", () => createTransfer(request, env, tz)), cors, 201);
         }
         const transferId = matchId(pathname, /^\/api\/trading\/transfers\/(\d+)$/);
         if (transferId && method === "DELETE") {
@@ -173,7 +174,7 @@ export default {
           return jsonResponse(await listTrades(request, env), cors);
         }
         if (pathname === "/api/trading/trades" && method === "POST") {
-          return jsonResponse(await createTrade(request, env, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/trading/trades", () => createTrade(request, env, tz)), cors, 201);
         }
         if (pathname === "/api/trading/export" && method === "GET") {
           const modeParam = url.searchParams.get("mode");
@@ -186,7 +187,7 @@ export default {
         }
         const tradeExitId = matchId(pathname, /^\/api\/trading\/trades\/(\d+)\/exits$/);
         if (tradeExitId && method === "POST") {
-          return jsonResponse(await addTradeExit(request, env, tradeExitId, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, `POST /api/trading/trades/${tradeExitId}/exits`, () => addTradeExit(request, env, tradeExitId, tz)), cors, 201);
         }
         const exitDelId = matchId(pathname, /^\/api\/trading\/exits\/(\d+)$/);
         if (exitDelId && method === "DELETE") {
@@ -194,7 +195,7 @@ export default {
         }
         const tradeCheckinId = matchId(pathname, /^\/api\/trading\/trades\/(\d+)\/checkins$/);
         if (tradeCheckinId && method === "POST") {
-          return jsonResponse(await addTradeCheckin(request, env, tradeCheckinId, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, `POST /api/trading/trades/${tradeCheckinId}/checkins`, () => addTradeCheckin(request, env, tradeCheckinId, tz)), cors, 201);
         }
         const tradeId = matchId(pathname, /^\/api\/trading\/trades\/(\d+)$/);
         if (tradeId) {
@@ -207,7 +208,7 @@ export default {
           return jsonResponse(await listFinance(request, env, tz), cors);
         }
         if (pathname === "/api/finance" && method === "POST") {
-          return jsonResponse(await createFinance(request, env, tz), cors, 201);
+          return jsonResponse(await idempotent(request, env, "POST /api/finance", () => createFinance(request, env, tz)), cors, 201);
         }
         const finId = matchId(pathname, /^\/api\/finance\/(\d+)$/);
         if (finId) {
@@ -230,7 +231,21 @@ export default {
         }
         if (pathname === "/api/ai/analyze" && method === "POST") {
           const body = await parseBody(request, aiAnalyzeRequestSchema);
-          return jsonResponse(await runAiAnalysis(env, body.days, body.focus, tz), cors, 201);
+          return jsonResponse(
+            await runAiAnalysis(env, body.days, body.focus, tz, {
+              dataLevel: body.data_level,
+              force: body.force,
+            }),
+            cors,
+            201
+          );
+        }
+        if (pathname === "/api/settings/ai-data-level" && method === "GET") {
+          return jsonResponse({ ok: true, level: await getAiDataLevel(env) }, cors);
+        }
+        if (pathname === "/api/settings/ai-data-level" && method === "PUT") {
+          const body = await parseBody(request, aiDataLevelSchema);
+          return jsonResponse(await setAiDataLevel(env, body.level), cors);
         }
         const aiReportId = matchId(pathname, /^\/api\/ai\/reports\/(\d+)$/);
         if (aiReportId && method === "DELETE") {

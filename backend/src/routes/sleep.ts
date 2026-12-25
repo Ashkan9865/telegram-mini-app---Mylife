@@ -38,7 +38,7 @@ export async function createSleep(request: Request, env: Env, tz: string) {
 
   if (!pairId) {
     if (body.type === "post_sleep") {
-      // Automatically pair with the latest unclosed pre_sleep within the last 18 hours
+      // Automatically pair with the latest unclosed pre_sleep within the last 14 hours (a forgotten pre_sleep from the night before must not pair)
       const lastPre = await env.DB.prepare(
         `SELECT s.pair_id, s.timestamp
          FROM sleep_logs s
@@ -54,7 +54,7 @@ export async function createSleep(request: Request, env: Env, tz: string) {
 
       if (lastPre) {
         const diff = diffMinutes(lastPre.timestamp, ts);
-        if (diff !== null && diff >= 0 && diff <= 18 * 60) {
+        if (diff !== null && diff >= 0 && diff <= 14 * 60) {
           pairId = lastPre.pair_id;
           if (durationMinutes === null) durationMinutes = diff;
         }
