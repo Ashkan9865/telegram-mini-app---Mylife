@@ -17,10 +17,11 @@ interface BackupRun {
 
 interface DigestDay {
   date: string;
-  tasks: { total: number; done: number };
-  sleep: { duration_minutes: number | null; quality_score: number | null; morning_energy: number | null };
-  gym: { sessions: number };
-  trading: { trades_count: number; net_pnl_usdt: number; avg_rule_adherence: number | null };
+  has_data: boolean;
+  tasks: { total: number; done: number } | null;
+  sleep: { duration_minutes: number | null; quality_score: number | null; morning_energy: number | null } | null;
+  gym: { sessions: number } | null;
+  trading: { trades_count: number; net_pnl_usdt: number; avg_rule_adherence: number | null } | null;
 }
 
 interface AiReport {
@@ -36,6 +37,7 @@ interface AiReport {
     finding: string;
     strength: "weak" | "moderate" | "strong";
     evidence: string;
+    sample_size?: number;
   }[];
   risk_alerts: string[];
   action_plan: { title: string; reason: string; priority: "high" | "medium" | "low" }[];
@@ -65,6 +67,7 @@ export function AnalyticsTab({ onToast }: { onToast: (msg: string, err?: boolean
   const [selectedDays, setSelectedDays] = useState<number>(30);
   const [selectedFocus, setSelectedFocus] = useState<AiReport["focus"]>("overview");
   const [analyzing, setAnalyzing] = useState(false);
+  const [dataLevel, setDataLevel] = useState<1 | 2 | 3>(2);
   const [running, setRunning] = useState(false);
 
   const load = useCallback(async () => {
@@ -72,12 +75,13 @@ export function AnalyticsTab({ onToast }: { onToast: (msg: string, err?: boolean
       const [b, d, r] = await Promise.all([
         api.get<{ ok: true; items: BackupRun[] }>("/api/backups"),
         api.get<{ ok: true; days: DigestDay[] }>("/api/analytics/digest"),
-        api.get<{ ok: true; ai_configured: boolean; items: AiReport[] }>("/api/ai/reports"),
+        api.get<{ ok: true; ai_configured: boolean; data_level?: number; items: AiReport[] }>("/api/ai/reports"),
       ]);
       setBackups(b.items);
       setDays(d.days.slice(-14).reverse());
       setReports(r.items);
       setAiConfigured(r.ai_configured);
+      if (r.data_level === 1 || r.data_level === 2 || r.data_level === 3) setDataLevel(r.data_level);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "خطا در بارگذاری گزارش", true);
     }
@@ -87,16 +91,27 @@ export function AnalyticsTab({ onToast }: { onToast: (msg: string, err?: boolean
     load();
   }, [load]);
 
+  async function changeDataLevel(level: 1 | 2 | 3) {
+    setDataLevel(level);
+    try {
+      await api.put("/api/settings/ai-data-level", { level });
+      onToast("سطح داده ارسالی به Gemini ذخیره شد");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "ذخیره سطح داده ناموفق بود", true);
+    }
+  }
+
   async function runAiNow() {
     setAnalyzing(true);
     try {
-      const res = await api.post<{ ok: true; report: AiReport }>("/api/ai/analyze", {
+      const res = await api.post<{ ok: true; cached?: boolean; report: AiReport }>("/api/ai/analyze", {
         days: selectedDays,
         focus: selectedFocus,
+        data_level: dataLevel,
       });
       haptic("success");
-      setReports((prev) => [res.report, ...prev]);
-      onToast("تحلیل هوشمند آماده شد");
+      setReports((prev) => [res.report, ...prev.filter((r) => r.id !== res.report.id)]);
+      onToast(res.cached ? "گزارش کش‌شده ۲۴ ساعته برگشت (بدون هزینه جدید)" : "تحلیل هوشمند آماده شد");
     } catch (err) {
       haptic("error");
       onToast(err instanceof Error ? err.message : "خطا در تحلیل AI", true);
@@ -175,6 +190,33 @@ export function AnalyticsTab({ onToast }: { onToast: (msg: string, err?: boolean
           </select>
         </div>
 
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-semibold text-zinc-400">سطح داده ارسالی به Gemini</div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {([
+              { level: 1 as const, label: "۱: فقط اعداد" },
+              { level: 2 as const, label: "۲: برچسب‌ها" },
+              { level: 3 as const, label: "۳: متن کامل" },
+            ]).map((o) => (
+              <button
+                key={o.level}
+                type="button"
+                onClick={() => changeDataLevel(o.level)}
+                className={`py-1.5 rounded-xl border text-[11px] font-medium transition ${
+                  dataLevel === o.level
+                    ? "bg-indigo-600/25 border-indigo-500 text-indigo-200"
+                    : "bg-zinc-900 border-zinc-800 text-zinc-400"
+                }`}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[10px] text-zinc-500 leading-relaxed">
+            سطح ۲ پیش‌فرض است: نام غذا و یادداشت خام ارسال نمی‌شود و به‌جای آن برچسب‌هایی مثل سنگین/سبک، پروتئین بالا، کافئین‌دار و استرس/خستگی می‌رود تا ارتباط‌سنجی حفظ شود.
+          </p>
+        </div>
+
         <SubmitButton variant="primary" loading={analyzing} onClick={runAiNow}>
           اجرای تحلیل همبستگی با Gemini
         </SubmitButton>
@@ -214,7 +256,7 @@ export function AnalyticsTab({ onToast }: { onToast: (msg: string, err?: boolean
                       <span className={`text-[10px] px-1.5 py-0.5 rounded border ${st.cls}`}>{st.label}</span>
                     </div>
                     <div className="text-xs text-zinc-200 leading-relaxed">{c.finding}</div>
-                    <div className="text-[10px] text-zinc-500">{c.evidence}</div>
+                    <div className="text-[10px] text-zinc-500">{c.evidence}{typeof c.sample_size === "number" ? ` • نمونه: ${c.sample_size}` : ""}</div>
                   </div>
                 );
               })}
@@ -281,14 +323,16 @@ export function AnalyticsTab({ onToast }: { onToast: (msg: string, err?: boolean
               <div>
                 <div dir="ltr" className="font-semibold text-zinc-200 text-right tabular-nums">{d.date}</div>
                 <div className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
-                  تسک: {d.tasks.done}/{d.tasks.total} • خواب: {d.sleep.quality_score ?? "—"}/5 • باشگاه: {d.gym.sessions}
+                  {d.has_data
+                    ? `تسک: ${d.tasks ? `${d.tasks.done}/${d.tasks.total}` : "—"} • خواب: ${d.sleep?.quality_score ?? "—"}/5 • باشگاه: ${d.gym?.sessions ?? 0}`
+                    : "بدون ثبت"}
                 </div>
               </div>
               <div className="text-left tabular-nums">
-                <div dir="ltr" className={`font-bold ${d.trading.net_pnl_usdt >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                  {d.trading.trades_count > 0 ? `${d.trading.net_pnl_usdt >= 0 ? "+" : ""}${d.trading.net_pnl_usdt}$` : "—"}
+                <div dir="ltr" className={`font-bold ${(d.trading?.net_pnl_usdt ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                  {d.trading && d.trading.trades_count > 0 ? `${d.trading.net_pnl_usdt >= 0 ? "+" : ""}${d.trading.net_pnl_usdt}$` : "—"}
                 </div>
-                <div className="text-[10px] text-zinc-500">انضباط: {d.trading.avg_rule_adherence ?? "—"}</div>
+                <div className="text-[10px] text-zinc-500">انضباط: {d.trading?.avg_rule_adherence ?? "—"}</div>
               </div>
             </div>
           ))

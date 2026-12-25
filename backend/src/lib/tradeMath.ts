@@ -114,7 +114,7 @@ export function computeTradeExit(params: {
 }
 
 export function classifyOutcome(closedPct: number, netPnlUsdt: number): "open" | "win" | "loss" | "breakeven" {
-  if (closedPct <= 0) return "open";
+  if (closedPct < 99.99) return "open"; // partial exits are not win/loss yet
   if (netPnlUsdt > 0.01) return "win";
   if (netPnlUsdt < -0.01) return "loss";
   return "breakeven";

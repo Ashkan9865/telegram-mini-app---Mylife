@@ -35,7 +35,7 @@ export async function listWorkouts(request: Request, env: Env) {
   const sessions = await env.DB.prepare(
     `SELECT s.*,
        (SELECT COUNT(*) FROM workout_exercises e WHERE e.session_id = s.id) AS exercise_count,
-       (SELECT COALESCE(SUM(e.sets * e.reps * e.weight), 0) FROM workout_exercises e WHERE e.session_id = s.id) AS total_volume
+       (SELECT COALESCE(SUM(e.sets * e.reps * e.weight * CASE WHEN e.weight_unit = 'lb' THEN 0.45359237 ELSE 1 END), 0) FROM workout_exercises e WHERE e.session_id = s.id) AS total_volume_kg
      FROM workout_sessions s
      WHERE s.deleted_at IS NULL
      ORDER BY s.check_in_time DESC, s.id DESC
@@ -60,7 +60,9 @@ export async function startWorkout(request: Request, env: Env, tz: string) {
   const now = nowIso();
   const localDate = toLocalDate(now, tz);
 
-  const res = await env.DB.prepare(
+  let res;
+  try {
+    res = await env.DB.prepare(
     `INSERT INTO workout_sessions
       (local_date, check_in_time, workout_type, pre_energy, pre_mood, pre_stress, note, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -77,6 +79,10 @@ export async function startWorkout(request: Request, env: Env, tz: string) {
       now
     )
     .run();
+  } catch {
+    // Partial unique index uq_one_active_workout: a concurrent start won.
+    throw new AppError("یک جلسه تمرین فعال از قبل باز است", 409, "SESSION_ALREADY_OPEN");
+  }
 
   return { ok: true, session_id: res.meta.last_row_id, local_date: localDate };
 }

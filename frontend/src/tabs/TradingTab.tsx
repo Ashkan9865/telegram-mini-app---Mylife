@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Calculator, Download, Plus, ArrowLeftRight, Brain, CheckSquare, Trash2, LogOut } from "lucide-react";
 import { api } from "../lib/api";
 import { formatDuration, formatNum } from "../lib/format";
-import { haptic } from "../lib/telegram";
+import { haptic, setBackButtonHandler } from "../lib/telegram";
+import { useFormDraft } from "../lib/draft";
 import type { Trade, TradingVariable } from "../types";
 import { BottomSheet, ChipMultiSelect, ScorePicker, SectionTitle, SubmitButton } from "../components/ui";
 import { PositionCalculator } from "../components/PositionCalculator";
@@ -25,7 +26,7 @@ interface TradingStatsResponse {
     breakevens: number;
     open_positions: number;
     win_rate_pct: number;
-    profit_factor: number;
+    profit_factor: number | null;
     avg_rr: number | null;
     avg_duration_min: number | null;
     max_drawdown_pct: number;
@@ -108,6 +109,77 @@ export function TradingTab({ onToast }: { onToast: (msg: string, err?: boolean) 
   const [trAmount, setTrAmount] = useState("");
   const [trNote, setTrNote] = useState("");
 
+  // Phase 2 drafts: the long new-trade form and the exit modal survive tab
+  // switches and app closes; cleared after a successful save.
+  const newTradeDirty =
+    entryPrice.trim() !== "" || marginUsdt.trim() !== "" || slPrice.trim() !== "" ||
+    tpPrice.trim() !== "" || memo.trim() !== "" || tag.trim() !== "" ||
+    preBodyNote.trim() !== "" || preSelfTalk.trim() !== "";
+  const clearNewTradeDraft = useFormDraft(
+    "trading-new",
+    {
+      marketType, symbol, exchange, strategy, side, orderType, timeframe, entryPrice,
+      marginUsdt, leverage, feeRate, slPrice, tpPrice, tag, screenshot, checklist, memo,
+      prePrimaryEmotion, preEmotionTags, preEnergy, preStress, preConfidence, preFocus,
+      preFomo, preBodyNote, preSelfTalk,
+    },
+    newTradeDirty,
+    (d) => {
+      const rec = d as Record<string, unknown>;
+      const str = (k: string, set: (v: string) => void) => { if (typeof rec[k] === "string") set(rec[k] as string); };
+      const num = (k: string, set: (v: number) => void) => { if (typeof rec[k] === "number") set(rec[k] as number); };
+      str("marketType", (v) => setMarketType(v as Trade["market_type"]));
+      str("symbol", setSymbol); str("exchange", setExchange); str("strategy", setStrategy);
+      str("side", (v) => setSide(v as "LONG" | "SHORT"));
+      str("orderType", (v) => setOrderType(v as "Market" | "Limit" | "Stop"));
+      str("timeframe", setTimeframe); str("entryPrice", setEntryPrice);
+      str("marginUsdt", setMarginUsdt); str("leverage", setLeverage); str("feeRate", setFeeRate);
+      str("slPrice", setSlPrice); str("tpPrice", setTpPrice); str("tag", setTag);
+      str("screenshot", setScreenshot); str("memo", setMemo);
+      if (d.checklist && typeof d.checklist === "object") setChecklist(d.checklist as Record<string, boolean>);
+      str("prePrimaryEmotion", setPrePrimaryEmotion);
+      if (Array.isArray(d.preEmotionTags)) setPreEmotionTags(d.preEmotionTags as string[]);
+      num("preEnergy", setPreEnergy); num("preStress", setPreStress);
+      num("preConfidence", setPreConfidence); num("preFocus", setPreFocus); num("preFomo", setPreFomo);
+      str("preBodyNote", setPreBodyNote); str("preSelfTalk", setPreSelfTalk);
+    }
+  );
+  const exitDirty = exitPrice.trim() !== "" || exitNote.trim() !== "" || postLesson.trim() !== "" || postSelfTalk.trim() !== "";
+  const clearExitDraft = useFormDraft(
+    "trading-exit",
+    {
+      exitPrice, exitPct, exitType, exitTracking, exitFeeRate, exitNote, postEmotion,
+      postEmotionTags, postEnergy, postStress, postConfidence, postRuleAdherence,
+      postMistakes, postFollowedChecklist, postFollowedPlan, postLesson, postSelfTalk,
+    },
+    exitDirty,
+    (d) => {
+      const rec = d as Record<string, unknown>;
+      const str = (k: string, set: (v: string) => void) => { if (typeof rec[k] === "string") set(rec[k] as string); };
+      const num = (k: string, set: (v: number) => void) => { if (typeof rec[k] === "number") set(rec[k] as number); };
+      str("exitPrice", setExitPrice); str("exitPct", setExitPct);
+      str("exitType", (v) => setExitType(v as "TP" | "SL" | "BE" | "MANUAL" | "LIQ"));
+      str("exitTracking", setExitTracking); str("exitFeeRate", setExitFeeRate); str("exitNote", setExitNote);
+      str("postEmotion", setPostEmotion);
+      if (Array.isArray(d.postEmotionTags)) setPostEmotionTags(d.postEmotionTags as string[]);
+      num("postEnergy", setPostEnergy); num("postStress", setPostStress);
+      num("postConfidence", setPostConfidence); num("postRuleAdherence", setPostRuleAdherence);
+      if (Array.isArray(d.postMistakes)) setPostMistakes(d.postMistakes as string[]);
+      if (typeof d.postFollowedChecklist === "boolean") setPostFollowedChecklist(d.postFollowedChecklist);
+      if (typeof d.postFollowedPlan === "boolean") setPostFollowedPlan(d.postFollowedPlan);
+      str("postLesson", setPostLesson); str("postSelfTalk", setPostSelfTalk);
+    }
+  );
+
+  // Native BackButton closes an open modal before leaving the tab.
+  useEffect(() => {
+    if (exitTrade) setBackButtonHandler(() => setExitTrade(null));
+    else if (checkinTrade) setBackButtonHandler(() => setCheckinTrade(null));
+    else if (transferOpen) setBackButtonHandler(() => setTransferOpen(false));
+    else setBackButtonHandler(() => window.dispatchEvent(new CustomEvent("mylife:back-to-today")));
+    return () => setBackButtonHandler(null);
+  }, [exitTrade, checkinTrade, transferOpen]);
+
   const load = useCallback(async () => {
     try {
       const [s, t, v] = await Promise.all([
@@ -174,6 +246,7 @@ export function TradingTab({ onToast }: { onToast: (msg: string, err?: boolean) 
         },
       });
       haptic("success");
+      clearNewTradeDraft();
       onToast("پوزیشن با چک‌این احساسی قبل ترید ثبت شد");
       setEntryPrice("");
       setMarginUsdt("");
@@ -218,6 +291,7 @@ export function TradingTab({ onToast }: { onToast: (msg: string, err?: boolean) 
         },
       });
       haptic("success");
+      clearExitDraft();
       onToast("خروج و چک‌این بعد پوزیشن ثبت شد");
       setExitTrade(null);
       setExitPrice("");
@@ -336,7 +410,7 @@ export function TradingTab({ onToast }: { onToast: (msg: string, err?: boolean) 
         </div>
         <div className="grid grid-cols-4 gap-1.5 text-center text-[10px] pt-2 border-t border-zinc-800/80">
           <div><div className="text-zinc-500">Win Rate</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.win_rate_pct ?? 0}%</div></div>
-          <div><div className="text-zinc-500">PF</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.profit_factor ?? 0}</div></div>
+          <div><div className="text-zinc-500">PF</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.profit_factor ?? "—"}</div></div>
           <div><div className="text-zinc-500">Avg R</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.avg_rr ?? "—"}</div></div>
           <div><div className="text-zinc-500">DD%</div><div dir="ltr" className="font-semibold tabular-nums text-rose-300">{stats?.stats.max_drawdown_pct ?? 0}%</div></div>
         </div>

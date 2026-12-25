@@ -2,6 +2,17 @@ import type { Currency, Env } from "../types";
 import { parseJsonSafe } from "../lib/errors";
 import { addDaysToLocalDate, isValidIsoDateString, toLocalDate } from "../lib/time";
 import { round } from "../lib/tradeMath";
+import {
+  DEFAULT_AI_DATA_LEVEL,
+  dateRange,
+  mealTags,
+  parseAiDataLevel,
+  sleepNightDates,
+  tagsFromText,
+  type AiDataLevel,
+  type MealTagInput,
+  type SleepRowLike,
+} from "../lib/aiData";
 
 export async function getTodaySummary(env: Env, tz: string) {
   const today = toLocalDate(new Date(), tz);
@@ -76,21 +87,31 @@ export async function getTodaySummary(env: Env, tz: string) {
 }
 
 /**
- * Generates a normalized, cross-domain daily digest structured specifically
- * for future AI pattern-mining (e.g., Gemini API correlations:
- * sleep vs trading discipline/PnL, meals vs gym energy, spending vs stress).
+ * Normalized cross-domain daily digest for Gemini pattern-mining.
+ * Phase 3: every calendar day in range is present (empty days are explicit
+ * nulls, never dropped); a sleep night is one unit dated by wake-up morning
+ * so pre-sleep caffeine/stress attaches to the correct night; content is
+ * filtered by the user's AI data level (1 numbers, 2 tags [default], 3 raw).
  */
 export async function buildAiDailyDigest(
   env: Env,
   fromDate: string,
-  toDate: string
+  toDate: string,
+  level: AiDataLevel = DEFAULT_AI_DATA_LEVEL,
+  tz = "Asia/Tehran"
 ): Promise<{
   schema_version: string;
   generated_at: string;
   timezone: string;
+  data_level: AiDataLevel;
   range: { from: string; to: string };
   days: Record<string, unknown>[];
 }> {
+  // Sleep pairs can cross the range edge (pre evening before `from`, post
+  // morning of `from`), so widen the sleep query by one day each side.
+  const sleepFrom = addDaysToLocalDate(fromDate, -1);
+  const sleepTo = addDaysToLocalDate(toDate, 1);
+
   const [tasksRes, sleepRes, mealsRes, workoutsRes, tradesRes, checkinsRes, financeRes] =
     await Promise.all([
       env.DB.prepare(
@@ -99,64 +120,71 @@ export async function buildAiDailyDigest(
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT local_date, type, energy_level, stress_level, quality_score, duration_minutes, caffeine_before, screen_before, mood_tags_json FROM sleep_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT pair_id, timestamp, local_date, type, energy_level, stress_level, quality_score, duration_minutes, caffeine_before, screen_before, mood_tags_json, note FROM sleep_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+      )
+        .bind(sleepFrom, sleepTo)
+        .all<Record<string, unknown>>(),
+      env.DB.prepare(
+        "SELECT local_date, pair_id, type, meal_slot, meal_name, hunger_level, fullness_level, energy_level, quality_score, protein_g, carbs_g, fats_g, note FROM meal_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT local_date, pair_id, type, meal_slot, meal_name, hunger_level, fullness_level, energy_level, quality_score, protein_g, carbs_g, fats_g FROM meal_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT id, local_date, workout_type, pre_energy, pre_stress, pre_mood, post_energy, post_pump, post_soreness, post_mood, note FROM workout_sessions WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT id, local_date, workout_type, pre_energy, pre_stress, post_energy, post_pump, post_soreness FROM workout_sessions WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT id, entry_local_date, market_type, symbol, side, strategy, status, outcome, total_net_pnl_usdt, actual_rr, checklist_score, mistake_tags_json, memo FROM trades WHERE entry_local_date BETWEEN ? AND ? AND deleted_at IS NULL"
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT id, entry_local_date, market_type, symbol, side, strategy, status, outcome, total_net_pnl_usdt, actual_rr, checklist_score, mistake_tags_json FROM trades WHERE entry_local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT local_date, phase, primary_emotion, emotion_tags_json, energy_level, stress_level, confidence_level, focus_level, fomo_urge, rule_adherence, body_state_note, trigger_note, self_talk, lesson_learned FROM trade_checkins WHERE local_date BETWEEN ? AND ?"
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT local_date, phase, primary_emotion, emotion_tags_json, energy_level, stress_level, confidence_level, focus_level, fomo_urge, rule_adherence FROM trade_checkins WHERE local_date BETWEEN ? AND ?"
-      )
-        .bind(fromDate, toDate)
-        .all<Record<string, unknown>>(),
-      env.DB.prepare(
-        "SELECT local_date, kind, currency, category, amount_minor FROM finance_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT local_date, kind, currency, category, amount_minor, note FROM finance_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
     ]);
 
-  const dateSet = new Set<string>();
-  const addDate = (d: unknown) => {
-    if (typeof d === "string" && isValidIsoDateString(d)) dateSet.add(d);
-  };
-  tasksRes.results.forEach((r) => addDate(r.local_date));
-  sleepRes.results.forEach((r) => addDate(r.local_date));
-  mealsRes.results.forEach((r) => addDate(r.local_date));
-  workoutsRes.results.forEach((r) => addDate(r.local_date));
-  tradesRes.results.forEach((r) => addDate(r.entry_local_date));
-  checkinsRes.results.forEach((r) => addDate(r.local_date));
-  financeRes.results.forEach((r) => addDate(r.local_date));
-
-  const sortedDates = Array.from(dateSet).sort();
-
   const avg = (nums: number[]) =>
     nums.length ? round(nums.reduce((a, b) => a + b, 0) / nums.length, 2) : null;
+  const nums = (rows: Record<string, unknown>[], key: string) =>
+    rows.map((r) => r[key]).filter((v): v is number => typeof v === "number");
+  const uniq = (arr: string[]) => Array.from(new Set(arr.filter(Boolean)));
 
-  const days = sortedDates.map((date) => {
+  const nightDates = sleepNightDates(
+    sleepRes.results as unknown as SleepRowLike[],
+    tz
+  );
+  const sleepByNight = new Map<string, Record<string, unknown>[]>();
+  for (const r of sleepRes.results) {
+    const night = nightDates.get(String(r.pair_id));
+    if (!night || night < fromDate || night > toDate) continue;
+    const list = sleepByNight.get(night) ?? [];
+    list.push(r);
+    sleepByNight.set(night, list);
+  }
+
+  const days = dateRange(fromDate, toDate).map((date) => {
     const dayTasks = tasksRes.results.filter((r) => r.local_date === date);
-    const daySleep = sleepRes.results.filter((r) => r.local_date === date);
+    const daySleep = sleepByNight.get(date) ?? [];
     const dayMeals = mealsRes.results.filter((r) => r.local_date === date);
     const dayWorkouts = workoutsRes.results.filter((r) => r.local_date === date);
     const dayTrades = tradesRes.results.filter((r) => r.entry_local_date === date);
     const dayCheckins = checkinsRes.results.filter((r) => r.local_date === date);
     const dayFinance = financeRes.results.filter((r) => r.local_date === date);
 
-    // Compute paired meal energy deltas (post - pre)
+    const hasData =
+      dayTasks.length + daySleep.length + dayMeals.length + dayWorkouts.length +
+        dayTrades.length + dayCheckins.length + dayFinance.length >
+      0;
+
+    // Paired meal energy deltas (post - pre), keyed by pair_id.
     const mealPairs = new Map<string, { pre?: number; post?: number }>();
     for (const m of dayMeals) {
       const pid = String(m.pair_id);
@@ -183,90 +211,156 @@ export async function buildAiDailyDigest(
       financeTotals[cur]![kind] = round((financeTotals[cur]![kind] ?? 0) + val, 2);
     }
 
+    const sleepSection = daySleep.length
+      ? {
+          duration_minutes: avg(nums(postSleep, "duration_minutes")),
+          quality_score: avg(nums(postSleep, "quality_score")),
+          morning_energy: avg(nums(postSleep, "energy_level")),
+          pre_sleep_stress: avg(nums(preSleep, "stress_level")),
+          caffeine_before: preSleep.some((s) => s.caffeine_before === 1),
+          screen_before: preSleep.some((s) => s.screen_before === 1),
+          ...(level >= 2
+            ? {
+                mood_tags: uniq(
+                  daySleep.flatMap((s) => parseJsonSafe<string[]>(s.mood_tags_json as string, []))
+                ),
+                note_tags: uniq(daySleep.flatMap((s) => tagsFromText(s.note as string))),
+              }
+            : {}),
+          ...(level === 3 ? { notes: daySleep.map((s) => s.note).filter(Boolean) } : {}),
+        }
+      : null;
+
+    const mealsSection = dayMeals.length
+      ? {
+          logs_count: dayMeals.length,
+          avg_quality: avg(nums(dayMeals, "quality_score")),
+          avg_energy_delta: avg(mealEnergyDeltas),
+          // Protein counted once per meal (post_meal rows only, not pre+post).
+          total_protein_g: round(
+            dayMeals
+              .filter((m) => m.type === "post_meal")
+              .reduce((acc, m) => acc + (typeof m.protein_g === "number" ? m.protein_g : 0), 0),
+            1
+          ),
+          ...(level >= 2
+            ? { meal_tags: uniq(dayMeals.flatMap((m) => mealTags(m as MealTagInput))) }
+            : {}),
+          ...(level === 3
+            ? {
+                meal_names: dayMeals.map((m) => m.meal_name).filter(Boolean),
+                notes: dayMeals.map((m) => m.note).filter(Boolean),
+              }
+            : {}),
+        }
+      : null;
+
+    const gymSection = dayWorkouts.length
+      ? {
+          sessions: dayWorkouts.length,
+          avg_pre_energy: avg(nums(dayWorkouts, "pre_energy")),
+          avg_post_energy: avg(nums(dayWorkouts, "post_energy")),
+          avg_pre_stress: avg(nums(dayWorkouts, "pre_stress")),
+          ...(level >= 2
+            ? {
+                note_tags: uniq(
+                  dayWorkouts.flatMap((w) =>
+                    tagsFromText(w.pre_mood as string, w.post_mood as string, w.note as string)
+                  )
+                ),
+              }
+            : {}),
+          ...(level === 3
+            ? { workout_types: dayWorkouts.map((w) => w.workout_type).filter(Boolean) }
+            : {}),
+        }
+      : null;
+
     const mistakes: string[] = [];
     dayTrades.forEach((t) => {
       mistakes.push(...parseJsonSafe<string[]>(t.mistake_tags_json as string, []));
     });
-
     const emotions: string[] = [];
     dayCheckins.forEach((c) => {
       if (c.primary_emotion) emotions.push(String(c.primary_emotion));
       emotions.push(...parseJsonSafe<string[]>(c.emotion_tags_json as string, []));
     });
 
+    const tradingSection =
+      dayTrades.length || dayCheckins.length
+        ? {
+            trades_count: dayTrades.length,
+            wins: dayTrades.filter((t) => t.outcome === "win").length,
+            losses: dayTrades.filter((t) => t.outcome === "loss").length,
+            net_pnl_usdt: round(
+              dayTrades.reduce((acc, t) => acc + Number(t.total_net_pnl_usdt ?? 0), 0),
+              2
+            ),
+            avg_rr: avg(nums(dayTrades, "actual_rr")),
+            avg_checklist_score: avg(nums(dayTrades, "checklist_score")),
+            avg_rule_adherence: avg(nums(dayCheckins, "rule_adherence")),
+            avg_stress: avg(nums(dayCheckins, "stress_level")),
+            avg_fomo_urge: avg(nums(dayCheckins, "fomo_urge")),
+            ...(level >= 2
+              ? {
+                  top_emotions: uniq(emotions),
+                  mistakes: uniq(mistakes),
+                  note_tags: uniq(
+                    dayCheckins.flatMap((c) =>
+                      tagsFromText(
+                        c.body_state_note as string,
+                        c.trigger_note as string,
+                        c.self_talk as string,
+                        c.lesson_learned as string
+                      )
+                    )
+                  ),
+                }
+              : {}),
+            ...(level === 3
+              ? {
+                  symbols: uniq(dayTrades.map((t) => String(t.symbol ?? ""))),
+                  strategies: uniq(dayTrades.map((t) => String(t.strategy ?? ""))),
+                  memos: dayTrades.map((t) => t.memo).filter(Boolean),
+                }
+              : {}),
+          }
+        : null;
+
     return {
       date,
-      tasks: {
-        total: dayTasks.length,
-        done: dayTasks.filter((t) => t.is_done === 1).length,
-        completion_rate: dayTasks.length
-          ? round(dayTasks.filter((t) => t.is_done === 1).length / dayTasks.length, 2)
-          : null,
-      },
-      sleep: {
-        duration_minutes:
-          avg(postSleep.map((s) => s.duration_minutes).filter((v): v is number => typeof v === "number")),
-        quality_score:
-          avg(postSleep.map((s) => s.quality_score).filter((v): v is number => typeof v === "number")),
-        morning_energy:
-          avg(postSleep.map((s) => s.energy_level).filter((v): v is number => typeof v === "number")),
-        pre_sleep_stress:
-          avg(preSleep.map((s) => s.stress_level).filter((v): v is number => typeof v === "number")),
-        caffeine_before: preSleep.some((s) => s.caffeine_before === 1),
-        screen_before: preSleep.some((s) => s.screen_before === 1),
-      },
-      meals: {
-        logs_count: dayMeals.length,
-        avg_quality: avg(
-          dayMeals.map((m) => m.quality_score).filter((v): v is number => typeof v === "number")
-        ),
-        avg_energy_delta: avg(mealEnergyDeltas),
-        total_protein_g: round(
-          dayMeals.reduce((acc, m) => acc + (typeof m.protein_g === "number" ? m.protein_g : 0), 0),
-          1
-        ),
-      },
-      gym: {
-        sessions: dayWorkouts.length,
-        avg_pre_energy: avg(
-          dayWorkouts.map((w) => w.pre_energy).filter((v): v is number => typeof v === "number")
-        ),
-        avg_post_energy: avg(
-          dayWorkouts.map((w) => w.post_energy).filter((v): v is number => typeof v === "number")
-        ),
-      },
-      trading: {
-        trades_count: dayTrades.length,
-        wins: dayTrades.filter((t) => t.outcome === "win").length,
-        losses: dayTrades.filter((t) => t.outcome === "loss").length,
-        net_pnl_usdt: round(
-          dayTrades.reduce((acc, t) => acc + Number(t.total_net_pnl_usdt ?? 0), 0),
-          2
-        ),
-        avg_rr: avg(dayTrades.map((t) => t.actual_rr).filter((v): v is number => typeof v === "number")),
-        avg_checklist_score: avg(
-          dayTrades.map((t) => t.checklist_score).filter((v): v is number => typeof v === "number")
-        ),
-        avg_rule_adherence: avg(
-          dayCheckins.map((c) => c.rule_adherence).filter((v): v is number => typeof v === "number")
-        ),
-        avg_stress: avg(
-          dayCheckins.map((c) => c.stress_level).filter((v): v is number => typeof v === "number")
-        ),
-        avg_fomo_urge: avg(
-          dayCheckins.map((c) => c.fomo_urge).filter((v): v is number => typeof v === "number")
-        ),
-        top_emotions: Array.from(new Set(emotions)),
-        mistakes: Array.from(new Set(mistakes)),
-      },
-      finance: financeTotals,
+      has_data: hasData,
+      tasks: dayTasks.length
+        ? {
+            total: dayTasks.length,
+            done: dayTasks.filter((t) => t.is_done === 1).length,
+            completion_rate: round(
+              dayTasks.filter((t) => t.is_done === 1).length / dayTasks.length,
+              2
+            ),
+          }
+        : null,
+      sleep: sleepSection,
+      meals: mealsSection,
+      gym: gymSection,
+      trading: tradingSection,
+      finance: dayFinance.length
+        ? {
+            totals: financeTotals,
+            ...(level >= 2
+              ? { categories: uniq(dayFinance.map((f) => String(f.category ?? ""))) }
+              : {}),
+            ...(level === 3 ? { notes: dayFinance.map((f) => f.note).filter(Boolean) } : {}),
+          }
+        : null,
     };
   });
 
   return {
-    schema_version: "2.0",
+    schema_version: "3.0",
     generated_at: new Date().toISOString(),
-    timezone: "Asia/Tehran",
+    timezone: tz,
+    data_level: level,
     range: { from: fromDate, to: toDate },
     days,
   };
@@ -282,6 +376,7 @@ export async function getAnalyticsDigest(request: Request, env: Env, tz: string)
   const fromDate =
     fromParam && isValidIsoDateString(fromParam) ? fromParam : addDaysToLocalDate(toDate, -29);
 
-  const digest = await buildAiDailyDigest(env, fromDate, toDate);
+  const level = parseAiDataLevel(url.searchParams.get("level") ?? DEFAULT_AI_DATA_LEVEL);
+  const digest = await buildAiDailyDigest(env, fromDate, toDate, level, tz);
   return { ok: true, ...digest };
 }

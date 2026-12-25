@@ -30,23 +30,27 @@ export async function createMeal(request: Request, env: Env, tz: string) {
 
   if (!pairId) {
     if (body.type === "post_meal") {
-      // Auto-pair with latest unmatched pre_meal within last 4 hours
+      // Auto-pair with latest unmatched pre_meal of the SAME meal slot within 3 hours
+      // (slot 'other' matches any slot; a lunch pre must not pair with a dinner post)
       const lastPre = await env.DB.prepare(
         `SELECT m.pair_id, m.timestamp, m.meal_name, m.meal_slot
          FROM meal_logs m
          WHERE m.type = 'pre_meal'
            AND m.deleted_at IS NULL
+           AND (? = 'other' OR m.meal_slot = ? OR m.meal_slot = 'other')
            AND NOT EXISTS (
              SELECT 1 FROM meal_logs p
              WHERE p.pair_id = m.pair_id AND p.type = 'post_meal' AND p.deleted_at IS NULL
            )
          ORDER BY m.timestamp DESC
          LIMIT 1`
-      ).first<{ pair_id: string; timestamp: string; meal_name: string; meal_slot: string }>();
+      )
+        .bind(mealSlot, mealSlot)
+        .first<{ pair_id: string; timestamp: string; meal_name: string; meal_slot: string }>();
 
       if (lastPre) {
         const diff = diffMinutes(lastPre.timestamp, ts);
-        if (diff !== null && diff >= 0 && diff <= 240) {
+        if (diff !== null && diff >= 0 && diff <= 180) {
           pairId = lastPre.pair_id;
           if (!mealName) mealName = lastPre.meal_name;
           if (mealSlot === "other" && lastPre.meal_slot) {

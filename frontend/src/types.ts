@@ -80,7 +80,7 @@ export interface WorkoutSession {
   post_mood: string;
   note: string;
   exercise_count?: number;
-  total_volume?: number;
+  total_volume_kg?: number;
 }
 
 export interface TradingVariable {
