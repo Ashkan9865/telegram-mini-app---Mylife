@@ -8,6 +8,8 @@ import type { Trade, TradingVariable } from "../types";
 import { BottomSheet, ChipMultiSelect, LiveClock, ScorePicker, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
 import { PositionCalculator } from "../components/PositionCalculator";
+import { TradingInsights, tradeScore } from "../components/moneyPanels";
+import { normalizeNumericText, numberOrNull, optionalNumber, requiredNumber } from "../lib/numbers";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -162,7 +164,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [filterSymbol, setFilterSymbol] = useState("");
   const [appliedFilter, setAppliedFilter] = useState({ status: "", market: "", symbol: "" });
   const [transfers, setTransfers] = useState<TransferEntry[]>([]);
-  const [calcDefaults, setCalcDefaults] = useState({ leverage: 10, rr: 2 });
+  const [calcDefaults, setCalcDefaults] = useState<{ leverage?: number; rr?: number }>({});
   const journalScrollRef = useRef(0);
   const defaultsAppliedRef = useRef(false);
 
@@ -173,17 +175,17 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [showOptional, setShowOptional] = useState(false);
   const [showPastTime, setShowPastTime] = useState(false);
   const [entryLocal, setEntryLocal] = useState(""); // datetime-local, empty = auto now
-  const [marketType, setMarketType] = useState("crypto");
-  const [symbol, setSymbol] = useState("BTCUSDT");
-  const [exchange, setExchange] = useState("Toobit");
-  const [strategy, setStrategy] = useState("pullback");
+  const [marketType, setMarketType] = useState("");
+  const [symbol, setSymbol] = useState("");
+  const [exchange, setExchange] = useState("");
+  const [strategy, setStrategy] = useState("");
   const [side, setSide] = useState<"LONG" | "SHORT">("LONG");
-  const [orderType, setOrderType] = useState("Limit");
-  const [timeframe, setTimeframe] = useState("1h");
+  const [orderType, setOrderType] = useState("");
+  const [timeframe, setTimeframe] = useState("");
   const [entryPrice, setEntryPrice] = useState("");
   const [marginUsdt, setMarginUsdt] = useState("");
-  const [leverage, setLeverage] = useState("10");
-  const [feeRate, setFeeRate] = useState("0.05");
+  const [leverage, setLeverage] = useState("");
+  const [feeRate, setFeeRate] = useState("");
   const [slPrice, setSlPrice] = useState("");
   const [tpPrice, setTpPrice] = useState("");
   const [tag, setTag] = useState("");
@@ -210,10 +212,10 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   // Modals: Exit / Post-position check-in / Transfer
   const [exitTrade, setExitTrade] = useState<Trade | null>(null);
   const [exitPrice, setExitPrice] = useState("");
-  const [exitPct, setExitPct] = useState("100");
-  const [exitType, setExitType] = useState("TP");
-  const [exitTracking, setExitTracking] = useState("hit_tp");
-  const [exitFeeRate, setExitFeeRate] = useState("0.05");
+  const [exitPct, setExitPct] = useState("");
+  const [exitType, setExitType] = useState("");
+  const [exitTracking, setExitTracking] = useState("");
+  const [exitFeeRate, setExitFeeRate] = useState("");
   const [exitNote, setExitNote] = useState("");
   const [exitLocal, setExitLocal] = useState("");
   const [showExitPastTime, setShowExitPastTime] = useState(false);
@@ -318,35 +320,38 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
   const exitDirty =
     exitPrice.trim() !== "" || exitNote.trim() !== "" || exitLocal !== "" || postTouched;
+  const applyExitDraft = useCallback((d: Record<string, unknown>) => {
+    const str = (k: string, set: (v: string) => void) => { if (typeof d[k] === "string") set(d[k] as string); };
+    const score = (k: string, set: (v: number | null) => void) => {
+      if (typeof d[k] === "number" || d[k] === null) set(d[k] as number | null);
+    };
+    str("exitPrice", setExitPrice); str("exitPct", setExitPct);
+    str("exitType", setExitType);
+    str("exitTracking", setExitTracking); str("exitFeeRate", setExitFeeRate); str("exitNote", setExitNote);
+    str("exitLocal", setExitLocal); setShowExitPastTime(Boolean(d.exitLocal));
+    str("postEmotion", setPostEmotion);
+    if (Array.isArray(d.postEmotionTags)) setPostEmotionTags(d.postEmotionTags as string[]);
+    score("postEnergy", setPostEnergy); score("postStress", setPostStress);
+    score("postConfidence", setPostConfidence); score("postRuleAdherence", setPostRuleAdherence);
+    if (Array.isArray(d.postMistakes)) setPostMistakes(d.postMistakes as string[]);
+    if (typeof d.postFollowedChecklist === "boolean" || d.postFollowedChecklist === null)
+      setPostFollowedChecklist(d.postFollowedChecklist as boolean | null);
+    if (typeof d.postFollowedPlan === "boolean" || d.postFollowedPlan === null)
+      setPostFollowedPlan(d.postFollowedPlan as boolean | null);
+    str("postLesson", setPostLesson); str("postSelfTalk", setPostSelfTalk);
+  }, []);
+  // Exit draft is keyed by trade.id (C3): trade A's typed exit price and
+  // emotions can never appear on trade B. Paused while no sheet is open.
   const clearExitDraft = useFormDraft(
-    "trading-exit",
+    exitTrade ? `trading-exit-${exitTrade.id}` : "trading-exit-none",
     {
       exitPrice, exitPct, exitType, exitTracking, exitFeeRate, exitNote, exitLocal, postEmotion,
       postEmotionTags, postEnergy, postStress, postConfidence, postRuleAdherence,
       postMistakes, postFollowedChecklist, postFollowedPlan, postLesson, postSelfTalk,
     },
     exitDirty,
-    (d) => {
-      const rec = d as Record<string, unknown>;
-      const str = (k: string, set: (v: string) => void) => { if (typeof rec[k] === "string") set(rec[k] as string); };
-      const score = (k: string, set: (v: number | null) => void) => {
-        if (typeof rec[k] === "number" || rec[k] === null) set(rec[k] as number | null);
-      };
-      str("exitPrice", setExitPrice); str("exitPct", setExitPct);
-      str("exitType", setExitType);
-      str("exitTracking", setExitTracking); str("exitFeeRate", setExitFeeRate); str("exitNote", setExitNote);
-      str("exitLocal", setExitLocal); if (rec.exitLocal) setShowExitPastTime(true);
-      str("postEmotion", setPostEmotion);
-      if (Array.isArray(d.postEmotionTags)) setPostEmotionTags(d.postEmotionTags as string[]);
-      score("postEnergy", setPostEnergy); score("postStress", setPostStress);
-      score("postConfidence", setPostConfidence); score("postRuleAdherence", setPostRuleAdherence);
-      if (Array.isArray(d.postMistakes)) setPostMistakes(d.postMistakes as string[]);
-      if (typeof d.postFollowedChecklist === "boolean" || d.postFollowedChecklist === null)
-        setPostFollowedChecklist(d.postFollowedChecklist as boolean | null);
-      if (typeof d.postFollowedPlan === "boolean" || d.postFollowedPlan === null)
-        setPostFollowedPlan(d.postFollowedPlan as boolean | null);
-      str("postLesson", setPostLesson); str("postSelfTalk", setPostSelfTalk);
-    }
+    (d) => applyExitDraft(d as Record<string, unknown>),
+    { paused: !exitTrade }
   );
 
   const clearJournalDraft = useFormDraft(
@@ -416,7 +421,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       r.reason instanceof Error ? r.reason.message : fallback;
     if (s.status === "fulfilled") {
       setStats(s.value);
-      if (!defaultsAppliedRef.current) setFeeRate(String(s.value.account.default_fee_rate_pct ?? 0.05));
+      if (!defaultsAppliedRef.current && s.value.account.default_fee_rate_pct != null) setFeeRate(String(s.value.account.default_fee_rate_pct));
     } else errs.stats = msg(s, "خطا در بارگذاری آمار ترید");
     if (t.status === "fulfilled") {
       setTrades(Array.isArray(t.value.items) ? t.value.items : []);
@@ -430,8 +435,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       if (!defaultsAppliedRef.current && de.value.defaults?.default_leverage)
         setLeverage(String(de.value.defaults.default_leverage));
       setCalcDefaults({
-        leverage: Number(de.value.defaults?.default_leverage) || 10,
-        rr: Number(de.value.defaults?.default_rr) || 2,
+        leverage: numberOrNull(de.value.defaults?.default_leverage as string) ?? undefined,
+        rr: numberOrNull(de.value.defaults?.default_rr as string) ?? undefined,
       });
     }
     defaultsAppliedRef.current = true;
@@ -494,8 +499,9 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   }
 
   function resetFormToDraftOrDefaults() {
-    setMarketType("crypto"); setSymbol("BTCUSDT"); setExchange("Toobit"); setStrategy("pullback");
-    setSide("LONG"); setOrderType("Limit"); setTimeframe("1h"); setEntryPrice(""); setMarginUsdt("");
+    setMarketType(""); setSymbol(""); setExchange(""); setStrategy("");
+    setSide("LONG"); setOrderType(""); setTimeframe(""); setEntryPrice(""); setMarginUsdt("");
+    setLeverage(""); setFeeRate("");
     setSlPrice(""); setTpPrice(""); setTag(""); setScreenshot(""); setChecklist({}); setMemo("");
     setEntryLocal(""); setShowPastTime(false); setShowOptional(false); setStep(1);
     setPrePrimaryEmotion(""); setPreEmotionTags([]); setPreEnergy(null); setPreStress(null);
@@ -508,7 +514,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     setEditingTrade(t);
     setMarketType(t.market_type); setSymbol(t.symbol); setExchange(t.exchange || "");
     setStrategy(t.strategy || ""); setSide(t.side); setOrderType(t.order_type);
-    setTimeframe(t.timeframe || "1h"); setEntryPrice(String(t.entry_price));
+    setTimeframe(t.timeframe || ""); setEntryPrice(String(t.entry_price));
     setMarginUsdt(String(t.margin_usdt)); setLeverage(String(t.leverage));
     setFeeRate(String(t.entry_fee_rate_pct));
     setSlPrice(t.stop_loss_price != null ? String(t.stop_loss_price) : "");
@@ -538,10 +544,17 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const checkItems = vars.check_item ?? [];
 
   function validatePosition(): boolean {
-    if (!symbol.trim() || !Number(entryPrice) || !Number(marginUsdt)) {
-      onToast("نماد، قیمت ورود و مارجین الزامی است", true);
-      return false;
-    }
+    if (!symbol.trim()) { onToast("نماد را وارد کن", true); return false; }
+    if (!marketType.trim()) { onToast("بازار را انتخاب کن؛ پیش‌فرض حدسی نداریم", true); return false; }
+    const checks = [
+      requiredNumber(entryPrice, "قیمت ورود", { min: 0, allowZero: false }),
+      requiredNumber(marginUsdt, "مارجین", { min: 0, allowZero: false }),
+      requiredNumber(leverage, "اهرم", { min: 1 }),
+      requiredNumber(feeRate, "کارمزد ورود ٪", { min: 0 }),
+      optionalNumber(slPrice, "حد ضرر", { min: 0, allowZero: false }),
+      optionalNumber(tpPrice, "حد سود", { min: 0, allowZero: false }),
+    ];
+    for (const c of checks) if (!c.ok) { onToast(c.error, true); return false; }
     // Free typing stays in the field, but the server only stores
     // Market/Limit/Stop — say so instead of silently converting to Limit.
     if (!ORDER_TYPES.some((o) => normSuggestion(o.value) === normSuggestion(orderType) || normSuggestion(o.label) === normSuggestion(orderType))) {
@@ -571,12 +584,12 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       side,
       order_type: resolveOrderType(orderType),
       timeframe: resolveSuggestionValue(timeframe, timeframeOptions),
-      entry_price: Number(entryPrice),
-      margin_usdt: Number(marginUsdt),
-      leverage: Number(leverage) || 1,
-      entry_fee_rate_pct: Number(feeRate) || 0,
-      stop_loss_price: slPrice ? Number(slPrice) : null,
-      take_profit_price: tpPrice ? Number(tpPrice) : null,
+      entry_price: requiredNumber(entryPrice, "قیمت ورود").value!,
+      margin_usdt: requiredNumber(marginUsdt, "مارجین").value!,
+      leverage: requiredNumber(leverage, "اهرم").value!,
+      entry_fee_rate_pct: requiredNumber(feeRate, "کارمزد ورود ٪").value!,
+      stop_loss_price: optionalNumber(slPrice, "حد ضرر").value,
+      take_profit_price: optionalNumber(tpPrice, "حد سود").value,
       tag: tag.trim(),
       entry_screenshot_url: screenshot.trim(),
       checklist,
@@ -661,8 +674,30 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     setPostFollowedChecklist(null); setPostFollowedPlan(null); setPostLesson(""); setPostSelfTalk("");
   }
 
+  function resetExitFields() {
+    setExitPrice(""); setExitPct(""); setExitType(""); setExitTracking("");
+    setExitFeeRate(""); setExitNote(""); setExitLocal(""); setShowExitPastTime(false);
+    resetPost();
+  }
+  /** Open exit sheet (C3): reset first, then restore THIS trade's draft. */
+  function openExit(t: Trade) {
+    resetExitFields();
+    setExitPct(String(Math.max(1, Math.round(100 - t.closed_pct))));
+    setExitFeeRate(String(t.entry_fee_rate_pct));
+    const draft = loadDraft<Record<string, unknown>>(`trading-exit-${t.id}`);
+    if (draft) applyExitDraft(draft);
+    setExitTrade(t);
+  }
+
   async function submitExit() {
-    if (!exitTrade || !Number(exitPrice)) { onToast("قیمت خروج الزامی است", true); return; }
+    if (!exitTrade) return;
+    const exitChecks = [
+      requiredNumber(exitPrice, "قیمت خروج", { min: 0, allowZero: false }),
+      requiredNumber(exitPct, "درصد بستن", { min: 1, max: 100 }),
+      requiredNumber(exitFeeRate, "کارمزد خروج ٪", { min: 0 }),
+    ];
+    for (const c of exitChecks) if (!c.ok) { onToast(c.error, true); return; }
+    if (!exitType.trim()) { onToast("نوع خروج را انتخاب کن", true); return; }
     const exitIso = exitLocal ? fromDatetimeLocal(exitLocal) ?? undefined : undefined;
     if (exitIso && new Date(exitIso).getTime() > Date.now() + 5 * 60_000) {
       onToast("زمان خروج نمی‌تواند در آینده باشد", true);
@@ -671,10 +706,10 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     setSaving(true);
     try {
       await api.post(`/api/trading/trades/${exitTrade.id}/exits`, {
-        exit_price: Number(exitPrice),
-        pct_of_margin_closed: Math.min(100, Math.max(1, Number(exitPct) || 100)),
+        exit_price: requiredNumber(exitPrice, "قیمت خروج").value!,
+        pct_of_margin_closed: requiredNumber(exitPct, "درصد بستن").value!,
         exit_type: resolveExitType(exitType),
-        exit_fee_rate_pct: Number(exitFeeRate) || 0,
+        exit_fee_rate_pct: requiredNumber(exitFeeRate, "کارمزد خروج ٪").value!,
         tracking: resolveSuggestionValue(exitTracking, trackingOptions),
         note: exitNote.trim(),
         ...(exitIso ? { exit_at: exitIso } : {}),
@@ -685,8 +720,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       onToast(postTouched ? "خروج و چک‌این بعد پوزیشن ثبت شد" : "خروج ثبت شد");
       setHighlightId(exitTrade.id);
       setExitTrade(null);
-      setExitPrice(""); setExitNote(""); setExitLocal(""); setShowExitPastTime(false);
-      resetPost();
+      resetExitFields();
       await load();
     } catch (err) {
       haptic("error");
@@ -749,12 +783,13 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   }
 
   async function submitTransfer() {
-    if (!Number(trAmount)) { onToast("مبلغ انتقال را وارد کن", true); return; }
+    const trParsed = requiredNumber(trAmount, "مبلغ انتقال", { min: 0, allowZero: false });
+    if (!trParsed.ok) { onToast(trParsed.error, true); return; }
     setSaving(true);
     try {
       await api.post("/api/trading/transfers", {
         direction: trDirection,
-        amount_usdt: Number(trAmount),
+        amount_usdt: trParsed.value!,
         note: trNote.trim(),
       });
       haptic("success");
@@ -777,8 +812,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     try {
       const payload = {
         kind: jKind, title: jTitle.trim(), body: jBody.trim(),
-        symbol: (jSymbol.trim() || symbol).trim().toUpperCase(),
-        timeframe: resolveSuggestionValue(jTimeframe.trim() || timeframe, timeframeOptions),
+        symbol: jSymbol.trim().toUpperCase(),
+        timeframe: resolveSuggestionValue(jTimeframe.trim(), timeframeOptions),
       };
       if (editingJournal) {
         await api.patch(`/api/trading/journal/${editingJournal.id}`, payload);
@@ -1041,9 +1076,9 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
         <div className="card p-4">
           <SectionTitle>ماشین‌حساب حجم پوزیشن</SectionTitle>
           <PositionCalculator
-            defaultBalance={stats?.account.current_balance_usdt || 6000}
-            defaultFeePct={stats?.account.default_fee_rate_pct || 0.05}
-            defaultRiskPct={stats?.account.default_risk_pct || 1}
+            defaultBalance={stats?.account.current_balance_usdt}
+            defaultFeePct={stats?.account.default_fee_rate_pct}
+            defaultRiskPct={stats?.account.default_risk_pct}
             defaultLeverage={calcDefaults.leverage}
             defaultRr={calcDefaults.rr}
             onApply={(v) => {
@@ -1148,22 +1183,22 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
               <div className="grid grid-cols-2 gap-2">
                 <label className="text-[11px] text-zinc-400">قیمت ورود (Entry Price)
-                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={entryPrice} onChange={(e) => setEntryPrice(e.target.value)} />
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={entryPrice} onChange={(e) => setEntryPrice(normalizeNumericText(e.target.value))} />
                 </label>
                 <label className="text-[11px] text-zinc-400">مارجین (Margin USDT)
-                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={marginUsdt} onChange={(e) => setMarginUsdt(e.target.value)} />
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={marginUsdt} onChange={(e) => setMarginUsdt(normalizeNumericText(e.target.value))} />
                 </label>
                 <label className="text-[11px] text-zinc-400">حد ضرر (Stop Loss)
-                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={slPrice} onChange={(e) => setSlPrice(e.target.value)} />
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={slPrice} onChange={(e) => setSlPrice(normalizeNumericText(e.target.value))} />
                 </label>
                 <label className="text-[11px] text-zinc-400">حد سود (Take Profit)
-                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={tpPrice} onChange={(e) => setTpPrice(e.target.value)} />
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={tpPrice} onChange={(e) => setTpPrice(normalizeNumericText(e.target.value))} />
                 </label>
                 <label className="text-[11px] text-zinc-400">اهرم (Leverage)
-                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={leverage} onChange={(e) => setLeverage(e.target.value)} />
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={leverage} onChange={(e) => setLeverage(normalizeNumericText(e.target.value))} />
                 </label>
                 <label className="text-[11px] text-zinc-400">کارمزد ورود (Entry Fee %)
-                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={feeRate} onChange={(e) => setFeeRate(e.target.value)} />
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={feeRate} onChange={(e) => setFeeRate(normalizeNumericText(e.target.value))} />
                 </label>
               </div>
 
@@ -1337,6 +1372,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           )}
           </div>
 
+          <TradingInsights trades={trades} stats={stats} onToast={onToast} onChanged={load} />
           <SectionTitle>ژورنال پوزیشن‌ها ({trades.length})</SectionTitle>
           <div className="card p-3 space-y-2">
             <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="فیلتر وضعیت پوزیشن">
@@ -1416,7 +1452,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                         <span className="text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{t.timeframe}</span>
                       </div>
                       <div className="text-[11px] text-zinc-400 mt-1 tabular-nums">
-                        ورود: {dtLabel(t.entry_at)} • {t.exchange || "—"} • {t.strategy || "—"} • چک‌لیست {t.checklist_score}%
+                        ورود: {dtLabel(t.entry_at)} • {t.exchange || "—"} • {t.strategy || "—"} • چک‌لیست {t.checklist_score}% • امتیاز ترید {tradeScore(t) ?? "—"}/۱۰۰
                       </div>
                     </div>
                     <div className="text-left shrink-0">
@@ -1500,11 +1536,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                       {isOpen && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setExitTrade(t);
-                            setExitPct(String(Math.max(1, Math.round(100 - t.closed_pct))));
-                            setExitFeeRate(String(t.entry_fee_rate_pct));
-                          }}
+                          onClick={() => openExit(t)}
                           className="flex-1 min-h-11 rounded-xl bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 text-[11px] font-medium flex items-center justify-center gap-1"
                         >
                           <LogOut className="w-4 h-4" /> ثبت خروج / پله‌ای
@@ -1560,10 +1592,10 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       >
         <div className="grid grid-cols-2 gap-2">
           <label className="text-[11px] text-zinc-400">قیمت خروج (Exit Price)
-            <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={exitPrice} onChange={(e) => setExitPrice(e.target.value)} />
+            <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={exitPrice} onChange={(e) => setExitPrice(normalizeNumericText(e.target.value))} />
           </label>
           <label className="text-[11px] text-zinc-400">درصد خروج از مارجین (%)
-            <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={exitPct} onChange={(e) => setExitPct(e.target.value)} />
+            <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={exitPct} onChange={(e) => setExitPct(normalizeNumericText(e.target.value))} />
           </label>
           {suggestionField("نوع خروج", (
             <SuggestionInput ariaLabel="نوع خروج" placeholder="TP / SL / BE..."
@@ -1576,7 +1608,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           ))}
         </div>
         <label className="block text-[11px] text-zinc-400">کارمزد خروج (Exit Fee %)
-          <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 text-xs tabular-nums" value={exitFeeRate} onChange={(e) => setExitFeeRate(e.target.value)} />
+          <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 text-xs tabular-nums" value={exitFeeRate} onChange={(e) => setExitFeeRate(normalizeNumericText(e.target.value))} />
         </label>
         <button type="button" onClick={() => setShowExitPastTime(!showExitPastTime)} aria-expanded={showExitPastTime}
           className="min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-medium text-zinc-300 inline-flex items-center gap-1">
@@ -1696,7 +1728,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           </select>
         </label>
         <label className="block text-[11px] text-zinc-400">مبلغ (USDT)
-          <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" placeholder="0.00" value={trAmount} onChange={(e) => setTrAmount(e.target.value)} />
+          <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" placeholder="0.00" value={trAmount} onChange={(e) => setTrAmount(normalizeNumericText(e.target.value))} />
         </label>
         <label className="block text-[11px] text-zinc-400">توضیح
           <input className="input-base mt-1 min-h-11 text-xs" placeholder="اختیاری" value={trNote} onChange={(e) => setTrNote(e.target.value)} />

@@ -49,14 +49,17 @@ function getOrCreateDateFolder(rootFolder, dateStr) {
   return existing.hasNext() ? existing.next() : rootFolder.createFolder(safeDate);
 }
 
-function upsertFile(folder, fileName, content, mimeType, overwrite) {
+function upsertFile(folder, fileName, content, mimeType, overwrite, encoding) {
   if (overwrite) {
     var existing = folder.getFilesByName(fileName);
     while (existing.hasNext()) {
       existing.next().setTrashed(true);
     }
   }
-  var blob = Utilities.newBlob(content, mimeType || "text/plain;charset=utf-8", fileName);
+  // Binary files (full_backup_*.json.gz) arrive base64-encoded (Phase 12).
+  var blob = encoding === "base64"
+    ? Utilities.newBlob(Utilities.base64Decode(content), mimeType || "application/octet-stream", fileName)
+    : Utilities.newBlob(content, mimeType || "text/plain;charset=utf-8", fileName);
   return folder.createFile(blob);
 }
 
@@ -108,7 +111,7 @@ function doPost(e) {
       }
       var safeFileName = sanitizeName(item.name);
       var mimeType = typeof item.mimeType === "string" ? item.mimeType : "text/csv;charset=utf-8";
-      upsertFile(dayFolder, safeFileName, item.content, mimeType, overwrite);
+      upsertFile(dayFolder, safeFileName, item.content, mimeType, overwrite, item.encoding);
       savedNames.push(safeFileName);
     }
 

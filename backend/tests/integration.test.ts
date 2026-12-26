@@ -12,6 +12,8 @@ import { runAiAnalysis } from "../src/services/ai.ts";
 import { startWorkout, updateWorkout } from "../src/routes/workout.ts";
 import {
   buildFullBackupDump,
+  bytesToBase64,
+  gzipText,
   getBackupStatus,
   isBackupTable,
   listBackupTables,
@@ -1462,4 +1464,28 @@ test("bot webhook: bad secret is JSON with code; CORS preflight allows PUT", asy
   );
   assert.equal(preflight.status, 204);
   assert.ok(preflight.headers.get("Access-Control-Allow-Methods")!.includes("PUT"));
+});
+
+test("C4: backup gzip + restore script round-trip on local DB", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const { parseBackup, buildRestoreSql } = await import("../scripts/restore-backup.mjs");
+  const env = makeEnv();
+  await api(env, "POST", "/api/activity", { title: "مطالعه 'ویژه'" });
+  const dump = await buildFullBackupDump(env as never);
+  const gz = await gzipText(JSON.stringify(dump));
+  assert.equal(gz[0], 0x1f); assert.equal(gz[1], 0x8b);
+  assert.ok(bytesToBase64(gz).length > 0);
+  const parsed = parseBackup(Buffer.from(gz), "full_backup.json.gz");
+  assert.equal(parsed.tables.activity_logs.length, 1);
+  // also accepts plain JSON and node-gzipped input
+  assert.equal(parseBackup(Buffer.from(JSON.stringify(dump)), "x.json").version, 1);
+  assert.equal(parseBackup(gzipSync(JSON.stringify(dump)), "x.gz").version, 1);
+  const { sql, counts } = buildRestoreSql(parsed);
+  assert.equal(counts.activity_logs, 1);
+  assert.ok(sql.includes("''ویژه''")); // quote escaped
+  const fresh = makeEnv();
+  fresh.DB.sqlite.exec(sql);
+  const row = fresh.DB.sqlite.prepare("SELECT title FROM activity_logs").get() as { title: string };
+  assert.equal(row.title, "مطالعه 'ویژه'");
+  assert.throws(() => buildRestoreSql({ version: 1, tables: { activity_logs: [{ x: { nested: 1 } }] } }));
 });

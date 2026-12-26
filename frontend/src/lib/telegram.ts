@@ -45,20 +45,18 @@ export function getInitData(): string {
 }
 
 function applyTheme(tg: TgWebApp): void {
-  const tp = tg.themeParams;
+  // Dark theme locked (Ashkan, 2026-12-26): text/surface colors are tuned
+  // for dark; a light Telegram theme would make them unreadable. Ignore
+  // themeParams colors and pin the dark palette + Telegram chrome.
   const root = document.documentElement;
-  if (tp?.bg_color) {
-    root.style.setProperty("--bg", tp.bg_color);
-    tg.setBackgroundColor?.(tp.bg_color);
-  }
-  if (tp?.secondary_bg_color) {
-    root.style.setProperty("--surface", tp.secondary_bg_color);
-    tg.setHeaderColor?.(tp.secondary_bg_color);
-  }
-  if (tp?.text_color) root.style.setProperty("--text", tp.text_color);
-  if (tp?.hint_color) root.style.setProperty("--muted", tp.hint_color);
-  if (tp?.button_color) root.style.setProperty("--accent", tp.button_color);
-  if (tp?.button_text_color) root.style.setProperty("--accent-text", tp.button_text_color);
+  root.style.setProperty("--bg", "#09090b");
+  root.style.setProperty("--surface", "#121215");
+  root.style.setProperty("--text", "#f4f4f5");
+  root.style.setProperty("--muted", "#c4c4ce");
+  root.style.setProperty("--accent", "#a4133c");
+  root.style.setProperty("--accent-text", "#ffffff");
+  tg.setBackgroundColor?.("#09090b");
+  tg.setHeaderColor?.("#09090b");
 }
 
 function applyViewport(tg: TgWebApp): void {

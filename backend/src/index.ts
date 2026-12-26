@@ -31,11 +31,56 @@ import {
   updateWellness,
 } from "./routes/custom.ts";
 import { createFinance, deleteFinance, listFinance, updateFinance } from "./routes/finance.ts";
+import {
+  contributeGoal,
+  createFinanceAccount,
+  createFinanceTransfer,
+  createGoal,
+  deleteBudget,
+  deleteGoal,
+  getFinanceSummary,
+  listBudgets,
+  listFinanceAccounts,
+  listGoals,
+  listRecurringFinance,
+  materializeRecurringFinance,
+  updateFinanceAccount,
+  updateGoal,
+  upsertBudget,
+} from "./routes/finance13.ts";
+import {
+  getActivityStats,
+  getActiveTimer,
+  getCharts,
+  getDashboard,
+  getExerciseLastTime,
+  getMealStats,
+  getMedicationAdherence,
+  createNap,
+  getPhase13Settings,
+  getReportsCharts,
+  listExerciseHistory,
+  getSleepStats,
+  getWorkoutStats,
+  globalSearch,
+  repeatMeal,
+  setPhase13Settings,
+  startActivityTimer,
+  stopActivityTimer,
+} from "./routes/phase13.ts";
 import { handleMuseRequest } from "./routes/muse.ts";
 import { createMeal, deleteMeal, listMeals, updateMeal } from "./routes/meals.ts";
 import { restoreResource } from "./routes/restore.ts";
 import { createSleep, deleteSleep, listSleep, updateSleep } from "./routes/sleep.ts";
-import { createTask, deleteTask, listTasks, updateTask } from "./routes/tasks.ts";
+import {
+  createTask,
+  deleteTask,
+  listOverdueTasks,
+  listTaskTemplates,
+  listTasks,
+  skipTask,
+  updateTask,
+} from "./routes/tasks.ts";
 import {
   addTradeCheckin,
   addTradeExit,
@@ -46,13 +91,17 @@ import {
   deleteTradeExit,
   deleteTransfer,
   deleteVariable,
+  createTradingAccount,
   generateTradesCsv,
   getTradingStats,
+  getTradingWeeklyReview,
+  listTradingAccounts,
   listTrades,
   listTransfers,
   listVariables,
   updateTrade,
   updateTradingAccount,
+  updateTradingAccountById,
   updateTransfer,
   updateVariable,
 } from "./routes/trading.ts";
@@ -78,6 +127,7 @@ import {
   setAiDataLevel,
 } from "./services/ai.ts";
 import { getBackupStatus, listBackupRuns, runFullBackup } from "./services/backup.ts";
+import { runBotReminders, runDailyHousekeeping } from "./services/reminders.ts";
 
 function matchId(pathname: string, regex: RegExp): string | null {
   const m = pathname.match(regex);
@@ -135,6 +185,25 @@ export default {
         if (pathname === "/api/analytics/digest" && method === "GET") {
           return jsonResponse(await getAnalyticsDigest(request, env, tz), cors);
         }
+        // --- Phase 13 aggregates ---
+        if (pathname === "/api/dashboard" && method === "GET") {
+          return jsonResponse(await getDashboard(env, tz), cors);
+        }
+        if (pathname === "/api/reports/charts" && method === "GET") {
+          return jsonResponse(await getReportsCharts(request, env, tz), cors);
+        }
+        if (pathname === "/api/charts" && method === "GET") {
+          return jsonResponse(await getCharts(request, env, tz), cors);
+        }
+        if (pathname === "/api/search" && method === "GET") {
+          return jsonResponse(await globalSearch(request, env), cors);
+        }
+        if (pathname === "/api/settings/phase13" && method === "GET") {
+          return jsonResponse(await getPhase13Settings(env), cors);
+        }
+        if (pathname === "/api/settings/phase13" && method === "PUT") {
+          return jsonResponse(await setPhase13Settings(request, env), cors);
+        }
 
         // --- Settings defaults (incl. timezone) & customizable lists ---
         if (pathname === "/api/settings/defaults" && method === "GET") {
@@ -169,6 +238,19 @@ export default {
             201
           );
         }
+        if (pathname === "/api/activity/stats" && method === "GET") {
+          return jsonResponse(await getActivityStats(request, env, tz), cors);
+        }
+        if (pathname === "/api/activity/timer/active" && method === "GET") {
+          return jsonResponse(await getActiveTimer(env), cors);
+        }
+        if (pathname === "/api/activity/timer/start" && method === "POST") {
+          return jsonResponse(await startActivityTimer(request, env, tz), cors, 201);
+        }
+        const timerStopId = matchId(pathname, /^\/api\/activity\/timer\/(\d+)\/stop$/);
+        if (timerStopId && method === "POST") {
+          return jsonResponse(await stopActivityTimer(request, env, timerStopId), cors);
+        }
         const actId = matchId(pathname, /^\/api\/activity\/(\d+)$/);
         if (actId) {
           if (method === "PATCH") return jsonResponse(await updateActivity(request, env, actId, tz), cors);
@@ -185,6 +267,9 @@ export default {
             cors,
             201
           );
+        }
+        if (pathname === "/api/wellness/adherence" && method === "GET") {
+          return jsonResponse(await getMedicationAdherence(request, env, tz), cors);
         }
         const wellId = matchId(pathname, /^\/api\/wellness\/(\d+)$/);
         if (wellId) {
@@ -220,6 +305,16 @@ export default {
             201
           );
         }
+        if (pathname === "/api/tasks/overdue" && method === "GET") {
+          return jsonResponse(await listOverdueTasks(env, tz), cors);
+        }
+        if (pathname === "/api/tasks/templates" && method === "GET") {
+          return jsonResponse(await listTaskTemplates(env, tz), cors);
+        }
+        const taskSkipId = matchId(pathname, /^\/api\/tasks\/(\d+)\/skip$/);
+        if (taskSkipId && method === "POST") {
+          return jsonResponse(await skipTask(env, taskSkipId, tz), cors);
+        }
         const taskId = matchId(pathname, /^\/api\/tasks\/(\d+)$/);
         if (taskId) {
           if (method === "PATCH") return jsonResponse(await updateTask(request, env, taskId, tz), cors);
@@ -236,6 +331,18 @@ export default {
             cors,
             201
           );
+        }
+        if (pathname === "/api/sleep/nap" && method === "POST") {
+          return jsonResponse(
+            await idempotent(request, env, "POST /api/sleep/nap", () =>
+              createNap(request, env, tz)
+            ),
+            cors,
+            201
+          );
+        }
+        if (pathname === "/api/sleep/stats" && method === "GET") {
+          return jsonResponse(await getSleepStats(request, env, tz), cors);
         }
         const sleepId = matchId(pathname, /^\/api\/sleep\/(\d+)$/);
         if (sleepId) {
@@ -254,6 +361,19 @@ export default {
             201
           );
         }
+        if (pathname === "/api/meals/stats" && method === "GET") {
+          return jsonResponse(await getMealStats(request, env, tz), cors);
+        }
+        const mealRepeatId = matchId(pathname, /^\/api\/meals\/(\d+)\/repeat$/);
+        if (mealRepeatId && method === "POST") {
+          return jsonResponse(
+            await idempotent(request, env, `POST /api/meals/${mealRepeatId}/repeat`, () =>
+              repeatMeal(request, env, mealRepeatId, tz)
+            ),
+            cors,
+            201
+          );
+        }
         const mealId = matchId(pathname, /^\/api\/meals\/(\d+)$/);
         if (mealId) {
           if (method === "PATCH") return jsonResponse(await updateMeal(request, env, mealId, tz), cors);
@@ -263,6 +383,15 @@ export default {
         // --- Workouts ---
         if (pathname === "/api/workout/active" && method === "GET") {
           return jsonResponse(await getActiveWorkout(env), cors);
+        }
+        if (pathname === "/api/workouts/exercises" && method === "GET") {
+          return jsonResponse(await listExerciseHistory(request, env), cors);
+        }
+        if (pathname === "/api/workout/last" && method === "GET") {
+          return jsonResponse(await getExerciseLastTime(request, env), cors);
+        }
+        if (pathname === "/api/workout/stats" && method === "GET") {
+          return jsonResponse(await getWorkoutStats(request, env, tz), cors);
         }
         if (pathname === "/api/workouts" && method === "GET") {
           return jsonResponse(await listWorkouts(request, env), cors);
@@ -312,7 +441,29 @@ export default {
           if (method === "DELETE") return jsonResponse(await deleteVariable(env, varId), cors);
         }
         if (pathname === "/api/trading/stats" && method === "GET") {
-          return jsonResponse(await getTradingStats(env), cors);
+          return jsonResponse(await getTradingStats(request, env, tz), cors);
+        }
+        if (pathname === "/api/trading/weekly-review" && method === "GET") {
+          return jsonResponse(await getTradingWeeklyReview(request, env, tz), cors);
+        }
+        if (pathname === "/api/trading/accounts" && method === "GET") {
+          return jsonResponse(await listTradingAccounts(env), cors);
+        }
+        if (pathname === "/api/trading/accounts" && method === "POST") {
+          return jsonResponse(
+            await idempotent(request, env, "POST /api/trading/accounts", () =>
+              createTradingAccount(request, env)
+            ),
+            cors,
+            201
+          );
+        }
+        const tradingAccountId = matchId(pathname, /^\/api\/trading\/accounts\/(\d+)$/);
+        if (tradingAccountId && method === "PATCH") {
+          return jsonResponse(
+            await updateTradingAccountById(request, env, tradingAccountId),
+            cors
+          );
         }
         if (pathname === "/api/trading/account" && method === "PATCH") {
           return jsonResponse(await updateTradingAccount(request, env), cors);
@@ -393,6 +544,80 @@ export default {
             201
           );
         }
+        if (pathname === "/api/finance/summary" && method === "GET") {
+          return jsonResponse(await getFinanceSummary(env, tz), cors);
+        }
+        if (pathname === "/api/finance/accounts" && method === "GET") {
+          return jsonResponse(await listFinanceAccounts(env), cors);
+        }
+        if (pathname === "/api/finance/accounts" && method === "POST") {
+          return jsonResponse(
+            await idempotent(request, env, "POST /api/finance/accounts", () =>
+              createFinanceAccount(request, env)
+            ),
+            cors,
+            201
+          );
+        }
+        const finAccountId = matchId(pathname, /^\/api\/finance\/accounts\/(\d+)$/);
+        if (finAccountId && method === "PATCH") {
+          return jsonResponse(await updateFinanceAccount(request, env, finAccountId), cors);
+        }
+        if (pathname === "/api/finance/transfer" && method === "POST") {
+          return jsonResponse(
+            await idempotent(request, env, "POST /api/finance/transfer", () =>
+              createFinanceTransfer(request, env, tz)
+            ),
+            cors,
+            201
+          );
+        }
+        if (pathname === "/api/finance/budgets" && method === "GET") {
+          return jsonResponse(await listBudgets(env, tz), cors);
+        }
+        if (pathname === "/api/finance/budgets" && method === "PUT") {
+          return jsonResponse(await upsertBudget(request, env, tz), cors);
+        }
+        const budgetId = matchId(pathname, /^\/api\/finance\/budgets\/(\d+)$/);
+        if (budgetId && method === "DELETE") {
+          return jsonResponse(await deleteBudget(env, budgetId), cors);
+        }
+        if (pathname === "/api/finance/goals" && method === "GET") {
+          return jsonResponse(await listGoals(env), cors);
+        }
+        if (pathname === "/api/finance/goals" && method === "POST") {
+          return jsonResponse(
+            await idempotent(request, env, "POST /api/finance/goals", () =>
+              createGoal(request, env)
+            ),
+            cors,
+            201
+          );
+        }
+        const goalContributeId = matchId(
+          pathname,
+          /^\/api\/finance\/goals\/(\d+)\/contribute$/
+        );
+        if (goalContributeId && method === "POST") {
+          return jsonResponse(
+            await contributeGoal(request, env, goalContributeId, tz),
+            cors,
+            201
+          );
+        }
+        const goalId = matchId(pathname, /^\/api\/finance\/goals\/(\d+)$/);
+        if (goalId) {
+          if (method === "PATCH")
+            return jsonResponse(await updateGoal(request, env, goalId), cors);
+          if (method === "DELETE")
+            return jsonResponse(await deleteGoal(env, goalId), cors);
+        }
+        if (pathname === "/api/finance/recurring" && method === "GET") {
+          return jsonResponse(await listRecurringFinance(env, tz), cors);
+        }
+        if (pathname === "/api/finance/recurring/materialize" && method === "POST") {
+          return jsonResponse(await materializeRecurringFinance(env, tz), cors);
+        }
         const finId = matchId(pathname, /^\/api\/finance\/(\d+)$/);
         if (finId) {
           if (method === "PATCH") return jsonResponse(await updateFinance(request, env, finId, tz), cors);
@@ -459,13 +684,26 @@ export default {
     return jsonResponse({ ok: false, error: "Not found", code: "NOT_FOUND" }, cors, 404);
   },
 
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    // 15-minute reminder cron (phase 13) vs the nightly backup cron.
+    if (event.cron === "*/15 * * * *") {
+      ctx.waitUntil(
+        runBotReminders(env).catch((err) =>
+          logEvent("error", "cron_reminders_failed", errorFields(err))
+        )
+      );
+      return;
+    }
     ctx.waitUntil(
       (async () => {
-        const [backup, cleanup] = await Promise.allSettled([
+        const [backup, cleanup, housekeeping] = await Promise.allSettled([
           runFullBackup(env, "cron", true),
           cleanupIdempotencyKeys(env, 7),
+          runDailyHousekeeping(env),
         ]);
+        if (housekeeping.status === "rejected") {
+          logEvent("error", "cron_housekeeping_failed", errorFields(housekeeping.reason));
+        }
         if (backup.status === "rejected") {
           logEvent("error", "cron_backup_failed", errorFields(backup.reason));
         }

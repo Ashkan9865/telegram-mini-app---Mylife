@@ -1,11 +1,9 @@
 import type { Env } from "../types.ts";
-import { buildCsvFromObjects } from "../lib/csv.ts";
 import { escapeHtml, sendTelegramMessage } from "../lib/telegram.ts";
-import { addDaysToLocalDate, formatTehranTimestamp, nowIso, toLocalDate } from "../lib/time.ts";
+import { formatTehranTimestamp, nowIso, toLocalDate } from "../lib/time.ts";
 import { resolveTimezone } from "../lib/settings.ts";
 import { errorFields, logEvent } from "../lib/log.ts";
 import { AppError } from "../lib/errors.ts";
-import { buildAiDailyDigest } from "../routes/analytics.ts";
 import { generateTradesCsv } from "../routes/trading.ts";
 
 /**
@@ -42,23 +40,28 @@ export async function listBackupTables(env: Env): Promise<string[]> {
   return res.results.map((r) => r.name).filter(isBackupTable);
 }
 
-/** Full paginated table dump — zero LIMIT truncation. rowid order works
- *  for tables without an id column too (app_settings, schema_migrations). */
+/** Full table dump in ONE statement per table (C4): paginating at 500
+ *  rows burned the free-plan D1 statement budget as data grew. The whole
+ *  dump is held in memory anyway for serialization. */
 async function fetchAllRows(env: Env, tableName: string): Promise<Record<string, unknown>[]> {
-  const rows: Record<string, unknown>[] = [];
-  const pageSize = 500;
-  let offset = 0;
-  while (true) {
-    const res = await env.DB.prepare(
-      `SELECT * FROM "${tableName}" ORDER BY rowid ASC LIMIT ? OFFSET ?`
-    )
-      .bind(pageSize, offset)
-      .all<Record<string, unknown>>();
-    rows.push(...res.results);
-    if (res.results.length < pageSize) break;
-    offset += pageSize;
+  const res = await env.DB.prepare(`SELECT * FROM "${tableName}" ORDER BY rowid ASC`)
+    .all<Record<string, unknown>>();
+  return res.results;
+}
+
+/** gzip a text payload (Workers CompressionStream; Node 18+ too). */
+export async function gzipText(text: string): Promise<Uint8Array> {
+  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
   }
-  return rows;
+  return btoa(bin);
 }
 
 export interface FullBackupDump {
@@ -257,45 +260,38 @@ export async function runFullBackup(
   const runId = Number(runInsert.meta.last_row_id);
 
   const rowCounts: Record<string, number> = {};
-  const files: { name: string; mimeType: string; content: string }[] = [];
+  const files: { name: string; mimeType: string; content: string | Uint8Array }[] = [];
   let r2Prefix = "";
   let gdriveStatus = "skipped";
   const errors: string[] = [];
 
   try {
-    // 1. Export every table (dynamic discovery) to UTF-8 BOM CSV, plus a
-    //    single full JSON dump that restoreFromBackupDump can replay.
-    // Memory: serialize each table to its CSV + JSON fragment, then let the
-    // row objects go — never hold rows + CSVs + a second full JSON object
-    // graph at once. The Drive payload format is unchanged.
+    // 1. ONE gzipped JSON dump of every table (C4) — the per-table CSVs
+    //    (27 files, near the Apps Script 30-file cap) and the AI digest
+    //    are gone. Restore: backend/scripts/restore-backup.mjs.
+    //    Statement budget: 1 list + 1 per table + trades CSVs below.
+    //    Cloudflare plan is FREE (Ashkan, 2026-12-26): designed within
+    //    free-plan D1 limits (50 statements/invocation).
     const jsonTableParts: string[] = [];
     for (const table of await listBackupTables(env)) {
       const rows = await fetchAllRows(env, table);
       rowCounts[table] = rows.length;
-      files.push({
-        name: `${table}_${localDate}.csv`,
-        mimeType: "text/csv;charset=utf-8",
-        content: buildCsvFromObjects(rows, true),
-      });
       jsonTableParts.push(`${JSON.stringify(table)}:${JSON.stringify(rows)}`);
     }
-    files.push({
-      name: `full_backup_${localDate}.json`,
-      mimeType: "application/json;charset=utf-8",
-      content: `{"version":1,"exported_at":${JSON.stringify(startedAt)},"tables":{${jsonTableParts.join(",")}}}`,
-    });
+    const dumpJson = `{"version":1,"exported_at":${JSON.stringify(startedAt)},"tables":{${jsonTableParts.join(",")}}}`;
     jsonTableParts.length = 0;
+    files.push({
+      name: `full_backup_${localDate}.json.gz`,
+      mimeType: "application/gzip",
+      content: await gzipText(dumpJson),
+    });
 
     // 2. Dual trading CSVs (personal with psychology + external clean)
     const [personalTradesCsv, externalTradesCsv] = await Promise.all([
       generateTradesCsv(env, "personal"),
       generateTradesCsv(env, "external"),
     ]);
-    const tradeCountRow = await env.DB.prepare(
-      "SELECT COUNT(*) AS cnt FROM trades WHERE deleted_at IS NULL"
-    ).first<{ cnt: number }>();
-    rowCounts.trades = Number(tradeCountRow?.cnt ?? 0);
-
+    rowCounts.trades = rowCounts.trades ?? 0;
     files.push({
       name: `trades_personal_${localDate}.csv`,
       mimeType: "text/csv;charset=utf-8",
@@ -305,14 +301,6 @@ export async function runFullBackup(
       name: `trades_external_${localDate}.csv`,
       mimeType: "text/csv;charset=utf-8",
       content: externalTradesCsv,
-    });
-
-    // 3. AI-ready daily digest (last 90 days)
-    const digest = await buildAiDailyDigest(env, addDaysToLocalDate(localDate, -89), localDate, 2, tz);
-    files.push({
-      name: `ai_daily_digest_${localDate}.json`,
-      mimeType: "application/json;charset=utf-8",
-      content: JSON.stringify(digest),
     });
 
     // 4. Write to Cloudflare R2 (durable secondary backup)
@@ -341,7 +329,10 @@ export async function runFullBackup(
           `{"secret":${JSON.stringify(env.GDRIVE_BACKUP_SECRET)},"folder_date":${JSON.stringify(localDate)},"exported_at":${JSON.stringify(startedAt)},"mode":"daily_overwrite","files":[`,
         ];
         files.forEach((f, i) => {
-          bodyParts.push((i > 0 ? "," : "") + JSON.stringify(f));
+          const wire = typeof f.content === "string"
+            ? f
+            : { name: f.name, mimeType: f.mimeType, encoding: "base64", content: bytesToBase64(f.content) };
+          bodyParts.push((i > 0 ? "," : "") + JSON.stringify(wire));
         });
         bodyParts.push("]}");
         const res = await fetch(env.GDRIVE_WEBHOOK_URL, {

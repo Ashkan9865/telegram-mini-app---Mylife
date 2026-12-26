@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { CalendarCheck2, MoonStar, Dumbbell, CandlestickChart, Wallet, BarChart3, Settings, CloudUpload, X } from "lucide-react";
+import { CalendarCheck2, HeartPulse, Dumbbell, CandlestickChart, Wallet, BarChart3, Settings, CloudUpload, Search, X } from "lucide-react";
 import { initTelegramApp, haptic, setBackButtonHandler } from "./lib/telegram";
 import { api, discardNeedsReview, flushOfflineQueue, retryNeedsReview, subscribeQueueState, type QueueState } from "./lib/api";
 import { formatDateFull, getAppTimezone, setAppTimezone, subscribeTimezone, timezoneLabel } from "./lib/format";
@@ -7,6 +7,7 @@ import type { TabId } from "./types";
 import { TodayTab } from "./tabs/TodayTab";
 import { LiveClock, Skeleton } from "./components/ui";
 import { TabErrorBoundary } from "./components/SectionSettings";
+import { GlobalSearch } from "./components/backupSearch";
 
 // Lazy-load non-Today tabs: smaller first paint inside the Mini App.
 const CheckInTab = lazy(() => import("./tabs/CheckInTab").then((m) => ({ default: m.CheckInTab })));
@@ -16,12 +17,14 @@ const FinanceTab = lazy(() => import("./tabs/FinanceTab").then((m) => ({ default
 const AnalyticsTab = lazy(() => import("./tabs/AnalyticsTab").then((m) => ({ default: m.AnalyticsTab })));
 const SettingsTab = lazy(() => import("./tabs/SettingsTab").then((m) => ({ default: m.SettingsTab })));
 
-const NAV_ITEMS: { id: Exclude<TabId, "analytics">; label: string; Icon: React.ComponentType<{ className?: string }> }[] = [
+// Fixed bottom tabs (phase13): dashboard, health, gym, trading, finance, reports.
+const NAV_ITEMS: { id: Exclude<TabId, "settings">; label: string; Icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "today", label: "امروز", Icon: CalendarCheck2 },
-  { id: "checkin", label: "خواب و غذا", Icon: MoonStar },
+  { id: "checkin", label: "سلامت", Icon: HeartPulse },
   { id: "gym", label: "باشگاه", Icon: Dumbbell },
   { id: "trading", label: "ترید", Icon: CandlestickChart },
   { id: "finance", label: "مالی", Icon: Wallet },
+  { id: "analytics", label: "گزارش‌ها", Icon: BarChart3 },
 ];
 
 /** Toast contract for every tab: onToast(message, isError?, undo?).
@@ -40,6 +43,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [queue, setQueue] = useState<QueueState>({ pending: 0, needsReview: 0, needsReviewMessage: "" });
   const [tz, setTz] = useState(getAppTimezone());
+  const [searchOpen, setSearchOpen] = useState(false);
   const toastTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -127,25 +131,21 @@ export default function App() {
         <div className="flex gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => setSearchOpen(true)}
+            className="min-w-11 min-h-11 grid place-items-center rounded-xl border bg-zinc-900 border-zinc-700 text-zinc-300"
+            aria-label="جست‌وجوی سراسری"
+            title="جست‌وجوی سراسری"
+          >
+            <Search className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
             onClick={() => goTab(tab === "settings" ? "today" : "settings")}
             className={`min-w-11 min-h-11 grid place-items-center rounded-xl border ${tab === "settings" ? "bg-indigo-600/25 border-indigo-400 text-indigo-200" : "bg-zinc-900 border-zinc-700 text-zinc-300"}`}
             aria-label="تنظیمات و لیست‌ها"
             title="تنظیمات و لیست‌ها"
           >
             <Settings className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => goTab(tab === "analytics" ? "today" : "analytics")}
-            className={`min-w-11 min-h-11 grid place-items-center rounded-xl border transition ${
-              tab === "analytics"
-                ? "bg-indigo-600/25 border-indigo-400 text-indigo-200"
-                : "bg-zinc-900 border-zinc-700 text-zinc-300"
-            }`}
-            aria-label="گزارش AI و بکاپ"
-            title="گزارش AI و بکاپ"
-          >
-            <BarChart3 className="w-5 h-5" />
           </button>
         </div>
       </header>
@@ -189,7 +189,7 @@ export default function App() {
       <main>
         <TabErrorBoundary key={tab}>
           <Suspense fallback={<Skeleton rows={4} />}>
-            {tab === "today" && <TodayTab onToast={showToast} />}
+            {tab === "today" && <TodayTab onToast={showToast} onNavigate={goTab} />}
             {tab === "checkin" && <CheckInTab onToast={showToast} />}
             {tab === "gym" && <GymTab onToast={showToast} />}
             {tab === "trading" && <TradingTab onToast={showToast} />}
@@ -202,7 +202,7 @@ export default function App() {
 
       {/* Thumb-friendly Bottom Navigation with iOS/Android safe-area */}
       <nav className="fixed bottom-0 left-0 right-0 z-40 bg-zinc-950/90 backdrop-blur-md border-t border-zinc-800/80 safe-bottom">
-        <div className="max-w-lg mx-auto grid grid-cols-5 gap-1 px-2 pt-1.5">
+        <div className="max-w-lg mx-auto grid grid-cols-6 gap-1 px-2 pt-1.5">
           {NAV_ITEMS.map(({ id, label, Icon }) => {
             const active = tab === id;
             return (
@@ -211,7 +211,7 @@ export default function App() {
                 type="button"
                 aria-current={active ? "page" : undefined}
                 onClick={() => goTab(id)}
-                className={`flex flex-col items-center justify-center gap-0.5 min-h-[52px] py-1.5 rounded-xl text-[11px] font-medium transition ${
+                className={`flex flex-col items-center justify-center gap-0.5 min-h-[52px] py-1.5 rounded-xl text-[10px] font-medium transition ${
                   active ? "text-indigo-300 bg-indigo-500/15" : "text-zinc-400"
                 }`}
               >
@@ -222,6 +222,7 @@ export default function App() {
           })}
         </div>
       </nav>
+      <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} onNavigate={goTab} />
     </div>
   );
 }

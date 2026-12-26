@@ -3,6 +3,7 @@ import { Settings2, Plus, Trash2, Pencil, Check, X, ChevronDown, ChevronUp } fro
 import { api } from "../lib/api";
 import { BottomSheet, ErrorCard, Skeleton, SubmitButton } from "./ui";
 import { getAppTimezone, setAppTimezone } from "../lib/format";
+import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 
 export type ListGroup = { title: string; source: "app" | "trade"; kind: string; hint?: string };
 export type DefaultField = { key: string; label: string; step?: string; type?: "number" | "text" | "timezone" };
@@ -60,8 +61,8 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
       if (groups.some(g => g.source === "trade")) jobs.push(api.getCached<any>("/api/trading/variables", force ? 0 : 60000).then(r => setTrade(r.variables ?? {})));
       jobs.push(api.getCached<any>("/api/settings/defaults", force ? 0 : 60000).then(r => { const d = r.defaults ?? {}; setDefs(d); if (typeof d.timezone === "string") setAppTimezone(d.timezone); }));
       if (tradingAccount) jobs.push(api.getCached<any>("/api/trading/stats", force ? 0 : 60000).then(r => setAcct({
-        starting_balance_usdt: r.account?.starting_balance_usdt ?? "", default_risk_pct: r.account?.default_risk_pct ?? 1,
-        default_fee_rate_pct: r.account?.default_fee_rate_pct ?? 0.05, current: r.account?.current_balance_usdt ?? 0 })));
+        starting_balance_usdt: r.account?.starting_balance_usdt ?? "", default_risk_pct: r.account?.default_risk_pct ?? "",
+        default_fee_rate_pct: r.account?.default_fee_rate_pct ?? "", current: r.account?.current_balance_usdt ?? null })));
       const results = await Promise.allSettled(jobs); setLoaded(true);
       const failed = results.find(r => r.status === "rejected") as PromiseRejectedResult | undefined;
       setLoadError(failed ? (failed.reason instanceof Error ? failed.reason.message : "خطا در تنظیمات بخش") : "");
@@ -81,9 +82,9 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
     const meta: { daily_target?: number; dose?: number } = {};
     for (const [key, raw] of [["daily_target", target], ["dose", dose]] as const) {
       if (!raw.trim()) continue;
-      const n = Number(raw);
-      if (!Number.isFinite(n) || n <= 0) return null;
-      meta[key] = n;
+      const parsed = optionalNumber(raw, key === "daily_target" ? "هدف روزانه" : "تعداد هر نوبت", { min: 0, allowZero: false });
+      if (!parsed.ok || parsed.value === null) return null;
+      meta[key] = parsed.value;
     }
     return meta;
   };
@@ -91,10 +92,10 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
     <div className="grid grid-cols-2 gap-2">
       <label className="text-[11px] text-zinc-400">هدف روزانه (قرص)
         <input dir="ltr" inputMode="decimal" placeholder="مثلاً 3" className="input-base mt-1 min-h-11 tabular-nums"
-          value={target} onChange={e => setTarget(e.target.value)} /></label>
+          value={target} onChange={e => setTarget(normalizeNumericText(e.target.value))} /></label>
       <label className="text-[11px] text-zinc-400">تعداد هر نوبت (قرص)
-        <input dir="ltr" inputMode="decimal" placeholder="1" className="input-base mt-1 min-h-11 tabular-nums"
-          value={dose} onChange={e => setDose(e.target.value)} /></label>
+        <input dir="ltr" inputMode="decimal" placeholder="تعیین نشده" className="input-base mt-1 min-h-11 tabular-nums"
+          value={dose} onChange={e => setDose(normalizeNumericText(e.target.value))} /></label>
     </div>
   );
   async function add(g: ListGroup) { if (!draft.trim()) return;
@@ -209,11 +210,16 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
         {([["starting_balance_usdt","حجم/مبلغ سرمایه اولیه USDT"],["default_risk_pct","ریسک ثابت هر معامله ٪"],["default_fee_rate_pct","کارمزد پیش‌فرض ٪"]] as [string,string][]).map(([k,l]) =>
           <label key={k} className="block text-xs text-zinc-400">{l}
             <input dir="ltr" inputMode="decimal" className="input-base mt-1.5 min-h-12 text-base" value={acct[k] ?? ""}
-              onChange={e => setAcct({ ...acct, [k]: e.target.value })} /></label>)}
-        <div className="text-[11px] text-zinc-400">موجودی فعلی محاسبه‌شده: {acct.current ?? 0}</div>
-        <SubmitButton onClick={async () => { try { await api.patch("/api/trading/account", {
-          starting_balance_usdt: Number(acct.starting_balance_usdt || 0), default_risk_pct: Number(acct.default_risk_pct),
-          default_fee_rate_pct: Number(acct.default_fee_rate_pct) }); onToast("سرمایه و ریسک ذخیره شد"); refresh(); }
+              onChange={e => setAcct({ ...acct, [k]: normalizeNumericText(e.target.value) })} /></label>)}
+        <div className="text-[11px] text-zinc-400">موجودی فعلی محاسبه‌شده: {acct.current ?? "نامشخص"}</div>
+        <SubmitButton onClick={async () => {
+          const bal = requiredNumber(String(acct.starting_balance_usdt ?? ""), "سرمایه اولیه", { min: 0 });
+          const risk = requiredNumber(String(acct.default_risk_pct ?? ""), "ریسک ثابت ٪", { min: 0, allowZero: false });
+          const fee = requiredNumber(String(acct.default_fee_rate_pct ?? ""), "کارمزد پیش‌فرض ٪", { min: 0 });
+          for (const r of [bal, risk, fee]) if (!r.ok) { onToast(r.error, true); return; }
+          try { await api.patch("/api/trading/account", {
+            starting_balance_usdt: bal.value, default_risk_pct: risk.value, default_fee_rate_pct: fee.value });
+            onToast("سرمایه و ریسک ذخیره شد"); refresh(); }
           catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }}>ذخیره سرمایه و ریسک</SubmitButton>
       </div>}
       {defaults.length > 0 && <div className="glass p-4 space-y-3">
@@ -229,9 +235,16 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
               <input dir={f.type === "text" ? "auto" : "ltr"} inputMode={f.type === "text" ? "text" : "decimal"}
                 placeholder={f.key === "gym_push_name" ? "Push" : f.key === "gym_pull_name" ? "Pull" : f.key === "gym_legs_name" ? "Legs" : undefined}
                 className="input-base mt-1.5 min-h-12 text-base" value={defs[f.key] ?? ""}
-                onChange={e => setDefs({ ...defs, [f.key]: f.type === "text" ? e.target.value : Number(e.target.value) })} />
+                onChange={e => setDefs({ ...defs, [f.key]: f.type === "text" ? e.target.value : normalizeNumericText(e.target.value) })} />
             )}</label>)}</div>
         <SubmitButton variant="secondary" onClick={async () => { try { const payload = { ...defs, timezone: defs.timezone ?? getAppTimezone() };
+          for (const f of defaults) if (f.type !== "text" && f.type !== "timezone") {
+            const raw = payload[f.key];
+            if (raw === "" || raw === null || raw === undefined) { delete payload[f.key]; continue; }
+            const parsed = optionalNumber(String(raw), f.label);
+            if (!parsed.ok) { onToast(parsed.error, true); return; }
+            payload[f.key] = parsed.value;
+          }
           // Blank gym category name resets to its Push/Pull/Legs default.
           for (const f of defaults) if (f.type === "text") {
             const v = String(payload[f.key] ?? "").trim();
@@ -298,7 +311,7 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
                     <span dir="ltr" className="block text-[11px] text-zinc-400 break-all text-right">{it.value}</span>}
                   {isPill(g) && <span className="block text-[11px] text-zinc-400 tabular-nums">
                     {itemMeta(it).daily_target ? `هدف روزانه ${itemMeta(it).daily_target} قرص` : "هدف روزانه تعیین نشده"}
-                    {` • هر نوبت ${itemMeta(it).dose ?? 1} قرص`}</span>}
+                    {itemMeta(it).dose != null ? ` • هر نوبت ${itemMeta(it).dose} قرص` : " • هر نوبت تعیین نشده"}</span>}
                 </span>
                 <span className="flex items-center gap-1.5">
                   {moveButtons(it.label || it.value, idx, items.length, moving !== "", (dir) => moveItem(g, items, idx, dir))}

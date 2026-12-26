@@ -26,8 +26,10 @@ database_id = "97acfacc-22ed-439b-a0f3-bae7467e9aab"
 # bucket_name = "life-tracker-backups"
 
 [triggers]
-# 23:00 Asia/Tehran (UTC+3:30, no DST) = 19:30 UTC
-crons = ["30 19 * * *"]
+# 23:00 Asia/Tehran (UTC+3:30, no DST) = 19:30 UTC (backup + housekeeping)
+# Every 15 min: bot reminders / weekly report (phase 13, deduped in DB;
+# a no-op run is 2-3 small D1 reads, free-tier friendly).
+crons = ["30 19 * * *", "*/15 * * * *"]
 
 [vars]
 # Replace with your deployed Cloudflare Pages origin after deploy (no trailing slash)

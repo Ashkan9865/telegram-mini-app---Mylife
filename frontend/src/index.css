@@ -1,31 +1,41 @@
 @import "tailwindcss";
 
-/* Burgundy (زرشکی) brand: indigo utilities are remapped to wine/burgundy.
-   Danger (rose utilities) is remapped to a distinctly red-orange scale so
-   «اکشن اصلی» (burgundy) never looks like «حذف/خطر» (red-orange). */
+/* Self-hosted Vazirmatn variable (subset fa+latin, ~84KB, all weights).
+   Body sits a bit thicker (550) per Ashkan; headings/buttons bolder. */
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("/fonts/Vazirmatn-var.woff2") format("woff2-variations");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Pink-burgundy brand (phase13): primary #BF177F. Indigo utilities are
+   remapped to the pink-burgundy scale; danger (rose) is a distinct red
+   (#F04438 family) so «اکشن اصلی» never looks like «حذف/خطر». */
 @theme {
-  --color-indigo-50: #fdf2f4;
-  --color-indigo-100: #fbe5ea;
-  --color-indigo-200: #f6c3cf;
-  --color-indigo-300: #ec93a8;
-  --color-indigo-400: #db5a78;
-  --color-indigo-500: #c23352;
-  --color-indigo-600: #a4133c;
-  --color-indigo-700: #8a1032;
-  --color-indigo-800: #6d0f2b;
-  --color-indigo-900: #4d0a1f;
-  --color-indigo-950: #2b0512;
-  --color-rose-50: #fff7ed;
-  --color-rose-100: #ffedd5;
-  --color-rose-200: #fed7aa;
-  --color-rose-300: #fdba74;
-  --color-rose-400: #fb923c;
-  --color-rose-500: #f97316;
-  --color-rose-600: #ea580c;
-  --color-rose-700: #c2410c;
-  --color-rose-800: #9a3412;
-  --color-rose-900: #7c2d12;
-  --color-rose-950: #431407;
+  --color-indigo-50: #fdf2f8;
+  --color-indigo-100: #fce7f3;
+  --color-indigo-200: #fbcfe8;
+  --color-indigo-300: #f9a8d4;
+  --color-indigo-400: #ec4899;
+  --color-indigo-500: #d61c8c;
+  --color-indigo-600: #BF177F;
+  --color-indigo-700: #9d125f;
+  --color-indigo-800: #7a0e4a;
+  --color-indigo-900: #570a35;
+  --color-indigo-950: #33061f;
+  --color-rose-50: #fef3f2;
+  --color-rose-100: #fee4e2;
+  --color-rose-200: #fecdca;
+  --color-rose-300: #fda29b;
+  --color-rose-400: #f97066;
+  --color-rose-500: #f04438;
+  --color-rose-600: #d92d20;
+  --color-rose-700: #b42318;
+  --color-rose-800: #912018;
+  --color-rose-900: #7a271a;
+  --color-rose-950: #55160c;
 }
 
 :root {
@@ -35,9 +45,9 @@
   --border: #27272d;
   --text: #f4f4f5;
   --muted: #c4c4ce;
-  --accent: #a4133c;
+  --accent: #BF177F;
   --accent-text: #ffffff;
-  --danger: #ea580c;
+  --danger: #F04438;
 }
 
 * { -webkit-tap-highlight-color: transparent; }
@@ -47,7 +57,8 @@ html, body {
   color: var(--text);
   font-family: "Vazirmatn", "Segoe UI", Tahoma, system-ui, -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 16px;
-  line-height: 1.6;
+  font-weight: 550;
+  line-height: 1.65;
   margin: 0;
   padding: 0;
   overscroll-behavior-y: none;
@@ -62,9 +73,9 @@ body::before {
   pointer-events: none;
   transform: translateZ(0);
   background:
-    radial-gradient(1000px 560px at 90% -10%, rgba(164,19,60,.30), transparent 60%),
-    radial-gradient(760px 460px at -10% 10%, rgba(109,15,43,.22), transparent 55%),
-    radial-gradient(700px 500px at 50% 110%, rgba(219,90,120,.10), transparent 60%),
+    radial-gradient(1000px 560px at 90% -10%, rgba(191,23,127,.32), transparent 60%),
+    radial-gradient(760px 460px at -10% 10%, rgba(122,14,74,.24), transparent 55%),
+    radial-gradient(700px 500px at 50% 110%, rgba(236,72,153,.12), transparent 60%),
     var(--bg);
 }
 
@@ -86,7 +97,7 @@ body::before {
 
 /* Glass cards: gradient/border only, no backdrop-blur on scroll lists. */
 .card, .glass {
-  background: linear-gradient(155deg, rgba(255,255,255,.075), rgba(255,255,255,.018) 55%, rgba(164,19,60,.06));
+  background: linear-gradient(155deg, rgba(255,255,255,.075), rgba(255,255,255,.018) 55%, rgba(191,23,127,.07));
   border: 1px solid rgba(255,255,255,.11);
   border-radius: 1.4rem;
   box-shadow: 0 14px 34px rgba(0,0,0,.34), inset 0 1px 0 rgba(255,255,255,.09), inset 0 -1px 0 rgba(255,255,255,.03);
@@ -98,9 +109,9 @@ body::before {
   box-shadow: inset 0 1px 0 rgba(255,255,255,.07);
 }
 .glass-btn {
-  background: linear-gradient(150deg, rgba(164,19,60,.38), rgba(109,15,43,.16));
-  border: 1px solid rgba(219,90,120,.45);
-  box-shadow: 0 8px 20px rgba(77,10,31,.45), inset 0 1px 0 rgba(255,255,255,.14);
+  background: linear-gradient(150deg, rgba(191,23,127,.42), rgba(122,14,74,.18));
+  border: 1px solid rgba(236,72,153,.48);
+  box-shadow: 0 8px 20px rgba(87,10,53,.48), inset 0 1px 0 rgba(255,255,255,.14);
   backdrop-filter: blur(10px);
 }
 
@@ -117,7 +128,7 @@ body::before {
   width: 100%;
   transition: border-color 0.15s ease;
 }
-.input-base:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(164,19,60,.30); }
+.input-base:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(191,23,127,.32); }
 .input-base::placeholder { color: #9c9ca8; }
 input, select, textarea { font-family: inherit; }
 select.input-base { appearance: auto; }
@@ -133,8 +144,8 @@ main { animation: rise .28s ease both; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
 .progress { height: .5rem; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; }
-.progress > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg,#8a1032,#db5a78,#e8a87c); transition: width .5s ease; }
-.ring { --p: 0; width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; background: conic-gradient(#c23352 calc(var(--p)*1%), rgba(255,255,255,.09) 0); position: relative; }
+.progress > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg,#7a0e4a,#BF177F,#ec4899); transition: width .5s ease; }
+.ring { --p: 0; width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; background: conic-gradient(#BF177F calc(var(--p)*1%), rgba(255,255,255,.09) 0); position: relative; }
 .ring:before { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: #111116; }
 .ring > * { position: relative; z-index: 1; }
 
@@ -142,8 +153,16 @@ main { animation: rise .28s ease both; }
 @keyframes shimmer { to { background-position: -200% 0; } }
 
 nav { backdrop-filter: blur(16px) saturate(1.4); }
-:focus-visible { outline: 2px solid #db5a78; outline-offset: 2px; }
+:focus-visible { outline: 2px solid #ec4899; outline-offset: 2px; }
 
 @media (prefers-reduced-motion: reduce) {
   *, .skeleton { animation: none !important; transition: none !important; }
 }
+
+h1,h2,h3,h4,b,strong{font-weight:800}
+button{font-weight:650}
+input,select,textarea{font-weight:550}
+.font-normal{font-weight:550!important}
+.font-medium{font-weight:650!important}
+.font-semibold{font-weight:750!important}
+.font-bold{font-weight:850!important}

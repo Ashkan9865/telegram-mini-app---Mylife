@@ -32,6 +32,19 @@ export interface UiDefaults {
   gym_push_name: string;
   gym_pull_name: string;
   gym_legs_name: string;
+  // Phase 13 frontend keys stored in ui_defaults (mirrored into phase13
+  // settings where the backend acts on them: loss cap, sleep reminder, FX).
+  sleep_reminder_enabled?: boolean;
+  sleep_reminder_time?: string | null;
+  daily_loss_cap_usdt?: number | null;
+  trading_active_account?: string | null;
+  trading_accounts?: string[];
+  finance_monthly_budget_irt?: number | null;
+  finance_savings_goal_irt?: number | null;
+  finance_savings_goal_saved_irt?: number | null;
+  finance_fx_usd_irt?: number | null;
+  finance_recurring?: Record<string, unknown>[];
+  dashboard_sections?: string[];
 }
 
 export const DEFAULT_UI_DEFAULTS: UiDefaults = {

@@ -48,15 +48,22 @@ export async function getTodaySummary(env: Env, tz: string) {
       )
         .bind(weekStart)
         .all<{ currency: Currency; kind: string; total_minor: number }>(),
+      // PnL today by EXIT date (phase 13); opened/open counts separate.
       env.DB.prepare(
-        `SELECT COUNT(*) AS total,
-                COALESCE(SUM(total_net_pnl_usdt), 0) AS net_pnl_usdt,
-                SUM(CASE WHEN status IN ('open', 'partial') THEN 1 ELSE 0 END) AS open_count
-         FROM trades
-         WHERE entry_local_date = ? AND deleted_at IS NULL`
+        `SELECT
+           (SELECT COUNT(*) FROM trades
+             WHERE entry_local_date = ? AND deleted_at IS NULL) AS total,
+           (SELECT COALESCE(SUM(e.net_pnl_usdt), 0)
+              FROM trade_exits e JOIN trades t ON t.id = e.trade_id
+             WHERE t.deleted_at IS NULL AND e.exit_local_date = ?) AS net_pnl_usdt,
+           (SELECT COUNT(*) FROM trades
+             WHERE status IN ('open', 'partial') AND deleted_at IS NULL) AS open_count,
+           (SELECT COUNT(*) FROM daily_tasks
+             WHERE deleted_at IS NULL AND is_template = 0 AND is_done = 0
+               AND local_date < ?) AS overdue_tasks`
       )
-        .bind(today)
-        .first<{ total: number; net_pnl_usdt: number; open_count: number }>(),
+        .bind(today, today, today)
+        .first<{ total: number; net_pnl_usdt: number; open_count: number; overdue_tasks: number }>(),
       env.DB.prepare(
         "SELECT id, trigger_source, started_at, finished_at, status, gdrive_status, error_message FROM backup_runs ORDER BY started_at DESC LIMIT 1"
       ).first(),
@@ -75,6 +82,7 @@ export async function getTodaySummary(env: Env, tz: string) {
       total: Number(tasksAgg?.total ?? 0),
       done: Number(tasksAgg?.done ?? 0),
       high_pending: Number(tasksAgg?.high_pending ?? 0),
+      overdue: Number(tradesToday?.overdue_tasks ?? 0),
     },
     last_sleep: lastSleep,
     last_meal: lastMeal,
@@ -136,7 +144,7 @@ export async function buildAiDailyDigest(
   ] =
     await Promise.all([
       env.DB.prepare(
-        "SELECT local_date, priority, category, is_done FROM daily_tasks WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT local_date, priority, category, is_done FROM daily_tasks WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL AND is_template = 0"
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
@@ -166,7 +174,7 @@ export async function buildAiDailyDigest(
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT local_date, kind, currency, category, amount_minor, note FROM finance_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT local_date, kind, currency, category, amount_minor, note FROM finance_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL AND is_template = 0 AND is_transfer = 0"
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),

@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { Dumbbell, CandlestickChart, Wallet, MoonStar, CalendarCheck2, ChevronLeft, Globe2, CloudUpload, Sparkles } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Dumbbell, CandlestickChart, Wallet, HeartPulse, CalendarCheck2, ChevronLeft, Globe2, Sparkles } from "lucide-react";
 import { api } from "../lib/api";
-import { DEFAULT_TIMEZONE, backupStatusFa, destinationFa, formatDateShort, formatTime, getAppTimezone, setAppTimezone } from "../lib/format";
+import { DEFAULT_TIMEZONE, getAppTimezone, setAppTimezone } from "../lib/format";
 import { LiveClock, SectionTitle } from "../components/ui";
+import { BackupPanel } from "../components/backupSearch";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -24,27 +25,12 @@ const TIMEZONES: { value: string; label: string }[] = [
 ];
 
 const SECTIONS = [
-  { id: "gym", label: "باشگاه", desc: "حرکات Push/Pull/Legs، ست و تکرار، مکمل و قرص", Icon: Dumbbell, grad: "from-rose-500/30 to-rose-500/5 border-rose-500/40" },
+  { id: "gym", label: "باشگاه", desc: "حرکات Push/Pull/Legs، ست و تکرار (فقط تمرین)", Icon: Dumbbell, grad: "from-rose-500/30 to-rose-500/5 border-rose-500/40" },
   { id: "trading", label: "ترید", desc: "کوین‌ها، صرافی، تایم‌فریم، استراتژی، سرمایه اولیه، ریسک ثابت، کارمزد، اهرم و R:R", Icon: CandlestickChart, grad: "from-indigo-500/30 to-indigo-500/5 border-indigo-500/40" },
   { id: "finance", label: "مالی", desc: "دسته‌های جدا خرج، درآمد و پس‌انداز", Icon: Wallet, grad: "from-emerald-500/30 to-emerald-500/5 border-emerald-500/40" },
-  { id: "checkin", label: "خواب و غذا", desc: "منطقه زمانی چک‌این‌های خواب و غذا", Icon: MoonStar, grad: "from-sky-500/30 to-sky-500/5 border-sky-500/40" },
-  { id: "today", label: "امروز و فعالیت", desc: "پیش‌تنظیم فعالیت روز و قرص‌ها", Icon: CalendarCheck2, grad: "from-amber-500/30 to-amber-500/5 border-amber-500/40" },
+  { id: "checkin", label: "سلامت", desc: "خواب، غذا، قرص و مکمل", Icon: HeartPulse, grad: "from-sky-500/30 to-sky-500/5 border-sky-500/40" },
+  { id: "today", label: "امروز و فعالیت", desc: "پیش‌تنظیم فعالیت روز و چیدمان داشبورد", Icon: CalendarCheck2, grad: "from-amber-500/30 to-amber-500/5 border-amber-500/40" },
 ];
-
-interface BackupStatus {
-  source: "status" | "history";
-  status?: string;
-  startedAt?: string;
-  finishedAt?: string;
-  lastSuccessAt?: string;
-  gdriveConfigured?: boolean;
-  r2Configured?: boolean;
-  gdriveStatus?: string;
-  tablesCount?: number;
-  errorMessage?: string;
-}
-
-const dtLabel = (iso?: string | null) => (iso ? `${formatDateShort(iso)} • ${formatTime(iso)}` : "—");
 
 /** Live preview of a candidate timezone, independent of the saved one. */
 function tzPreview(tz: string, now: Date): string {
@@ -70,58 +56,6 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
   const [timezone, setTimezone] = useState<string>(() => getAppTimezone() || DEFAULT_TIMEZONE);
   const [savedTimezone, setSavedTimezone] = useState<string>(timezone);
   const [savingTz, setSavingTz] = useState(false);
-  const [backup, setBackup] = useState<BackupStatus | null>(null);
-  const [backupUnavailable, setBackupUnavailable] = useState(false);
-
-  const loadBackup = useCallback(async () => {
-    // Prefer the dedicated status endpoint; degrade to backup history.
-    try {
-      const r = await api.get<Record<string, unknown>>("/api/backups/status");
-      // Real contract: { last_run, last_success, destinations:{r2,gdrive},
-      // tables_included:[...], tables_excluded:[...] }
-      const last = (r.last_run ?? null) as Record<string, unknown> | null;
-      const lastOk = (r.last_success ?? null) as Record<string, unknown> | null;
-      const dest = (r.destinations ?? {}) as Record<string, unknown>;
-      const tables = r.tables_included;
-      setBackup({
-        source: "status",
-        status: last ? String(last.status ?? "") : "",
-        startedAt: last?.started_at as string | undefined,
-        finishedAt: last?.finished_at as string | undefined,
-        lastSuccessAt: (lastOk?.finished_at ?? lastOk?.started_at) as string | undefined,
-        gdriveConfigured: typeof dest.gdrive === "boolean" ? dest.gdrive : undefined,
-        r2Configured: typeof dest.r2 === "boolean" ? dest.r2 : undefined,
-        gdriveStatus: last?.gdrive_status as string | undefined,
-        tablesCount: Array.isArray(tables) ? tables.length
-          : typeof tables === "number" ? tables : undefined,
-        errorMessage: last?.error_message as string | undefined,
-      });
-      setBackupUnavailable(false);
-      return;
-    } catch { /* fall through to history */ }
-    try {
-      const r = await api.get<{ ok: true; items: Record<string, unknown>[] }>("/api/backups");
-      const last = r.items?.[0];
-      if (last) {
-        setBackup({
-          source: "history",
-          status: String(last.status ?? ""),
-          startedAt: last.started_at as string | undefined,
-          gdriveStatus: last.gdrive_status as string | undefined,
-          r2Configured: Boolean(last.r2_prefix),
-          errorMessage: last.error_message as string | undefined,
-        });
-        setBackupUnavailable(false);
-      } else {
-        setBackup(null);
-        setBackupUnavailable(false);
-      }
-    } catch {
-      setBackup(null);
-      setBackupUnavailable(true);
-    }
-  }, []);
-
   useEffect(() => {
     // allSettled: each overview card loads independently.
     void (async () => {
@@ -140,8 +74,7 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
         }
       }
     })();
-    void loadBackup();
-  }, [loadBackup]);
+  }, []);
 
   async function saveAi(v: number) {
     setAi(v);
@@ -170,8 +103,6 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
       );
     } finally { setSavingTz(false); }
   }
-
-  const backupOk = backup?.status === "ok";
 
   return <div className="space-y-4">
     <div><h2 className="text-base font-extrabold">⚙ تنظیمات</h2>
@@ -236,75 +167,11 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
       </div>
       <p className="text-[11px] text-zinc-400 leading-5">
         پیش‌فرض سطح ۲ است: فقط برچسب و آمار، نه متن خام. سطح ۳ متن کامل می‌فرستد و قبل از هر تحلیل،
-        در بخش گزارش AI پیش‌نمایش و تأیید می‌خواهد.
+        در بخش گزارش‌ها پیش‌نمایش و تأیید می‌خواهد.
       </p>
     </div>
 
-    {/* Backup status */}
-    <div className="glass p-4 space-y-3">
-      <SectionTitle
-        action={
-          <button type="button" onClick={loadBackup}
-            className="min-h-11 px-3.5 rounded-xl border border-zinc-700 text-xs font-bold text-zinc-200">
-            تازه‌سازی
-          </button>
-        }
-      >
-        <span className="inline-flex items-center gap-1.5">
-          <CloudUpload className="w-4 h-4 text-sky-300" /> وضعیت بکاپ
-        </span>
-      </SectionTitle>
-      {backupUnavailable ? (
-        <p className="text-xs text-zinc-400 leading-6">
-          وضعیت بکاپ الان در دسترس نیست (نه endpoint وضعیت جواب داد، نه تاریخچه بکاپ).
-          اجرای دستی و تاریخچه کامل در بخش گزارش AI است.
-        </p>
-      ) : !backup ? (
-        <p className="text-xs text-zinc-400 leading-6">هنوز بکاپی اجرا نشده است.</p>
-      ) : (
-        <div className="space-y-1.5 text-xs leading-6">
-          {!backup.startedAt && <p className="text-zinc-400">هنوز بکاپی اجرا نشده است.</p>}
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-zinc-400">آخرین اجرا</span>
-            <b className="tabular-nums">{dtLabel(backup.finishedAt ?? backup.startedAt)}</b>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-zinc-400">وضعیت</span>
-            <span className={`px-2 py-1 rounded-md text-[11px] font-bold ${
-              backupOk ? "bg-emerald-500/20 text-emerald-300"
-                : backup.status === "partial" ? "bg-amber-500/20 text-amber-300"
-                : "bg-rose-500/20 text-rose-300"
-            }`}>{backupStatusFa(backup.status)}</span>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-zinc-400">Google Drive</span>
-            <span>{backup.gdriveConfigured !== undefined
-              ? destinationFa(backup.gdriveConfigured)
-              : backupStatusFa(backup.gdriveStatus)}</span>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-zinc-400">R2</span>
-            <span>{destinationFa(backup.r2Configured)}</span>
-          </div>
-          {backup.lastSuccessAt && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-zinc-400">آخرین بکاپ موفق</span>
-              <b className="tabular-nums">{dtLabel(backup.lastSuccessAt)}</b>
-            </div>
-          )}
-          {typeof backup.tablesCount === "number" && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-zinc-400">جدول‌های بکاپ‌گرفته</span>
-              <span className="tabular-nums">{backup.tablesCount}</span>
-            </div>
-          )}
-          {backup.errorMessage && <p className="text-rose-300">{backup.errorMessage}</p>}
-          <p className="text-[11px] text-zinc-400">
-            {backup.source === "status" ? "منبع: endpoint وضعیت بکاپ" : "منبع: تاریخچه اجراهای بکاپ"}
-            {" • "}اجرای دستی در بخش گزارش AI.
-          </p>
-        </div>
-      )}
-    </div>
+    {/* Backup (moved from گزارش‌ها) */}
+    <BackupPanel onToast={onToast} />
   </div>;
 }

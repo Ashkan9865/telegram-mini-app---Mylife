@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft } from "lucide-react";
 import { formatNum } from "../lib/format";
 import { useFormDraft } from "../lib/draft";
+import { normalizeNumericText, numberOrNull } from "../lib/numbers";
 
 export interface PositionCalcResult {
   side: "LONG" | "SHORT";
@@ -20,11 +21,11 @@ export interface PositionCalcResult {
  * user edits them, and the result can be pushed into the new-position form.
  */
 export function PositionCalculator({
-  defaultBalance = 6000,
-  defaultFeePct = 0.05,
-  defaultRiskPct = 1,
-  defaultLeverage = 10,
-  defaultRr = 2,
+  defaultBalance,
+  defaultFeePct,
+  defaultRiskPct,
+  defaultLeverage,
+  defaultRr,
   onApply,
 }: {
   defaultBalance?: number;
@@ -35,33 +36,33 @@ export function PositionCalculator({
   defaultRr?: number;
   onApply?: (result: PositionCalcResult) => void;
 }) {
-  const [balance, setBalance] = useState(String(defaultBalance));
+  const [balance, setBalance] = useState(defaultBalance != null ? String(defaultBalance) : "");
   const [side, setSide] = useState<"LONG" | "SHORT">("LONG");
   const [entry, setEntry] = useState("");
   const [stopLoss, setStopLoss] = useState("");
-  const [riskPct, setRiskPct] = useState(String(defaultRiskPct));
-  const [rr, setRr] = useState(String(defaultRr));
-  const [leverage, setLeverage] = useState(String(defaultLeverage));
-  const [feePct, setFeePct] = useState(String(defaultFeePct));
+  const [riskPct, setRiskPct] = useState(defaultRiskPct != null ? String(defaultRiskPct) : "");
+  const [rr, setRr] = useState(defaultRr != null ? String(defaultRr) : "");
+  const [leverage, setLeverage] = useState(defaultLeverage != null ? String(defaultLeverage) : "");
+  const [feePct, setFeePct] = useState(defaultFeePct != null ? String(defaultFeePct) : "");
   const touchedRef = useRef<Set<string>>(new Set());
   const touch = (key: string) => { touchedRef.current.add(key); };
 
   // Account defaults arrive async (stats load): adopt them for fields the
   // user has not edited yet, never overwrite typed values.
   useEffect(() => {
-    if (!touchedRef.current.has("balance")) setBalance(String(defaultBalance));
+    if (!touchedRef.current.has("balance") && defaultBalance != null) setBalance(String(defaultBalance));
   }, [defaultBalance]);
   useEffect(() => {
-    if (!touchedRef.current.has("riskPct")) setRiskPct(String(defaultRiskPct));
+    if (!touchedRef.current.has("riskPct") && defaultRiskPct != null) setRiskPct(String(defaultRiskPct));
   }, [defaultRiskPct]);
   useEffect(() => {
-    if (!touchedRef.current.has("feePct")) setFeePct(String(defaultFeePct));
+    if (!touchedRef.current.has("feePct") && defaultFeePct != null) setFeePct(String(defaultFeePct));
   }, [defaultFeePct]);
   useEffect(() => {
-    if (!touchedRef.current.has("leverage")) setLeverage(String(defaultLeverage));
+    if (!touchedRef.current.has("leverage") && defaultLeverage != null) setLeverage(String(defaultLeverage));
   }, [defaultLeverage]);
   useEffect(() => {
-    if (!touchedRef.current.has("rr")) setRr(String(defaultRr));
+    if (!touchedRef.current.has("rr") && defaultRr != null) setRr(String(defaultRr));
   }, [defaultRr]);
 
   useFormDraft(
@@ -80,15 +81,15 @@ export function PositionCalculator({
   );
 
   const result = useMemo(() => {
-    const bal = Number(balance);
-    const e = Number(entry);
-    const sl = Number(stopLoss);
-    const rPct = Number(riskPct);
-    const rewardRatio = Number(rr);
-    const lev = Math.max(Number(leverage) || 1, 1);
-    const fee = Math.max(Number(feePct) || 0, 0) / 100;
-
-    if (!bal || !e || !sl || e === sl || !rPct) return null;
+    const bal = numberOrNull(balance);
+    const e = numberOrNull(entry);
+    const sl = numberOrNull(stopLoss);
+    const rPct = numberOrNull(riskPct);
+    const rewardRatio = numberOrNull(rr);
+    const lev = numberOrNull(leverage);
+    const feeRaw = numberOrNull(feePct);
+    if (!bal || !e || !sl || e === sl || !rPct || !rewardRatio || !lev || lev < 1 || feeRaw === null || feeRaw < 0) return null;
+    const fee = feeRaw / 100;
 
     const riskUsd = bal * (rPct / 100);
     const slDist = Math.abs(e - sl);
@@ -119,15 +120,15 @@ export function PositionCalculator({
 
   const warnings = useMemo(() => {
     const out: string[] = [];
-    const e = Number(entry);
-    const sl = Number(stopLoss);
+    const e = numberOrNull(entry);
+    const sl = numberOrNull(stopLoss);
     if (e && sl) {
       if (side === "LONG" && sl >= e) out.push("در LONG حد ضرر باید پایین‌تر از قیمت ورود باشد.");
       if (side === "SHORT" && sl <= e) out.push("در SHORT حد ضرر باید بالاتر از قیمت ورود باشد.");
     }
-    if (result && result.marginUsd > Number(balance || 0))
+    if (result && numberOrNull(balance) !== null && result.marginUsd > numberOrNull(balance)!)
       out.push("مارجین لازم از موجودی بیشتر است؛ ریسک یا اهرم را بازبینی کن.");
-    if (Number(riskPct) > 5) out.push("ریسک بالای ۵٪ حساب در یک پوزیشن است.");
+    if ((numberOrNull(riskPct) ?? 0) > 5) out.push("ریسک بالای ۵٪ حساب در یک پوزیشن است.");
     return out;
   }, [entry, stopLoss, side, result, balance, riskPct]);
 
@@ -147,7 +148,7 @@ export function PositionCalculator({
         placeholder={placeholder}
         className="input-base min-h-11 tabular-nums"
         value={value}
-        onChange={(e) => { touch(key); set(e.target.value); }}
+        onChange={(e) => { touch(key); set(normalizeNumericText(e.target.value)); }}
       />
     </label>
   );
@@ -213,11 +214,11 @@ export function PositionCalculator({
               type="button"
               onClick={() => onApply({
                 side,
-                entry: Number(entry),
-                stopLoss: Number(stopLoss),
+                entry: numberOrNull(entry)!,
+                stopLoss: numberOrNull(stopLoss)!,
                 takeProfit: result.tpPrice,
                 marginUsdt: result.marginUsd,
-                leverage: Math.max(Number(leverage) || 1, 1),
+                leverage: numberOrNull(leverage)!,
                 qty: result.qty,
                 riskUsdt: result.riskUsd,
               })}
@@ -228,7 +229,7 @@ export function PositionCalculator({
           )}
         </>
       ) : (
-        <p className="text-xs text-zinc-400 text-center py-2">برای محاسبه، قیمت ورود و استاپ را وارد کنید.</p>
+        <p className="text-xs text-zinc-400 text-center py-2">برای محاسبه، موجودی، ریسک، ورود، استاپ، R:R، اهرم و کارمزد را وارد کن؛ هیچ‌کدام پیش‌فرض حدسی ندارند (ارقام فارسی قبول است).</p>
       )}
     </div>
   );

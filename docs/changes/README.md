@@ -10,3 +10,4 @@
 - [فاز ۹ — ژورنال ترید، باشگاه و قرص، اتصال Muse](CHANGES-phase9-trading-gym-muse.md)
 - [فاز ۱۰ — مرور هفتگی با داده کامل](CHANGES-phase10-weekly-full.md)
 - [فاز ۱۱ — اصلاحات ریویوی آنتی‌گرویتی در یک موج](CHANGES-phase11-antigravity-wave.md)
+- [فاز ۱۲ — بحرانی‌های ممیزی Claude (C1 تا C4)](CHANGES-phase12-claude-criticals.md)

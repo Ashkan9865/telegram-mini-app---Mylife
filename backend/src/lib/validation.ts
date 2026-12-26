@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { AppError } from "./errors.ts";
 import { isValidIsoDateString, isValidTimeZone } from "./time.ts";
+import { hasNonLatinDigits, normalizeDateTimeStrings, normalizeDigits, parseLocalizedNumber } from "./digits.ts";
 
 const scoreSchema = z.number().int().min(1).max(5);
+
 
 const isoDateSchema = z
   .string()
@@ -88,7 +90,43 @@ export async function parseBody<T extends z.ZodTypeAny>(
   } catch {
     throw new AppError("بدنه درخواست JSON معتبر نیست", 400, "INVALID_JSON");
   }
-  const result = schema.safeParse(raw);
+  // Phase 13 digit normalization: date/time strings get Latin digits up
+  // front; a numeric string ("۱۲٫۵", "1,234") is converted to a number
+  // only at paths where the schema actually expects a number, so a
+  // free-text field holding "۱۲۳" stays text. Retry a few rounds for
+  // nested objects/arrays.
+  let current: unknown = normalizeDateTimeStrings(raw);
+  let result = schema.safeParse(current);
+  for (let round = 0; round < 6 && !result.success; round++) {
+    let converted = false;
+    const next = structuredClone(current) as Record<string, unknown>;
+    for (const issue of result.error.issues) {
+      const wantsNumber =
+        (issue.code === "invalid_type" &&
+          (issue as { expected?: string }).expected === "number") ||
+        issue.code === "invalid_literal";
+      if (!wantsNumber || issue.path.length === 0) continue;
+      let node: unknown = next;
+      for (const key of issue.path.slice(0, -1)) {
+        node = (node as Record<string, unknown>)?.[key as string];
+      }
+      const last = issue.path[issue.path.length - 1] as string;
+      const value = (node as Record<string, unknown>)?.[last];
+      if (
+        typeof value === "string" &&
+        (hasNonLatinDigits(value) || /[٫٬،]/.test(value))
+      ) {
+        const n = parseLocalizedNumber(value);
+        if (n !== null) {
+          (node as Record<string, unknown>)[last] = n;
+          converted = true;
+        }
+      }
+    }
+    if (!converted) break;
+    current = next;
+    result = schema.safeParse(current);
+  }
   if (!result.success) {
     const first = result.error.issues[0];
     const field = first?.path?.join(".") || "input";
@@ -98,12 +136,27 @@ export async function parseBody<T extends z.ZodTypeAny>(
 }
 
 export function parsePositiveIntId(raw: string | undefined): number {
-  const n = Number(raw);
+  const n = Number(raw === undefined ? raw : normalizeDigits(raw));
   if (!Number.isInteger(n) || n <= 0) {
     throw new AppError("شناسه نامعتبر است", 400, "INVALID_ID");
   }
   return n;
 }
+
+// --- Recurrence rule (phase 13: tasks + recurring finance) ---
+export const recurrenceRuleSchema = z
+  .object({
+    type: z.enum(["none", "daily", "weekdays", "weekly", "monthly", "custom"]).default("none"),
+    interval: z.number().int().min(1).max(52).default(1),
+    /** JS weekday numbers 0=Sunday..6=Saturday, for type=custom. */
+    weekdays: z.array(z.number().int().min(0).max(6)).max(7).default([]),
+    month_day: z.number().int().min(1).max(31).optional().nullable(),
+    end_date: isoDateSchema.optional().nullable(),
+    skip_holidays: z.boolean().default(false),
+    skip_weekends: z.boolean().default(false),
+  })
+  .strict();
+export type RecurrenceRule = z.infer<typeof recurrenceRuleSchema>;
 
 // --- Tasks ---
 export const createTaskSchema = z
@@ -116,6 +169,9 @@ export const createTaskSchema = z
     recurrence: z.enum(["none", "daily", "weekdays", "weekly"]).default("none"),
     estimated_minutes: z.number().int().positive().max(1440).optional().nullable(),
     note: z.string().max(1000).default(""),
+    recurrence_rule: recurrenceRuleSchema.optional(),
+    /** true = store only the template, no first occurrence. */
+    is_template: z.boolean().default(false),
   })
   .strict();
 
@@ -130,6 +186,7 @@ export const updateTaskSchema = z
     recurrence: z.enum(["none", "daily", "weekdays", "weekly"]).optional(),
     estimated_minutes: z.number().int().positive().max(1440).optional().nullable(),
     note: z.string().max(1000).optional(),
+    recurrence_rule: recurrenceRuleSchema.optional(),
   })
   .strict();
 
@@ -183,6 +240,9 @@ const sleepFields = {
   dreams: z.array(dreamSchema).max(20).optional(),
   awakenings: z.array(awakeningSchema).max(30).optional(),
   // pre_sleep only
+  sleep_kind: z.enum(["night", "nap"]).default("night"),
+  latency_minutes: z.number().int().min(0).max(600).optional().nullable(),
+  time_in_bed_minutes: z.number().int().min(0).max(1440).optional().nullable(),
   caffeine_before: z.boolean().default(false),
   screen_before: z.boolean().default(false),
   mood_tags: z.array(z.string().trim().min(1).max(40)).max(12).default([]),
@@ -250,6 +310,9 @@ export const updateSleepSchema = z
     quality_score: scoreSchema.optional().nullable(),
     duration_minutes: z.number().int().min(0).max(1440).optional().nullable(),
     wake_count: z.number().int().min(0).max(50).optional().nullable(),
+    sleep_kind: z.enum(["night", "nap"]).optional(),
+    latency_minutes: z.number().int().min(0).max(600).optional().nullable(),
+    time_in_bed_minutes: z.number().int().min(0).max(1440).optional().nullable(),
     caffeine_before: z.boolean().optional(),
     screen_before: z.boolean().optional(),
     mood_tags: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
@@ -288,6 +351,7 @@ const mealFields = {
   satisfaction_level: scoreSchema.optional().nullable(),
   intention: z.string().trim().max(300).default(""),
   eating_speed: scoreSchema.optional().nullable(),
+  symptoms: z.array(z.string().trim().min(1).max(60)).max(15).default([]),
   note: z.string().max(1000).default(""),
 };
 
@@ -335,11 +399,23 @@ export const updateMealSchema = z
     satisfaction_level: scoreSchema.optional().nullable(),
     intention: z.string().trim().max(300).optional(),
     eating_speed: scoreSchema.optional().nullable(),
+    symptoms: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
     note: z.string().max(1000).optional(),
   })
   .strict();
 
 // --- Workouts ---
+export const setDetailSchema = z
+  .object({
+    reps: z.number().int().positive().max(1000),
+    weight: z.number().min(0).max(2000).default(0),
+    weight_unit: z.enum(["kg", "lb"]).optional(),
+    rpe: z.number().min(1).max(10).optional().nullable(),
+    rest_sec: z.number().int().min(0).max(1800).optional().nullable(),
+    completed: z.boolean().default(true),
+  })
+  .strict();
+export type SetDetail = z.infer<typeof setDetailSchema>;
 export const startWorkoutSchema = z
   .object({
     workout_type: z.string().trim().min(1).max(80).default("strength"),
@@ -355,13 +431,15 @@ export const addExerciseSchema = z
   .object({
     session_id: z.number().int().positive(),
     exercise_name: z.string().trim().min(1).max(120),
-    sets: z.number().int().positive().max(100),
-    reps: z.number().int().positive().max(1000),
+    sets: z.number().int().positive().max(100).optional(),
+    reps: z.number().int().positive().max(1000).optional(),
     weight: z.number().min(0).max(2000).default(0),
     weight_unit: z.enum(["kg", "lb"]).default("kg"),
     rpe: z.number().min(1).max(10).optional().nullable(),
     rest_sec: z.number().int().min(0).max(1800).optional().nullable(),
     note: z.string().max(500).default(""),
+    set_details: z.array(setDetailSchema).max(30).optional(),
+    muscle_group: z.string().trim().max(60).default(""),
   })
   .strict();
 
@@ -375,6 +453,8 @@ export const updateExerciseSchema = z
     rpe: z.number().min(1).max(10).optional().nullable(),
     rest_sec: z.number().int().min(0).max(1800).optional().nullable(),
     note: z.string().max(500).optional(),
+    set_details: z.array(setDetailSchema).max(30).optional(),
+    muscle_group: z.string().trim().max(60).optional(),
   })
   .strict();
 
@@ -433,11 +513,25 @@ export const updateTradingAccountSchema = z
     starting_balance_usdt: z.number().min(0).max(100_000_000).optional(),
     default_risk_pct: z.number().gt(0).max(100).optional(),
     default_fee_rate_pct: z.number().min(0).max(5).optional(),
+    daily_loss_cap_usdt: z.number().positive().max(100_000_000).optional().nullable(),
+    is_active: z.boolean().optional(),
+  })
+  .strict();
+
+export const createTradingAccountSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    currency: z.enum(["USDT", "USD"]).default("USDT"),
+    starting_balance_usdt: z.number().min(0).max(100_000_000).default(0),
+    default_risk_pct: z.number().gt(0).max(100).default(1),
+    default_fee_rate_pct: z.number().min(0).max(5).default(0.05),
+    daily_loss_cap_usdt: z.number().positive().max(100_000_000).optional().nullable(),
   })
   .strict();
 
 export const createTransferSchema = z
   .object({
+    account_id: z.number().int().positive().optional(),
     direction: z.enum(["deposit", "withdrawal", "margin_in", "margin_out"]),
     amount_usdt: z.number().positive().max(100_000_000),
     timestamp: isoDateTimeSchema.optional(),
@@ -448,6 +542,7 @@ export const createTransferSchema = z
 
 export const updateTransferSchema = z
   .object({
+    account_id: z.number().int().positive().optional(),
     direction: z.enum(["deposit", "withdrawal", "margin_in", "margin_out"]).optional(),
     amount_usdt: z.number().positive().max(100_000_000).optional(),
     timestamp: isoDateTimeSchema.optional(),
@@ -500,6 +595,7 @@ export function slTpDirectionError(
 
 export const createTradeSchema = z
   .object({
+    account_id: z.number().int().positive().optional(),
     tag: z.string().trim().max(60).default(""),
     ps_tag: z.string().trim().max(20).default(""),
     exchange: z.string().trim().max(60).default(""),
@@ -519,6 +615,8 @@ export const createTradeSchema = z
     stop_loss_price: z.number().positive().max(100_000_000).optional().nullable(),
     take_profit_price: z.number().positive().max(100_000_000).optional().nullable(),
     entry_screenshot_url: safeUrlSchema.default(""),
+    /** Alias of entry_screenshot_url (phase 13 screenshot field). */
+    screenshot_url: safeUrlSchema.optional(),
     checklist: z.record(z.boolean()).default({}),
     memo: z.string().max(2000).default(""),
     pre_checkin: psychologyCheckinSchema.omit({ phase: true }).optional(),
@@ -548,6 +646,8 @@ export const updateTradeSchema = z
     stop_loss_price: z.number().positive().max(100_000_000).optional().nullable(),
     take_profit_price: z.number().positive().max(100_000_000).optional().nullable(),
     entry_screenshot_url: safeUrlSchema.optional(),
+    screenshot_url: safeUrlSchema.optional(),
+    account_id: z.number().int().positive().optional(),
     checklist: z.record(z.boolean()).optional(),
     primary_tracking: z.string().trim().max(60).optional(),
     rating: scoreSchema.optional().nullable(),
@@ -561,7 +661,10 @@ export const createTradeExitSchema = z
   .object({
     exit_at: isoDateTimeSchema.optional(),
     exit_price: z.number().positive().max(100_000_000),
-    pct_of_margin_closed: z.number().positive().max(100),
+    pct_of_margin_closed: z.number().positive().max(100).optional(),
+    /** Close exactly the remaining percentage (phase 13). */
+    close_remaining: z.boolean().default(false),
+    funding_fee_usdt: z.number().min(0).max(1_000_000).default(0),
     exit_type: z.enum(["TP", "SL", "BE", "MANUAL", "LIQ"]).default("MANUAL"),
     exit_fee_rate_pct: z.number().min(0).max(5).default(0.05),
     tracking: z.string().trim().max(60).default(""),
@@ -582,6 +685,10 @@ export const createFinanceSchema = z
     payment_method: z.string().trim().max(60).default(""),
     timestamp: isoDateTimeSchema.optional(),
     note: z.string().max(1000).default(""),
+    account_id: z.number().int().positive().optional().nullable(),
+    goal_id: z.number().int().positive().optional().nullable(),
+    recurrence_rule: recurrenceRuleSchema.optional(),
+    is_template: z.boolean().default(false),
   })
   .strict();
 
@@ -594,5 +701,8 @@ export const updateFinanceSchema = z
     payment_method: z.string().trim().max(60).optional(),
     timestamp: isoDateTimeSchema.optional(),
     note: z.string().max(1000).optional(),
+    account_id: z.number().int().positive().optional().nullable(),
+    goal_id: z.number().int().positive().optional().nullable(),
+    recurrence_rule: recurrenceRuleSchema.optional(),
   })
   .strict();
