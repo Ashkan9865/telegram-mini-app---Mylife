@@ -1,7 +1,7 @@
-import type { Env } from "../types";
-import { AppError } from "../lib/errors";
-import { addDaysToLocalDate, isValidIsoDateString, nowIso, toLocalDate } from "../lib/time";
-import { createTaskSchema, parseBody, parsePositiveIntId, updateTaskSchema } from "../lib/validation";
+import type { Env } from "../types.ts";
+import { AppError } from "../lib/errors.ts";
+import { addDaysToLocalDate, isValidIsoDateString, nowIso, toLocalDate } from "../lib/time.ts";
+import { createTaskSchema, parseBody, parsePositiveIntId, updateTaskSchema } from "../lib/validation.ts";
 
 export async function listTasks(request: Request, env: Env, tz: string) {
   const url = new URL(request.url);
@@ -70,13 +70,14 @@ export async function updateTask(request: Request, env: Env, idRaw: string | und
         ? now
         : null;
 
-  await env.DB.prepare(
+  const nextLocalDate = body.local_date ?? String(existing.local_date);
+  const updateStmt = env.DB.prepare(
     `UPDATE daily_tasks
-     SET title = ?, category = ?, priority = ?, is_done = ?, done_at = ?,
+     SET local_date = ?, title = ?, category = ?, priority = ?, is_done = ?, done_at = ?,
          due_time = ?, recurrence = ?, estimated_minutes = ?, note = ?, updated_at = ?
      WHERE id = ?`
-  )
-    .bind(
+  ).bind(
+      nextLocalDate,
       body.title ?? existing.title,
       body.category ?? existing.category,
       body.priority ?? existing.priority,
@@ -88,33 +89,29 @@ export async function updateTask(request: Request, env: Env, idRaw: string | und
       body.note ?? existing.note,
       now,
       id
-    )
-    .run();
+    );
 
-  // If a recurring task was just marked done, auto-create the next occurrence if missing
+  // If a recurring task was just marked done, auto-create the next occurrence.
+  // Overdue ticks still advance: the next occurrence is the first scheduled
+  // date >= today strictly after the task's date (one catch-up occurrence,
+  // never a backlog flood, never silently stopping the series).
   if (body.is_done === true && Number(existing.is_done) === 0) {
     const recurrence = String(body.recurrence ?? existing.recurrence);
+    const baseDate = nextLocalDate;
+    const today = toLocalDate(now, tz);
     let nextDate: string | null = null;
-    const baseDate = String(existing.local_date);
-    if (recurrence === "daily") {
-      nextDate = addDaysToLocalDate(baseDate, 1);
-    } else if (recurrence === "weekly") {
-      nextDate = addDaysToLocalDate(baseDate, 7);
-    } else if (recurrence === "weekdays") {
-      const dt = new Date(`${baseDate}T12:00:00Z`);
-      let offset = 1;
-      while (offset <= 4) {
-        const cand = new Date(dt.getTime() + offset * 86400000);
-        const day = cand.getUTCDay(); // Iran workweek: Sat(6) - Wed(3) or Thu(4); skip Fri(5)
-        if (day !== 5) {
-          nextDate = cand.toISOString().slice(0, 10);
-          break;
-        }
-        offset++;
+    if (recurrence === "daily" || recurrence === "weekly" || recurrence === "weekdays") {
+      const step = recurrence === "weekly" ? 7 : 1;
+      let cand = addDaysToLocalDate(baseDate, step);
+      for (let guard = 0; guard < 3660; guard++) {
+        const isFriday = new Date(`${cand}T12:00:00Z`).getUTCDay() === 5;
+        if (cand >= today && !(recurrence === "weekdays" && isFriday)) break;
+        cand = addDaysToLocalDate(cand, step);
       }
+      nextDate = cand;
     }
 
-    if (nextDate && nextDate >= toLocalDate(now, tz)) {
+    if (nextDate) {
       const title = String(body.title ?? existing.title);
       const dup = await env.DB.prepare(
         "SELECT id FROM daily_tasks WHERE local_date = ? AND title = ? AND deleted_at IS NULL LIMIT 1"
@@ -122,7 +119,7 @@ export async function updateTask(request: Request, env: Env, idRaw: string | und
         .bind(nextDate, title)
         .first();
       if (!dup) {
-        await env.DB.prepare(
+        await env.DB.batch([updateStmt, env.DB.prepare(
           `INSERT INTO daily_tasks
             (local_date, title, category, priority, due_time, recurrence, estimated_minutes, note, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -138,13 +135,14 @@ export async function updateTask(request: Request, env: Env, idRaw: string | und
             body.note ?? existing.note,
             now,
             now
-          )
-          .run();
+          )]);
+        return { ok: true, id, local_date: nextLocalDate, next_occurrence_date: nextDate };
       }
     }
   }
 
-  return { ok: true, id };
+  await updateStmt.run();
+  return { ok: true, id, local_date: nextLocalDate };
 }
 
 export async function deleteTask(env: Env, idRaw: string | undefined) {

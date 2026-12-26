@@ -36,6 +36,34 @@ async function hmacSha256(keyBytes: Uint8Array, message: string): Promise<ArrayB
 }
 
 /**
+ * Isolate-level cache of the derived Telegram secret key
+ * (HMAC("WebAppData", bot_token)) as a non-extractable CryptoKey, so each
+ * request pays one HMAC instead of two imports + two HMACs. The bot token
+ * already lives in env memory; the cache adds no new exposure and is
+ * bounded (cleared if it ever grows past a few tokens, e.g. rotation).
+ */
+const secretKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function telegramSecretKey(botToken: string): Promise<CryptoKey> {
+  let cached = secretKeyCache.get(botToken);
+  if (!cached) {
+    if (secretKeyCache.size >= 4) secretKeyCache.clear();
+    cached = (async () => {
+      const secretKeyBuf = await hmacSha256(encoder.encode("WebAppData"), botToken);
+      return crypto.subtle.importKey(
+        "raw",
+        new Uint8Array(secretKeyBuf),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+    })();
+    secretKeyCache.set(botToken, cached);
+  }
+  return cached;
+}
+
+/**
  * Verifies Telegram Mini App `initData` per official Telegram WebApp spec:
  *   secret_key = HMAC_SHA256("WebAppData", bot_token)
  *   expected   = hex(HMAC_SHA256(secret_key, data_check_string))
@@ -65,8 +93,8 @@ export async function verifyTelegramInitData(
   pairs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const dataCheckString = pairs.join("\n");
 
-  const secretKeyBuf = await hmacSha256(encoder.encode("WebAppData"), botToken);
-  const expectedBuf = await hmacSha256(new Uint8Array(secretKeyBuf), dataCheckString);
+  const secretKey = await telegramSecretKey(botToken);
+  const expectedBuf = await crypto.subtle.sign("HMAC", secretKey, encoder.encode(dataCheckString));
   const expectedHex = bytesToHex(expectedBuf);
 
   if (!timingSafeEqualStr(expectedHex, receivedHash.toLowerCase())) {

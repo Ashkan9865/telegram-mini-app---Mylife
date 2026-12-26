@@ -2,53 +2,113 @@ import React from "react";
 import { X } from "lucide-react";
 import { haptic } from "../lib/telegram";
 
+// Shared UI primitives. Touch targets >= 44px, helper text >= 11px,
+// every field gets a persistent label (placeholder is only an example).
+
 export function SectionTitle({ children, action }: { children: React.ReactNode; action?: React.ReactNode }) {
   return (
-    <div className="flex items-center justify-between mb-2.5">
-      <h2 className="text-sm font-semibold text-zinc-200">{children}</h2>
+    <div className="flex items-center justify-between gap-2 mb-2.5">
+      <h2 className="text-sm font-semibold text-zinc-100">{children}</h2>
       {action}
     </div>
   );
 }
 
+/**
+ * Isolated live clock: only this tiny subtree re-renders on each tick,
+ * never the whole tab/form around it. Children receive the current Date.
+ */
+export function LiveClock({
+  intervalMs = 1000,
+  children,
+}: {
+  intervalMs?: number;
+  children: (now: Date) => React.ReactNode;
+}) {
+  const [now, setNow] = React.useState(() => new Date());
+  React.useEffect(() => {
+    setNow(new Date());
+    const t = window.setInterval(() => setNow(new Date()), intervalMs);
+    return () => window.clearInterval(t);
+  }, [intervalMs]);
+  return <>{children(now)}</>;
+}
+
+/** Persistent field label + optional hint, wrapping any control. */
+export function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <label className="block space-y-1.5">
+      <span className="block text-xs font-medium text-zinc-300">{label}</span>
+      {children}
+      {hint && <span className="block text-[11px] leading-5 text-zinc-400">{hint}</span>}
+    </label>
+  );
+}
+
+/**
+ * 1–5 score picker. `value` may be null (nothing selected yet — no fake
+ * defaults). Tapping the selected value again clears it when `onClear`
+ * is provided. `required` only affects the label marker; the form owns
+ * validation / explicit skip.
+ */
 export function ScorePicker({
   label,
   value,
   onChange,
+  onClear,
+  required = false,
   color = "indigo",
 }: {
   label: string;
   value: number | null;
   onChange: (v: number) => void;
+  onClear?: () => void;
+  required?: boolean;
   color?: "indigo" | "emerald" | "amber" | "rose" | "sky";
 }) {
   const activeClass: Record<string, string> = {
-    indigo: "bg-indigo-600 text-white border-indigo-500",
-    emerald: "bg-emerald-600 text-white border-emerald-500",
-    amber: "bg-amber-600 text-white border-amber-500",
-    rose: "bg-rose-600 text-white border-rose-500",
-    sky: "bg-sky-600 text-white border-sky-500",
+    indigo: "bg-indigo-600 text-white border-indigo-400",
+    emerald: "bg-emerald-600 text-white border-emerald-400",
+    amber: "bg-amber-600 text-white border-amber-400",
+    rose: "bg-rose-600 text-white border-rose-400",
+    sky: "bg-sky-600 text-white border-sky-400",
   };
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between text-xs text-zinc-400">
-        <span>{label}</span>
-        <span className="tabular-nums font-medium text-zinc-300">{value ?? "—"} / 5</span>
+    <div className="space-y-1.5" role="group" aria-label={label}>
+      <div className="flex items-center justify-between text-xs text-zinc-300">
+        <span>
+          {label}
+          {required && <span className="text-rose-400"> *</span>}
+        </span>
+        <span className="tabular-nums font-medium text-zinc-200">
+          {value === null ? "انتخاب نشده" : `${value} / 5`}
+        </span>
       </div>
       <div className="grid grid-cols-5 gap-1.5">
         {[1, 2, 3, 4, 5].map((n) => (
           <button
             key={n}
             type="button"
+            aria-pressed={value === n}
+            aria-label={`${label}: ${n} از ۵`}
             onClick={() => {
               haptic("select");
-              onChange(n);
+              if (value === n && onClear) onClear();
+              else onChange(n);
             }}
-            className={`py-2 rounded-xl text-xs font-semibold border tabular-nums transition ${
+            className={`min-h-11 rounded-xl text-sm font-semibold border tabular-nums transition ${
               value === n
                 ? activeClass[color]
-                : "bg-zinc-950/70 text-zinc-400 border-zinc-800 hover:border-zinc-700"
+                : "bg-zinc-950/70 text-zinc-300 border-zinc-700/80 hover:border-zinc-500"
             }`}
           >
             {n}
@@ -60,36 +120,160 @@ export function ScorePicker({
 }
 
 export function ChipMultiSelect({
+  label,
   options,
   selected,
   onToggle,
+  justify = "start",
 }: {
+  label?: string;
   options: { value: string; label: string }[];
   selected: string[];
   onToggle: (value: string) => void;
+  /** "between" spreads chips edge-to-edge (justify-aligned rows). */
+  justify?: "start" | "center" | "between";
 }) {
+  const justifyClass =
+    justify === "between" ? "justify-between" : justify === "center" ? "justify-center" : "justify-start";
   return (
-    <div className="flex flex-wrap gap-1.5">
-      {options.map((opt) => {
-        const active = selected.includes(opt.value);
-        return (
+    <div className="space-y-1.5">
+      {label && <div className="text-xs font-medium text-zinc-300">{label}</div>}
+      <div className={`flex flex-wrap gap-1.5 ${justifyClass}`}>
+        {options.map((opt) => {
+          const active = selected.includes(opt.value);
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              aria-pressed={active}
+              onClick={() => {
+                haptic("select");
+                onToggle(opt.value);
+              }}
+              className={`min-h-11 px-3.5 rounded-xl text-xs font-medium border transition ${
+                active
+                  ? "bg-indigo-600/30 border-indigo-400 text-indigo-100"
+                  : "bg-zinc-950/60 border-zinc-700/80 text-zinc-300"
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Compact suggestion input (phase 7): preset chips no longer sit on the
+ * form permanently. They appear small, right under the field, only while
+ * the field is focused / being typed in, filtered by the typed text, and
+ * disappear on blur or after picking one. Typing a custom value always
+ * works. If the current value exactly matches a preset, refocusing shows
+ * the other presets so the user can still browse/switch.
+ */
+export function SuggestionInput({
+  value,
+  onChange,
+  suggestions,
+  placeholder,
+  ariaLabel,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  suggestions: { value: string; label?: string }[];
+  placeholder?: string;
+  ariaLabel?: string;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const norm = (t: string) =>
+    t.trim().toLowerCase().replace(/\u064a/g, "\u06cc").replace(/\u0643/g, "\u06a9").replace(/[\u200c\s]+/g, " ");
+  const q = norm(value);
+  const exact = suggestions.some((x) => norm(x.value) === q && q !== "");
+  const visible = suggestions
+    .filter((x) => norm(x.value) !== q)
+    .filter((x) => q === "" || exact || norm(x.label || x.value).includes(q) || norm(x.value).includes(q))
+    .slice(0, 12);
+  return (
+    <div>
+      <input
+        className="input-base"
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        value={value}
+        onChange={(e) => { onChange(e.target.value); setOpen(true); }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+      />
+      {open && visible.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 pt-1.5" role="listbox" aria-label={ariaLabel}>
+          {visible.map((x) => (
+            <button
+              key={x.value}
+              type="button"
+              role="option"
+              aria-selected={value === x.value}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { haptic("select"); onChange(x.value); setOpen(false); }}
+              className="min-h-11 px-3.5 rounded-full text-xs font-medium border border-indigo-500/40 bg-indigo-600/15 text-indigo-100"
+            >
+              {x.label || x.value}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Two/three-way switch for separate questionnaires (قبل/بعد …). */
+export function Segmented<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+  color = "indigo",
+}: {
+  label?: string;
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (v: T) => void;
+  color?: "indigo" | "amber" | "sky" | "emerald";
+}) {
+  const activeClass: Record<string, string> = {
+    indigo: "bg-indigo-600 text-white",
+    amber: "bg-amber-600 text-white",
+    sky: "bg-sky-600 text-white",
+    emerald: "bg-emerald-600 text-white",
+  };
+  return (
+    <div className="space-y-1.5">
+      {label && <div className="text-xs font-medium text-zinc-300">{label}</div>}
+      <div
+        className="grid gap-1.5 card p-1.5"
+        style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+        role="tablist"
+        aria-label={label}
+      >
+        {options.map((opt) => (
           <button
             key={opt.value}
             type="button"
+            role="tab"
+            aria-selected={value === opt.value}
             onClick={() => {
               haptic("select");
-              onToggle(opt.value);
+              onChange(opt.value);
             }}
-            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition ${
-              active
-                ? "bg-indigo-600/25 border-indigo-500 text-indigo-200"
-                : "bg-zinc-950/60 border-zinc-800 text-zinc-400"
+            className={`min-h-11 rounded-xl text-sm font-semibold transition ${
+              value === opt.value ? activeClass[color] : "text-zinc-300"
             }`}
           >
             {opt.label}
           </button>
-        );
-      })}
+        ))}
+      </div>
     </div>
   );
 }
@@ -117,17 +301,71 @@ export function SubmitButton({
     danger: "bg-rose-600 hover:bg-rose-500 text-white",
     warning: "bg-amber-600 hover:bg-amber-500 text-white",
     sky: "bg-sky-600 hover:bg-sky-500 text-white",
-    secondary: "bg-zinc-800 hover:bg-zinc-700 text-zinc-100",
+    secondary: "bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700",
   };
   return (
     <button
       type={type}
       disabled={loading || disabled}
       onClick={onClick}
-      className={`w-full py-2.5 px-3 rounded-xl text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] ${styles[variant]} ${className}`}
+      className={`w-full min-h-12 py-2.5 px-3 rounded-xl text-sm font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] ${styles[variant]} ${className}`}
     >
       {loading ? "در حال انجام..." : children}
     </button>
+  );
+}
+
+/** Small «پیش‌نویس ذخیره شد» indicator driven by useFormDraft's handle. */
+export function DraftIndicator({ dirty, restored }: { dirty?: boolean; restored?: boolean }) {
+  if (!dirty && !restored) return null;
+  return (
+    <p className="text-[11px] text-zinc-400" role="status">
+      {dirty ? "✎ پیش‌نویس ذخیره شد — با بستن اپ هم می‌ماند" : "✎ پیش‌نویس قبلی بازیابی شد"}
+    </p>
+  );
+}
+
+export function Skeleton({ rows = 3, className = "" }: { rows?: number; className?: string }) {
+  return (
+    <div className={`space-y-2 ${className}`} aria-busy="true" aria-label="در حال بارگذاری">
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="skeleton h-14 rounded-2xl" />
+      ))}
+    </div>
+  );
+}
+
+export function EmptyState({
+  title,
+  hint,
+  action,
+}: {
+  title: string;
+  hint?: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="card p-5 text-center space-y-2">
+      <div className="text-sm font-semibold text-zinc-200">{title}</div>
+      {hint && <p className="text-xs leading-6 text-zinc-400">{hint}</p>}
+      {action}
+    </div>
+  );
+}
+
+/** Per-card error with retry — one failed request never blanks the tab. */
+export function ErrorCard({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="card p-4 text-center space-y-2.5 border-rose-500/40">
+      <p className="text-xs leading-6 text-rose-200">{message}</p>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="min-h-11 px-5 rounded-xl bg-rose-600/25 border border-rose-500/50 text-rose-100 text-sm font-semibold"
+      >
+        تلاش دوباره
+      </button>
+    </div>
   );
 }
 
@@ -142,19 +380,45 @@ export function BottomSheet({
   onClose: () => void;
   children: React.ReactNode;
 }) {
+  const closeRef = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeRef.current?.focus();
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center">
-      <div className="w-full max-w-lg bg-zinc-900 border-t border-zinc-800 rounded-t-3xl max-h-[90vh] flex flex-col">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="w-full max-w-lg bg-zinc-900 border-t border-zinc-700 rounded-t-3xl max-h-[90vh] flex flex-col"
+      >
+        <div className="flex items-center justify-between px-4 py-2 border-b border-zinc-800">
           <h3 className="text-sm font-semibold">{title}</h3>
           <button
+            ref={closeRef}
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg bg-zinc-800 text-zinc-300"
+            className="min-w-11 min-h-11 grid place-items-center rounded-xl bg-zinc-800 text-zinc-200"
             aria-label="بستن"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
         <div className="p-4 overflow-y-auto space-y-3 safe-bottom">{children}</div>

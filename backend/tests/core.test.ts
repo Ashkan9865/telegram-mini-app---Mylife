@@ -243,3 +243,99 @@ test("Gemini output schema rejects invalid reports", () => {
     false
   );
 });
+
+// --- Review waves 0-3 backend fixes ---
+import { buildCorsHeaders } from "../src/lib/cors.ts";
+import { pageSlice } from "../src/lib/pagination.ts";
+import { localDayStartUtcIso } from "../src/lib/time.ts";
+import { createTradeSchema, slTpDirectionError } from "../src/lib/validation.ts";
+
+test("CORS allows PUT (settings defaults / ai-data-level / lists reorder)", () => {
+  const headers = buildCorsHeaders(
+    new Request("https://api.test/api/settings/defaults", {
+      method: "OPTIONS",
+      headers: { Origin: "https://example.pages.dev" },
+    }),
+    { ALLOWED_ORIGIN: "https://example.pages.dev" } as never
+  );
+  assert.ok(headers["Access-Control-Allow-Methods"]!.includes("PUT"));
+  assert.equal(headers["Access-Control-Allow-Origin"], "https://example.pages.dev");
+});
+
+test("pageSlice: exactly-full final page has_more=false, extra row proves more", () => {
+  const rows = [{ id: 3 }, { id: 2 }];
+  assert.deepEqual(pageSlice(rows, 2), { items: rows, next_before_id: null, has_more: false });
+  const more = pageSlice([{ id: 3 }, { id: 2 }, { id: 1 }], 2);
+  assert.deepEqual(more.items.map((r) => r.id), [3, 2]);
+  assert.equal(more.has_more, true);
+  assert.equal(more.next_before_id, 2);
+  assert.deepEqual(pageSlice([], 2), { items: [], next_before_id: null, has_more: false });
+});
+
+test("localDayStartUtcIso: Tehran day starts 20:30 UTC the day before", () => {
+  assert.equal(localDayStartUtcIso("2026-12-26", "Asia/Tehran"), "2026-12-25T20:30:00.000Z");
+  assert.equal(localDayStartUtcIso("2026-12-26", "Asia/Dubai"), "2026-12-25T20:00:00.000Z");
+  assert.equal(localDayStartUtcIso("2026-12-26", "UTC"), "2026-12-26T00:00:00.000Z");
+});
+
+test("SL/TP direction validation LONG/SHORT and free-typing order_type", () => {
+  assert.equal(slTpDirectionError("LONG", 100, 90, 120), null);
+  assert.ok(slTpDirectionError("LONG", 100, 110, null));
+  assert.ok(slTpDirectionError("LONG", 100, null, 90));
+  assert.ok(slTpDirectionError("LONG", 100, 100, null)); // equal is invalid
+  assert.equal(slTpDirectionError("SHORT", 100, 110, 80), null);
+  assert.ok(slTpDirectionError("SHORT", 100, 90, null));
+  assert.ok(slTpDirectionError("SHORT", 100, null, 120));
+
+  const base = { symbol: "BTCUSDT", side: "LONG", entry_price: 100, margin_usdt: 50 };
+  const custom = createTradeSchema.parse({ ...base, order_type: "  Stop-Limit سفارشی  " });
+  assert.equal(custom.order_type, "Stop-Limit سفارشی");
+  assert.equal(createTradeSchema.parse(base).order_type, "Market");
+  assert.equal(
+    createTradeSchema.safeParse({ ...base, order_type: "x".repeat(41) }).success,
+    false
+  );
+  assert.equal(
+    createTradeSchema.safeParse({ ...base, stop_loss_price: 110 }).success,
+    false
+  );
+});
+
+test("idempotent: response-persist failure keeps claim (no duplicate on retry)", async () => {
+  const rows = new Map<string, string | null>();
+  const DB = {
+    prepare(sql: string) {
+      return {
+        bind(...args: unknown[]) {
+          return {
+            async run() {
+              if (sql.startsWith("INSERT INTO idempotency_keys")) {
+                rows.set(`${args[0]}|${args[1]}`, null);
+              } else if (sql.startsWith("UPDATE idempotency_keys")) {
+                throw new Error("D1 unavailable");
+              } else if (sql.startsWith("DELETE FROM idempotency_keys")) {
+                rows.delete(`${args[0]}|${args[1]}`);
+              }
+              return { meta: { last_row_id: 1 } };
+            },
+            async first() {
+              const v = rows.get(`${args[0]}|${args[1]}`);
+              return v === undefined ? null : { response_json: v };
+            },
+          };
+        },
+      };
+    },
+  };
+  const env = { DB } as never;
+  const req = new Request("https://x/api/sleep", {
+    method: "POST",
+    headers: { "Idempotency-Key": "k-persist-fail" },
+  });
+  let calls = 0;
+  const result = await idempotent(req, env, "POST /api/sleep", async () => ({ ok: true, id: ++calls }));
+  assert.equal(result.id, 1);
+  assert.equal(calls, 1);
+  // Claim retained with NULL response: a retry cannot re-run the handler.
+  assert.equal(rows.get("POST /api/sleep|k-persist-fail"), null);
+});

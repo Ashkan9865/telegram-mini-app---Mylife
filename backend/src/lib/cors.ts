@@ -1,4 +1,4 @@
-import type { Env } from "../types";
+import type { Env } from "../types.ts";
 
 export function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   const origin = request.headers.get("Origin") ?? "";
@@ -18,7 +18,7 @@ export function buildCorsHeaders(request: Request, env: Env): Record<string, str
   }
 
   const headers: Record<string, string> = {
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data, Idempotency-Key",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",

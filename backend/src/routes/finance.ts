@@ -1,7 +1,8 @@
-import type { Currency, Env } from "../types";
-import { AppError } from "../lib/errors";
-import { addDaysToLocalDate, nowIso, toLocalDate } from "../lib/time";
-import { createFinanceSchema, parseBody, parsePositiveIntId, updateFinanceSchema } from "../lib/validation";
+import type { Currency, Env } from "../types.ts";
+import { AppError } from "../lib/errors.ts";
+import { addDaysToLocalDate, nowIso, toLocalDate } from "../lib/time.ts";
+import { createFinanceSchema, parseBody, parsePositiveIntId, updateFinanceSchema } from "../lib/validation.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
 
 function toMinorUnits(amountMajor: number, currency: Currency): number {
   if (currency === "IRT") {
@@ -27,7 +28,8 @@ export async function listFinance(request: Request, env: Env, tz: string) {
   const url = new URL(request.url);
   const range = url.searchParams.get("range") || "month"; // today | week | month | all
   const currency = url.searchParams.get("currency");
-  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), 200);
+  const { limit, beforeId } = parsePageParams(request, 50);
+  const cursor = cursorClause("finance_logs", "timestamp", beforeId);
 
   const today = toLocalDate(new Date(), tz);
   let fromDate: string | null = null;
@@ -51,9 +53,9 @@ export async function listFinance(request: Request, env: Env, tz: string) {
 
   const [itemsRes, totalsRes, categoriesRes] = await Promise.all([
     env.DB.prepare(
-      `SELECT * FROM finance_logs WHERE ${whereSql} ORDER BY timestamp DESC, id DESC LIMIT ?`
+      `SELECT * FROM finance_logs WHERE ${whereSql}${cursor.sql} ORDER BY timestamp DESC, id DESC LIMIT ?`
     )
-      .bind(...binds, limit)
+      .bind(...binds, ...cursor.binds, limit + 1)
       .all<Record<string, unknown>>(),
     env.DB.prepare(
       `SELECT currency, kind, SUM(amount_minor) AS total_minor
@@ -63,13 +65,21 @@ export async function listFinance(request: Request, env: Env, tz: string) {
     )
       .bind(...binds)
       .all<{ currency: Currency; kind: string; total_minor: number }>(),
+    // Top 20 categories PER CURRENCY: Toman amounts must not crowd USD/USDT
+    // cents out of one shared LIMIT (amounts are not comparable across
+    // currencies).
     env.DB.prepare(
-      `SELECT currency, kind, category, SUM(amount_minor) AS total_minor
-       FROM finance_logs
-       WHERE ${whereSql}
-       GROUP BY currency, kind, category
-       ORDER BY total_minor DESC
-       LIMIT 20`
+      `SELECT currency, kind, category, total_minor FROM (
+         SELECT currency, kind, category, SUM(amount_minor) AS total_minor,
+                ROW_NUMBER() OVER (
+                  PARTITION BY currency
+                  ORDER BY SUM(amount_minor) DESC, kind ASC, category ASC
+                ) AS rn
+         FROM finance_logs
+         WHERE ${whereSql}
+         GROUP BY currency, kind, category
+       ) WHERE rn <= 20
+       ORDER BY currency ASC, total_minor DESC`
     )
       .bind(...binds)
       .all<{ currency: Currency; kind: string; category: string; total_minor: number }>(),
@@ -89,11 +99,13 @@ export async function listFinance(request: Request, env: Env, tz: string) {
     total: fromMinorUnits(r.total_minor, r.currency),
   }));
 
+  const { items: pageRows, ...meta } = pageSlice(itemsRes.results, limit);
   return {
     ok: true,
     range,
     from_date: fromDate,
-    items: itemsRes.results.map(mapFinanceRow),
+    items: pageRows.map(mapFinanceRow),
+    ...meta,
     totals,
     categories,
   };
@@ -131,7 +143,7 @@ export async function createFinance(request: Request, env: Env, tz: string) {
   return { ok: true, id: res.meta.last_row_id, amount_minor: amountMinor, local_date: localDate };
 }
 
-export async function updateFinance(request: Request, env: Env, idRaw: string | undefined) {
+export async function updateFinance(request: Request, env: Env, idRaw: string | undefined, tz: string) {
   const id = parsePositiveIntId(idRaw);
   const body = await parseBody(request, updateFinanceSchema);
   const existing = await env.DB.prepare(
@@ -151,12 +163,16 @@ export async function updateFinance(request: Request, env: Env, idRaw: string | 
     throw new AppError("مبلغ باید بزرگ‌تر از صفر باشد", 400, "INVALID_AMOUNT");
   }
 
+  const ts = body.timestamp ?? String(existing.timestamp);
+  const localDate = toLocalDate(ts, tz);
   await env.DB.prepare(
     `UPDATE finance_logs
-     SET kind = ?, currency = ?, category = ?, amount_minor = ?, payment_method = ?, note = ?, updated_at = ?
+     SET timestamp = ?, local_date = ?, kind = ?, currency = ?, category = ?, amount_minor = ?, payment_method = ?, note = ?, updated_at = ?
      WHERE id = ?`
   )
     .bind(
+      ts,
+      localDate,
       body.kind ?? existing.kind,
       nextCurrency,
       body.category ?? existing.category,
@@ -168,7 +184,7 @@ export async function updateFinance(request: Request, env: Env, idRaw: string | 
     )
     .run();
 
-  return { ok: true, id };
+  return { ok: true, id, local_date: localDate };
 }
 
 export async function deleteFinance(env: Env, idRaw: string | undefined) {

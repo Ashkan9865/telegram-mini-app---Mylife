@@ -1,6 +1,6 @@
-import type { Env } from "../types";
-import { AppError } from "../lib/errors";
-import { nowIso, toLocalDate } from "../lib/time";
+import type { Env } from "../types.ts";
+import { AppError } from "../lib/errors.ts";
+import { nowIso, toLocalDate } from "../lib/time.ts";
 import {
   addExerciseSchema,
   endWorkoutSchema,
@@ -8,7 +8,9 @@ import {
   parsePositiveIntId,
   startWorkoutSchema,
   updateExerciseSchema,
-} from "../lib/validation";
+  updateWorkoutSchema,
+} from "../lib/validation.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
 
 export async function getActiveWorkout(env: Env) {
   const session = await env.DB.prepare(
@@ -29,22 +31,23 @@ export async function getActiveWorkout(env: Env) {
 }
 
 export async function listWorkouts(request: Request, env: Env) {
-  const url = new URL(request.url);
-  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 100);
+  const { limit, beforeId } = parsePageParams(request, 20, 100);
+  const cursor = cursorClause("workout_sessions", "check_in_time", beforeId, "s");
 
   const sessions = await env.DB.prepare(
     `SELECT s.*,
        (SELECT COUNT(*) FROM workout_exercises e WHERE e.session_id = s.id) AS exercise_count,
        (SELECT COALESCE(SUM(e.sets * e.reps * e.weight * CASE WHEN e.weight_unit = 'lb' THEN 0.45359237 ELSE 1 END), 0) FROM workout_exercises e WHERE e.session_id = s.id) AS total_volume_kg
      FROM workout_sessions s
-     WHERE s.deleted_at IS NULL
+     WHERE s.deleted_at IS NULL${cursor.sql}
      ORDER BY s.check_in_time DESC, s.id DESC
      LIMIT ?`
   )
-    .bind(limit)
-    .all();
+    .bind(...cursor.binds, limit + 1)
+    .all<Record<string, unknown>>();
 
-  return { ok: true, items: sessions.results };
+  const { items, ...meta } = pageSlice(sessions.results, limit);
+  return { ok: true, items, ...meta };
 }
 
 export async function startWorkout(request: Request, env: Env, tz: string) {
@@ -58,7 +61,8 @@ export async function startWorkout(request: Request, env: Env, tz: string) {
 
   const body = await parseBody(request, startWorkoutSchema);
   const now = nowIso();
-  const localDate = toLocalDate(now, tz);
+  const checkIn = body.timestamp ?? now;
+  const localDate = toLocalDate(checkIn, tz);
 
   let res;
   try {
@@ -69,7 +73,7 @@ export async function startWorkout(request: Request, env: Env, tz: string) {
   )
     .bind(
       localDate,
-      now,
+      checkIn,
       body.workout_type,
       body.pre_energy ?? null,
       body.pre_mood,
@@ -168,10 +172,10 @@ export async function deleteExercise(env: Env, idRaw: string | undefined) {
 export async function endWorkout(request: Request, env: Env) {
   const body = await parseBody(request, endWorkoutSchema);
   const session = await env.DB.prepare(
-    "SELECT id, check_out_time, note FROM workout_sessions WHERE id = ? AND deleted_at IS NULL"
+    "SELECT id, check_in_time, check_out_time, note FROM workout_sessions WHERE id = ? AND deleted_at IS NULL"
   )
     .bind(body.session_id)
-    .first<{ id: number; check_out_time: string | null; note: string }>();
+    .first<{ id: number; check_in_time: string; check_out_time: string | null; note: string }>();
 
   if (!session) throw new AppError("جلسه تمرین پیدا نشد", 404, "NOT_FOUND");
   if (session.check_out_time) {
@@ -179,13 +183,17 @@ export async function endWorkout(request: Request, env: Env) {
   }
 
   const now = nowIso();
+  const checkOut = body.timestamp ?? now;
+  if (checkOut < session.check_in_time) {
+    throw new AppError("زمان پایان نمی‌تواند قبل از شروع تمرین باشد", 400, "VALIDATION_ERROR");
+  }
   await env.DB.prepare(
     `UPDATE workout_sessions
      SET check_out_time = ?, post_energy = ?, post_pump = ?, post_soreness = ?, post_mood = ?, note = ?, updated_at = ?
      WHERE id = ?`
   )
     .bind(
-      now,
+      checkOut,
       body.post_energy ?? null,
       body.post_pump ?? null,
       body.post_soreness ?? null,
@@ -196,7 +204,7 @@ export async function endWorkout(request: Request, env: Env) {
     )
     .run();
 
-  return { ok: true, session_id: body.session_id, check_out_time: now };
+  return { ok: true, session_id: body.session_id, check_out_time: checkOut };
 }
 
 export async function deleteWorkout(env: Env, idRaw: string | undefined) {
@@ -208,4 +216,61 @@ export async function deleteWorkout(env: Env, idRaw: string | undefined) {
     .run();
   if (!res.meta.changes) throw new AppError("جلسه تمرین پیدا نشد", 404, "NOT_FOUND");
   return { ok: true, id };
+}
+
+export async function updateWorkout(
+  request: Request,
+  env: Env,
+  idRaw: string | undefined,
+  tz: string
+) {
+  const id = parsePositiveIntId(idRaw);
+  const body = await parseBody(request, updateWorkoutSchema);
+  const existing = await env.DB.prepare(
+    "SELECT * FROM workout_sessions WHERE id = ? AND deleted_at IS NULL"
+  )
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!existing) throw new AppError("جلسه تمرین پیدا نشد", 404, "NOT_FOUND");
+
+  const checkIn = body.check_in_time ?? String(existing.check_in_time);
+  const checkOut =
+    body.check_out_time !== undefined
+      ? body.check_out_time
+      : (existing.check_out_time as string | null);
+  if (checkOut !== null && checkOut < checkIn) {
+    throw new AppError("زمان پایان نمی‌تواند قبل از شروع تمرین باشد", 400, "VALIDATION_ERROR");
+  }
+  const pick = (next: unknown, current: unknown) => (next !== undefined ? next : current);
+
+  try {
+    await env.DB.prepare(
+      `UPDATE workout_sessions
+       SET local_date = ?, check_in_time = ?, check_out_time = ?, workout_type = ?,
+           pre_energy = ?, pre_mood = ?, pre_stress = ?, post_energy = ?, post_pump = ?,
+           post_soreness = ?, post_mood = ?, note = ?, updated_at = ?
+       WHERE id = ?`
+    )
+      .bind(
+        toLocalDate(checkIn, tz),
+        checkIn,
+        checkOut,
+        body.workout_type ?? existing.workout_type,
+        pick(body.pre_energy, existing.pre_energy),
+        body.pre_mood ?? existing.pre_mood,
+        pick(body.pre_stress, existing.pre_stress),
+        pick(body.post_energy, existing.post_energy),
+        pick(body.post_pump, existing.post_pump),
+        pick(body.post_soreness, existing.post_soreness),
+        body.post_mood ?? existing.post_mood,
+        body.note ?? existing.note,
+        nowIso(),
+        id
+      )
+      .run();
+  } catch {
+    // Re-opening (check_out_time=null) while another session is active.
+    throw new AppError("یک جلسه تمرین فعال دیگر باز است", 409, "SESSION_ALREADY_OPEN");
+  }
+  return { ok: true, id, local_date: toLocalDate(checkIn, tz) };
 }

@@ -1,22 +1,27 @@
 import { z } from "zod";
-import type { Env } from "../types";
-import { AppError, parseJsonSafe } from "../lib/errors";
-import { addDaysToLocalDate, nowIso, toLocalDate } from "../lib/time";
-import { round } from "../lib/tradeMath";
-import { buildAiDailyDigest } from "../routes/analytics";
-import { aiReportOutputSchema, parseAiDataLevel, type AiDataLevel } from "../lib/aiData";
+import type { Env } from "../types.ts";
+import { AppError, parseJsonSafe } from "../lib/errors.ts";
+import { addDaysToLocalDate, localDayStartUtcIso, nowIso, toLocalDate } from "../lib/time.ts";
+import { round } from "../lib/tradeMath.ts";
+import { logEvent } from "../lib/log.ts";
+import { MAX_DIGEST_DAYS, buildAiDailyDigest } from "../routes/analytics.ts";
+import { aiReportOutputSchema, parseAiDataLevel, type AiDataLevel } from "../lib/aiData.ts";
 
-export const aiAnalyzeRequestSchema = z.object({
-  days: z.number().int().min(3).max(180).default(30),
-  focus: z.enum(["overview", "trading", "health", "finance"]).default("overview"),
-  // Optional per-request override; otherwise the saved setting (default 2).
-  data_level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
-  force: z.boolean().default(false),
-});
+export const aiAnalyzeRequestSchema = z
+  .object({
+    days: z.number().int().min(3).max(MAX_DIGEST_DAYS).default(30),
+    focus: z.enum(["overview", "trading", "health", "finance"]).default("overview"),
+    // Optional per-request override; otherwise the saved setting (default 2).
+    data_level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+    force: z.boolean().default(false),
+  })
+  .strict();
 
-export const aiDataLevelSchema = z.object({
-  level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-});
+export const aiDataLevelSchema = z
+  .object({
+    level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  })
+  .strict();
 
 /** Saved AI data level (app_settings); defaults to 2 = aggregates + tags. */
 export async function getAiDataLevel(env: Env): Promise<AiDataLevel> {
@@ -262,7 +267,8 @@ const RESPONSE_SCHEMA = {
   required: ["headline", "summary", "correlations", "risk_alerts", "next_actions", "confidence_note"],
 };
 
-const GEMINI_TIMEOUT_MS = 12_000;
+export const GEMINI_TIMEOUT_MS = 20_000;
+export const GEMINI_MAX_ATTEMPTS = 2;
 
 async function callGeminiOnce(
   env: Env,
@@ -302,7 +308,7 @@ async function callGeminiOnce(
 
   const rawText = await res.text();
   if (!res.ok) {
-    console.error("Gemini API error:", res.status);
+    logEvent("error", "gemini_api_error", { status: res.status });
     throw new AppError(`خطا در ارتباط با Gemini API (${res.status})`, res.status, "GEMINI_API_ERROR");
   }
 
@@ -339,14 +345,14 @@ async function callGeminiOnce(
   return validated.data;
 }
 
-/** Timeout + retry only on 429/5xx/timeout, with backoff. */
+/** Timeout + one retry only on 429/5xx/timeout (worst case ~41s, not 3x12s+backoff). */
 async function callGeminiInteractions(
   env: Env,
   prompt: string
 ): Promise<{ model: string; output: AiReportOutput }> {
   const model = env.GEMINI_MODEL || "gemini-3.8-flash";
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < GEMINI_MAX_ATTEMPTS; attempt++) {
     try {
       const output = await callGeminiOnce(env, model, prompt);
       return { model, output };
@@ -354,8 +360,8 @@ async function callGeminiInteractions(
       lastErr = err;
       const status = err instanceof AppError ? err.status : 0;
       const retryable = status === 429 || status >= 500;
-      if (!retryable || attempt === 2) throw err;
-      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1) * (attempt + 1)));
+      if (!retryable || attempt === GEMINI_MAX_ATTEMPTS - 1) throw err;
+      await new Promise((r) => setTimeout(r, 1000));
     }
   }
   throw lastErr;
@@ -427,19 +433,124 @@ async function sha256Hex(text: string): Promise<string> {
     .join("");
 }
 
+export type AiFocus = "overview" | "trading" | "health" | "finance";
+
+/**
+ * Builds exactly what would be sent to Gemini (digest + deterministic
+ * stats + prompt) for the given range/focus/level. Shared by runAiAnalysis
+ * and the preview endpoint so the preview can never drift from reality.
+ */
+export async function buildAiPayload(
+  env: Env,
+  daysCount: number,
+  focus: AiFocus,
+  tz = "Asia/Tehran",
+  dataLevel?: AiDataLevel
+) {
+  if (!Number.isInteger(daysCount) || daysCount < 3 || daysCount > MAX_DIGEST_DAYS) {
+    throw new AppError(
+      `بازه تحلیل باید بین ۳ تا ${MAX_DIGEST_DAYS} روز باشد`,
+      400,
+      "VALIDATION_ERROR"
+    );
+  }
+  const toDate = toLocalDate(new Date(), tz);
+  const fromDate = addDaysToLocalDate(toDate, -(daysCount - 1));
+  const level = dataLevel ?? (await getAiDataLevel(env));
+  const digest = await buildAiDailyDigest(env, fromDate, toDate, level, tz);
+  const stats = await computeDeterministicStats(env, fromDate, toDate, digest.days);
+  const levelNote =
+    level === 1
+      ? "سطح داده ۱ (فقط اعداد): هیچ برچسب یا متن آزادی در داده نیست."
+      : level === 2
+        ? "سطح داده ۲ (تجمیع + برچسب): نام غذا و یادداشت خام حذف شده و به‌جای آن برچسب‌های دسته‌ای (مثل heavy/light/high_protein/caffeine و note_tags) آمده است؛ از روی برچسب‌ها الگو بگیر."
+        : "سطح داده ۳ (متن کامل): کاربر ارسال متن خام را فعال کرده است.";
+  const prompt = [
+    "تو یک تحلیلگر ارشد داده شخصی و مربی حرفه‌ای روانشناسی ترید هستی.",
+    "تمام خروجی را به **فارسی روان، دقیق، صادقانه و عمل‌گرا** بنویس (فقط نام نمادها/اصطلاحات فنی انگلیسی بماند).",
+    `تمرکز تحلیل: ${FOCUS_LABELS[focus]}`,
+    `بازه زمانی: ${fromDate} تا ${toDate} (${daysCount} روز، شامل روزهای بدون داده که has_data=false و بخش‌هایشان null است).`,
+    levelNote,
+    "قوانین حیاتی:",
+    "1) فقط بر اساس داده‌های زیر و آمار قطعی محاسبه‌شده تحلیل کن؛ هیچ عددی را حدس نزن یا جعل نکن.",
+    "2) همبستگی مساوی علیت نیست؛ هرگز ادعای علت قطعی نکن و در متن هر یافته این را روشن نگه دار.",
+    "3) برای هر همبستگی sample_size واقعی (تعداد روز/ترید پشتیبان) را بنویس؛ اگر کم است strength را weak نگه دار و در confidence_note صریح بگو.",
+    "4) اولویت با این پرسش‌ها: خواب شب قبل ↔ انضباط و winrate ترید فردا (avg_rule_adherence و checklist)؛ برچسب و زمان وعده غذا ↔ کیفیت تمرین همان روز؛ استرس پیش از خواب ↔ خرج و ترید فردا.",
+    "5) روزهای بدون داده خودشان سیگنال‌اند؛ اگر الگوی غیبت ثبت دیدی در risk_alerts بگو.",
+    "6) ۲ تا ۴ اقدام مشخص و قابل اجرا در next_actions بده.",
+    "",
+    "آمار قطعی محاسبه‌شده:",
+    JSON.stringify(stats),
+    "",
+    `خلاصه روزانه نرمال‌شده (${digest.days.length} روز):`,
+    JSON.stringify(digest.days),
+  ].join("\n");
+  return { fromDate, toDate, level, digest, stats, prompt };
+}
+
+/**
+ * GET /api/ai/preview?days=&focus=&data_level= — exactly what WOULD go to
+ * Gemini at the chosen level. No Gemini call, no cache/cooldown/quota use,
+ * nothing stored.
+ */
+export async function previewAiPayload(
+  request: Request,
+  env: Env,
+  tz = "Asia/Tehran"
+) {
+  const url = new URL(request.url);
+  const daysRaw = url.searchParams.get("days");
+  const days = daysRaw === null ? 30 : Number(daysRaw);
+  const focusRaw = url.searchParams.get("focus") ?? "overview";
+  const focus = (["overview", "trading", "health", "finance"] as const).find(
+    (f) => f === focusRaw
+  );
+  if (!focus) throw new AppError("focus نامعتبر است", 400, "VALIDATION_ERROR");
+  const levelRaw = url.searchParams.get("data_level");
+  let dataLevel: AiDataLevel | undefined;
+  if (levelRaw !== null) {
+    const n = Number(levelRaw);
+    if (n !== 1 && n !== 2 && n !== 3) {
+      throw new AppError("data_level باید ۱، ۲ یا ۳ باشد", 400, "VALIDATION_ERROR");
+    }
+    dataLevel = n as AiDataLevel;
+  }
+  const payload = await buildAiPayload(env, days, focus, tz, dataLevel);
+  return {
+    ok: true,
+    data_level: payload.level,
+    days,
+    focus,
+    range: { from: payload.fromDate, to: payload.toDate },
+    ai_configured: Boolean(env.GEMINI_API_KEY),
+    preview: {
+      data_level: payload.level,
+      focus,
+      days,
+      range: { from: payload.fromDate, to: payload.toDate },
+      note: "این دقیقاً همان داده‌ای است که به Gemini ارسال می‌شود؛ در پیش‌نمایش هیچ درخواستی به Gemini فرستاده نشد.",
+      prompt_chars: payload.prompt.length,
+      prompt: payload.prompt,
+      deterministic_stats: payload.stats,
+      digest: payload.digest,
+    },
+  };
+}
+
 export async function runAiAnalysis(
   env: Env,
   daysCount: number,
-  focus: "overview" | "trading" | "health" | "finance",
+  focus: AiFocus,
   tz = "Asia/Tehran",
   opts: { dataLevel?: AiDataLevel; force?: boolean } = {}
 ) {
-  const toDate = toLocalDate(new Date(), tz);
-  const fromDate = addDaysToLocalDate(toDate, -(daysCount - 1));
-  const level = opts.dataLevel ?? (await getAiDataLevel(env));
-
-  const digest = await buildAiDailyDigest(env, fromDate, toDate, level, tz);
-  const stats = await computeDeterministicStats(env, fromDate, toDate, digest.days);
+  const { fromDate, toDate, level, digest, stats, prompt } = await buildAiPayload(
+    env,
+    daysCount,
+    focus,
+    tz,
+    opts.dataLevel
+  );
 
   // Cache: identical range+focus+level+data within 24h reuses the stored
   // report instead of paying for another Gemini call.
@@ -449,7 +560,7 @@ export async function runAiAnalysis(
   if (!opts.force) {
     try {
       const cached = await env.DB.prepare(
-        "SELECT * FROM ai_reports WHERE cache_key = ? ORDER BY created_at DESC LIMIT 1"
+        "SELECT * FROM ai_reports WHERE cache_key = ? AND model NOT LIKE 'local-stats%' ORDER BY created_at DESC LIMIT 1"
       )
         .bind(cacheKey)
         .first<Record<string, unknown>>();
@@ -461,17 +572,21 @@ export async function runAiAnalysis(
     }
   }
 
-  // Cooldown + daily rate limit on real (non-cached) analyses.
+  // Cooldown + daily cap count only real Gemini analyses: a local fallback
+  // (no key / Gemini error) must not burn quota or block the next attempt.
+  // The daily window is the user's local day (tz), not UTC midnight.
   const recent = await env.DB.prepare(
-    "SELECT created_at FROM ai_reports ORDER BY created_at DESC LIMIT 1"
+    "SELECT created_at FROM ai_reports WHERE model NOT LIKE 'local-stats%' ORDER BY created_at DESC LIMIT 1"
   ).first<{ created_at: string }>();
   if (!opts.force && recent && Date.now() - new Date(recent.created_at).getTime() < AI_COOLDOWN_MS) {
     throw new AppError("تحلیل قبلی تازه انجام شده؛ یک دقیقه صبر کن یا از گزارش قبلی استفاده کن", 429, "AI_COOLDOWN");
   }
+  const dayStartUtc = localDayStartUtcIso(toDate, tz);
+  const dayEndUtc = localDayStartUtcIso(addDaysToLocalDate(toDate, 1), tz);
   const todayCount = await env.DB.prepare(
-    "SELECT COUNT(*) AS c FROM ai_reports WHERE created_at >= ?"
+    "SELECT COUNT(*) AS c FROM ai_reports WHERE model NOT LIKE 'local-stats%' AND created_at >= ? AND created_at < ?"
   )
-    .bind(`${toDate}T00:00:00.000Z`)
+    .bind(dayStartUtc, dayEndUtc)
     .first<{ c: number }>();
   if ((todayCount?.c ?? 0) >= AI_DAILY_LIMIT) {
     throw new AppError("سقف تحلیل روزانه AI پر شده است؛ فردا دوباره تلاش کن", 429, "AI_DAILY_LIMIT");
@@ -481,33 +596,6 @@ export async function runAiAnalysis(
   let output: AiReportOutput;
 
   if (env.GEMINI_API_KEY) {
-    const levelNote =
-      level === 1
-        ? "سطح داده ۱ (فقط اعداد): هیچ برچسب یا متن آزادی در داده نیست."
-        : level === 2
-          ? "سطح داده ۲ (تجمیع + برچسب): نام غذا و یادداشت خام حذف شده و به‌جای آن برچسب‌های دسته‌ای (مثل heavy/light/high_protein/caffeine و note_tags) آمده است؛ از روی برچسب‌ها الگو بگیر."
-          : "سطح داده ۳ (متن کامل): کاربر ارسال متن خام را فعال کرده است.";
-    const prompt = [
-      "تو یک تحلیلگر ارشد داده شخصی و مربی حرفه‌ای روانشناسی ترید هستی.",
-      "تمام خروجی را به **فارسی روان، دقیق، صادقانه و عمل‌گرا** بنویس (فقط نام نمادها/اصطلاحات فنی انگلیسی بماند).",
-      `تمرکز تحلیل: ${FOCUS_LABELS[focus]}`,
-      `بازه زمانی: ${fromDate} تا ${toDate} (${daysCount} روز، شامل روزهای بدون داده که has_data=false و بخش‌هایشان null است).`,
-      levelNote,
-      "قوانین حیاتی:",
-      "1) فقط بر اساس داده‌های زیر و آمار قطعی محاسبه‌شده تحلیل کن؛ هیچ عددی را حدس نزن یا جعل نکن.",
-      "2) همبستگی مساوی علیت نیست؛ هرگز ادعای علت قطعی نکن و در متن هر یافته این را روشن نگه دار.",
-      "3) برای هر همبستگی sample_size واقعی (تعداد روز/ترید پشتیبان) را بنویس؛ اگر کم است strength را weak نگه دار و در confidence_note صریح بگو.",
-      "4) اولویت با این پرسش‌ها: خواب شب قبل ↔ انضباط و winrate ترید فردا (avg_rule_adherence و checklist)؛ برچسب و زمان وعده غذا ↔ کیفیت تمرین همان روز؛ استرس پیش از خواب ↔ خرج و ترید فردا.",
-      "5) روزهای بدون داده خودشان سیگنال‌اند؛ اگر الگوی غیبت ثبت دیدی در risk_alerts بگو.",
-      "6) ۲ تا ۴ اقدام مشخص و قابل اجرا در next_actions بده.",
-      "",
-      "آمار قطعی محاسبه‌شده:",
-      JSON.stringify(stats),
-      "",
-      "خلاصه روزانه نرمال‌شده (حداکثر ۶۰ روز اخیر):",
-      JSON.stringify(digest.days.slice(-60)),
-    ].join("\n");
-
     try {
       const aiRes = await callGeminiInteractions(env, prompt);
       model = aiRes.model;
@@ -523,6 +611,9 @@ export async function runAiAnalysis(
   }
 
   const createdAt = nowIso();
+  // Local fallback reports are stored for history but NEVER cached: the
+  // next request must retry Gemini instead of replaying the error report.
+  const storedCacheKey = model.startsWith("local-stats") ? null : cacheKey;
   let reportId: number;
   try {
     const ins = await env.DB.prepare(
@@ -539,7 +630,7 @@ export async function runAiAnalysis(
         JSON.stringify(output.risk_alerts ?? []),
         JSON.stringify(output.next_actions ?? []),
         JSON.stringify(stats), output.confidence_note ?? "",
-        stats.days_with_data, createdAt, level, cacheKey
+        stats.days_with_data, createdAt, level, storedCacheKey
       )
       .run();
     reportId = Number(ins.meta.last_row_id);

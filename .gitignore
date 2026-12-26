@@ -14,6 +14,7 @@ build/
 .env
 .env.*
 !.env.example
+!.env.production
 
 # Logs & temp
 *.log
@@ -24,3 +25,9 @@ npm-debug.log*
 # Editor
 .vscode/
 .idea/
+
+# Personal database backups — never commit (full user data dumps)
+backend/backup*.sql
+**/backup-before-*.sql
+**/*-backup.sql
+**/*.backup.sql

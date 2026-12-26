@@ -1,7 +1,7 @@
-import type { Currency, Env } from "../types";
-import { parseJsonSafe } from "../lib/errors";
-import { addDaysToLocalDate, isValidIsoDateString, toLocalDate } from "../lib/time";
-import { round } from "../lib/tradeMath";
+import type { Currency, Env } from "../types.ts";
+import { AppError, parseJsonSafe } from "../lib/errors.ts";
+import { addDaysToLocalDate, isValidIsoDateString, toLocalDate } from "../lib/time.ts";
+import { round } from "../lib/tradeMath.ts";
 import {
   DEFAULT_AI_DATA_LEVEL,
   dateRange,
@@ -12,7 +12,10 @@ import {
   type AiDataLevel,
   type MealTagInput,
   type SleepRowLike,
-} from "../lib/aiData";
+} from "../lib/aiData.ts";
+
+/** Hard range cap for digests/AI analysis (matches aiAnalyzeRequestSchema). */
+export const MAX_DIGEST_DAYS = 180;
 
 export async function getTodaySummary(env: Env, tz: string) {
   const today = toLocalDate(new Date(), tz);
@@ -107,12 +110,30 @@ export async function buildAiDailyDigest(
   range: { from: string; to: string };
   days: Record<string, unknown>[];
 }> {
+  const spanDays =
+    Math.round(
+      (Date.parse(`${toDate}T00:00:00Z`) - Date.parse(`${fromDate}T00:00:00Z`)) / 86400000
+    ) + 1;
+  if (!Number.isFinite(spanDays) || spanDays < 1 || spanDays > MAX_DIGEST_DAYS) {
+    throw new AppError(
+      `بازه تحلیل باید بین ۱ تا ${MAX_DIGEST_DAYS} روز باشد`,
+      400,
+      "VALIDATION_ERROR"
+    );
+  }
   // Sleep pairs can cross the range edge (pre evening before `from`, post
   // morning of `from`), so widen the sleep query by one day each side.
   const sleepFrom = addDaysToLocalDate(fromDate, -1);
   const sleepTo = addDaysToLocalDate(toDate, 1);
 
-  const [tasksRes, sleepRes, mealsRes, workoutsRes, tradesRes, checkinsRes, financeRes] =
+  // Newer-domain tables may be absent pre-migration: tolerate and treat as
+  // empty rather than failing the whole digest.
+  const optional = <T,>(q: Promise<{ results: T[] }>) =>
+    q.catch(() => ({ results: [] as T[] }));
+  const [
+    tasksRes, sleepRes, mealsRes, workoutsRes, tradesRes, checkinsRes, financeRes,
+    activityRes, wellnessRes, journalRes, dreamsRes, awakeningsRes, exercisesRes,
+  ] =
     await Promise.all([
       env.DB.prepare(
         "SELECT local_date, priority, category, is_done FROM daily_tasks WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
@@ -149,6 +170,57 @@ export async function buildAiDailyDigest(
       )
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
+      optional(
+        env.DB.prepare(
+          "SELECT local_date, title, category, duration_minutes, note FROM activity_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        )
+          .bind(fromDate, toDate)
+          .all<Record<string, unknown>>()
+      ),
+      optional(
+        env.DB.prepare(
+          "SELECT local_date, kind, name, amount, unit, note FROM wellness_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        )
+          .bind(fromDate, toDate)
+          .all<Record<string, unknown>>()
+      ),
+      optional(
+        env.DB.prepare(
+          "SELECT local_date, kind, title, body, symbol, timeframe FROM trading_journal_entries WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        )
+          .bind(fromDate, toDate)
+          .all<Record<string, unknown>>()
+      ),
+      optional(
+        env.DB.prepare(
+          `SELECT s.local_date AS local_date, d.text AS text, d.mood AS mood
+           FROM sleep_dreams d JOIN sleep_logs s ON s.id = d.sleep_log_id
+           WHERE s.local_date BETWEEN ? AND ? AND s.deleted_at IS NULL`
+        )
+          .bind(fromDate, toDate)
+          .all<Record<string, unknown>>()
+      ),
+      optional(
+        env.DB.prepare(
+          `SELECT s.local_date AS local_date, a.time AS time,
+                  a.duration_minutes AS duration_minutes, a.note AS note
+           FROM sleep_awakenings a JOIN sleep_logs s ON s.id = a.sleep_log_id
+           WHERE s.local_date BETWEEN ? AND ? AND s.deleted_at IS NULL`
+        )
+          .bind(fromDate, toDate)
+          .all<Record<string, unknown>>()
+      ),
+      optional(
+        env.DB.prepare(
+          `SELECT s.local_date AS local_date, e.exercise_name AS exercise_name,
+                  e.sets AS sets, e.reps AS reps, e.weight AS weight,
+                  e.weight_unit AS weight_unit, e.rpe AS rpe, e.note AS note
+           FROM workout_exercises e JOIN workout_sessions s ON s.id = e.session_id
+           WHERE s.local_date BETWEEN ? AND ? AND s.deleted_at IS NULL`
+        )
+          .bind(fromDate, toDate)
+          .all<Record<string, unknown>>()
+      ),
     ]);
 
   const avg = (nums: number[]) =>
@@ -178,10 +250,17 @@ export async function buildAiDailyDigest(
     const dayTrades = tradesRes.results.filter((r) => r.entry_local_date === date);
     const dayCheckins = checkinsRes.results.filter((r) => r.local_date === date);
     const dayFinance = financeRes.results.filter((r) => r.local_date === date);
+    const dayActivity = activityRes.results.filter((r) => r.local_date === date);
+    const dayWellness = wellnessRes.results.filter((r) => r.local_date === date);
+    const dayJournal = journalRes.results.filter((r) => r.local_date === date);
+    const dayDreams = dreamsRes.results.filter((r) => r.local_date === date);
+    const dayAwakenings = awakeningsRes.results.filter((r) => r.local_date === date);
+    const dayExercises = exercisesRes.results.filter((r) => r.local_date === date);
 
     const hasData =
       dayTasks.length + daySleep.length + dayMeals.length + dayWorkouts.length +
-        dayTrades.length + dayCheckins.length + dayFinance.length >
+        dayTrades.length + dayCheckins.length + dayFinance.length +
+        dayActivity.length + dayWellness.length + dayJournal.length >
       0;
 
     // Paired meal energy deltas (post - pre), keyed by pair_id.
@@ -219,15 +298,36 @@ export async function buildAiDailyDigest(
           pre_sleep_stress: avg(nums(preSleep, "stress_level")),
           caffeine_before: preSleep.some((s) => s.caffeine_before === 1),
           screen_before: preSleep.some((s) => s.screen_before === 1),
+          dreams_count: dayDreams.length,
+          awakenings_count: dayAwakenings.length,
+          awakenings_total_minutes: dayAwakenings.reduce(
+            (acc, a) => acc + (typeof a.duration_minutes === "number" ? a.duration_minutes : 0),
+            0
+          ),
           ...(level >= 2
             ? {
                 mood_tags: uniq(
                   daySleep.flatMap((s) => parseJsonSafe<string[]>(s.mood_tags_json as string, []))
                 ),
-                note_tags: uniq(daySleep.flatMap((s) => tagsFromText(s.note as string))),
+                note_tags: uniq([
+                  ...daySleep.flatMap((s) => tagsFromText(s.note as string)),
+                  ...dayDreams.flatMap((d) => tagsFromText(d.text as string)),
+                  ...dayAwakenings.flatMap((a) => tagsFromText(a.note as string)),
+                ]),
+                dream_moods: uniq(dayDreams.map((d) => String(d.mood ?? ""))),
               }
             : {}),
-          ...(level === 3 ? { notes: daySleep.map((s) => s.note).filter(Boolean) } : {}),
+          ...(level === 3
+            ? {
+                notes: daySleep.map((s) => s.note).filter(Boolean),
+                dreams: dayDreams.map((d) => ({ text: d.text, mood: d.mood })),
+                awakenings: dayAwakenings.map((a) => ({
+                  time: a.time,
+                  duration_minutes: a.duration_minutes,
+                  note: a.note,
+                })),
+              }
+            : {}),
         }
       : null;
 
@@ -258,6 +358,23 @@ export async function buildAiDailyDigest(
     const gymSection = dayWorkouts.length
       ? {
           sessions: dayWorkouts.length,
+          exercises_count: dayExercises.length,
+          total_sets: dayExercises.reduce(
+            (acc, e) => acc + (typeof e.sets === "number" ? e.sets : 0),
+            0
+          ),
+          total_volume_kg: round(
+            dayExercises.reduce(
+              (acc, e) =>
+                acc +
+                (typeof e.sets === "number" && typeof e.reps === "number" && typeof e.weight === "number"
+                  ? e.sets * e.reps * e.weight * (e.weight_unit === "lb" ? 0.45359237 : 1)
+                  : 0),
+              0
+            ),
+            1
+          ),
+          avg_rpe: avg(nums(dayExercises, "rpe")),
           avg_pre_energy: avg(nums(dayWorkouts, "pre_energy")),
           avg_post_energy: avg(nums(dayWorkouts, "post_energy")),
           avg_pre_stress: avg(nums(dayWorkouts, "pre_stress")),
@@ -268,10 +385,14 @@ export async function buildAiDailyDigest(
                     tagsFromText(w.pre_mood as string, w.post_mood as string, w.note as string)
                   )
                 ),
+                exercise_names: uniq(dayExercises.map((e) => String(e.exercise_name ?? ""))),
               }
             : {}),
           ...(level === 3
-            ? { workout_types: dayWorkouts.map((w) => w.workout_type).filter(Boolean) }
+            ? {
+                workout_types: dayWorkouts.map((w) => w.workout_type).filter(Boolean),
+                exercise_notes: dayExercises.map((e) => e.note).filter(Boolean),
+              }
             : {}),
         }
       : null;
@@ -353,11 +474,89 @@ export async function buildAiDailyDigest(
             ...(level === 3 ? { notes: dayFinance.map((f) => f.note).filter(Boolean) } : {}),
           }
         : null,
+      activity: dayActivity.length
+        ? {
+            count: dayActivity.length,
+            total_duration_minutes: dayActivity.reduce(
+              (acc, a) => acc + (typeof a.duration_minutes === "number" ? a.duration_minutes : 0),
+              0
+            ),
+            ...(level >= 2
+              ? {
+                  categories: uniq(dayActivity.map((a) => String(a.category ?? ""))),
+                  note_tags: uniq(
+                    dayActivity.flatMap((a) => tagsFromText(a.title as string, a.note as string))
+                  ),
+                }
+              : {}),
+            ...(level === 3
+              ? {
+                  titles: dayActivity.map((a) => a.title).filter(Boolean),
+                  notes: dayActivity.map((a) => a.note).filter(Boolean),
+                }
+              : {}),
+          }
+        : null,
+      wellness: dayWellness.length
+        ? {
+            // Counts by kind at every level; names (e.g. medication) are
+            // sensitive labels, so they only appear at level 3.
+            counts: {
+              pill: dayWellness.filter((w) => w.kind === "pill").length,
+              supplement: dayWellness.filter((w) => w.kind === "supplement").length,
+              water: dayWellness.filter((w) => w.kind === "water").length,
+            },
+            ...(level >= 2
+              ? { note_tags: uniq(dayWellness.flatMap((w) => tagsFromText(w.note as string))) }
+              : {}),
+            ...(level === 3
+              ? {
+                  items: dayWellness.map((w) => ({
+                    kind: w.kind,
+                    name: w.name,
+                    amount: w.amount,
+                    unit: w.unit,
+                    note: w.note,
+                  })),
+                }
+              : {}),
+          }
+        : null,
+      journal: dayJournal.length
+        ? {
+            count: dayJournal.length,
+            by_kind: Object.fromEntries(
+              uniq(dayJournal.map((j) => String(j.kind ?? ""))).map((k) => [
+                k,
+                dayJournal.filter((j) => j.kind === k).length,
+              ])
+            ),
+            ...(level >= 2
+              ? {
+                  symbols: uniq(dayJournal.map((j) => String(j.symbol ?? ""))),
+                  note_tags: uniq(
+                    dayJournal.flatMap((j) => tagsFromText(j.title as string, j.body as string))
+                  ),
+                }
+              : {}),
+            ...(level === 3
+              ? {
+                  entries: dayJournal.map((j) => ({
+                    kind: j.kind,
+                    title: j.title,
+                    body: j.body,
+                    symbol: j.symbol,
+                    timeframe: j.timeframe,
+                  })),
+                }
+              : {}),
+          }
+        : null,
     };
   });
 
   return {
-    schema_version: "3.0",
+    schema_version: "3.1",
     generated_at: new Date().toISOString(),
     timezone: tz,
     data_level: level,
@@ -372,9 +571,14 @@ export async function getAnalyticsDigest(request: Request, env: Env, tz: string)
   const fromParam = url.searchParams.get("from");
   const toParam = url.searchParams.get("to");
 
-  const toDate = toParam && isValidIsoDateString(toParam) ? toParam : today;
-  const fromDate =
-    fromParam && isValidIsoDateString(fromParam) ? fromParam : addDaysToLocalDate(toDate, -29);
+  if ((fromParam && !isValidIsoDateString(fromParam)) || (toParam && !isValidIsoDateString(toParam))) {
+    throw new AppError("تاریخ باید YYYY-MM-DD معتبر باشد", 400, "VALIDATION_ERROR");
+  }
+  const toDate = toParam ?? today;
+  const fromDate = fromParam ?? addDaysToLocalDate(toDate, -29);
+  if (fromDate > toDate) {
+    throw new AppError("تاریخ شروع نمی‌تواند بعد از تاریخ پایان باشد", 400, "VALIDATION_ERROR");
+  }
 
   const level = parseAiDataLevel(url.searchParams.get("level") ?? DEFAULT_AI_DATA_LEVEL);
   const digest = await buildAiDailyDigest(env, fromDate, toDate, level, tz);
