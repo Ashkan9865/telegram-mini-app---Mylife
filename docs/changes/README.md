@@ -11,3 +11,5 @@
 - [فاز ۱۰ — مرور هفتگی با داده کامل](CHANGES-phase10-weekly-full.md)
 - [فاز ۱۱ — اصلاحات ریویوی آنتی‌گرویتی در یک موج](CHANGES-phase11-antigravity-wave.md)
 - [فاز ۱۲ — بحرانی‌های ممیزی Claude (C1 تا C4)](CHANGES-phase12-claude-criticals.md)
+- [فاز ۱۳ — داشبورد الف، سلامت، نمودارها و فیچرها](CHANGES-phase13-dashboard-features.md)
+- [فاز ۱۴ — محاسبه ریسک، نماد به تفکیک بازار، تشخیص migration](CHANGES-phase14-risk-symbols.md)

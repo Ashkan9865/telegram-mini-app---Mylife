@@ -19,6 +19,20 @@ export function safeErrorPayload(err: unknown): { status: number; body: { ok: fa
       body: { ok: false, error: err.message, code: err.code },
     };
   }
+  // Missing column/table = a migration has not run on this DB yet.
+  // Say that plainly (no SQLite details) instead of a bare internal error.
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/no such (column|table)/i.test(msg)) {
+    logEvent("error", "schema_migration_required", errorFields(err));
+    return {
+      status: 500,
+      body: {
+        ok: false,
+        error: "migration دیتابیس اجرا نشده است؛ اول migrationهای backend را روی D1 اجرا کن، بعد دوباره تلاش کن",
+        code: "SCHEMA_MIGRATION_REQUIRED",
+      },
+    };
+  }
   // Never leak stack traces or internal SQLite details to the client
   logEvent("error", "unhandled_error", errorFields(err));
   return {

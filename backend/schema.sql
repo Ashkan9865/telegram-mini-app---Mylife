@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS daily_tasks (
     CHECK(recurrence IN ('none', 'daily', 'weekdays', 'weekly')),
   estimated_minutes INTEGER CHECK(estimated_minutes IS NULL OR estimated_minutes > 0),
   note TEXT NOT NULL DEFAULT '',
+  is_template INTEGER NOT NULL DEFAULT 0,
+  template_id INTEGER,
+  recurrence_rule_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
@@ -50,6 +53,9 @@ CREATE TABLE IF NOT EXISTS sleep_logs (
   screen_before INTEGER NOT NULL DEFAULT 0 CHECK(screen_before IN (0, 1)),
   mood_tags_json TEXT NOT NULL DEFAULT '[]',
   dream_text TEXT NOT NULL DEFAULT '', dream_mood TEXT NOT NULL DEFAULT '', awakenings_note TEXT NOT NULL DEFAULT '',
+  sleep_kind TEXT NOT NULL DEFAULT 'night' CHECK(sleep_kind IN ('night', 'nap')),
+  latency_minutes INTEGER CHECK(latency_minutes IS NULL OR latency_minutes BETWEEN 0 AND 600),
+  time_in_bed_minutes INTEGER CHECK(time_in_bed_minutes IS NULL OR time_in_bed_minutes BETWEEN 0 AND 1440),
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -79,6 +85,7 @@ CREATE TABLE IF NOT EXISTS meal_logs (
   carbs_g REAL CHECK(carbs_g IS NULL OR carbs_g >= 0),
   fats_g REAL CHECK(fats_g IS NULL OR fats_g >= 0),
   attention_level INTEGER, distraction_level INTEGER, satisfaction_level INTEGER, intention TEXT NOT NULL DEFAULT '', eating_speed INTEGER,
+  symptoms_json TEXT NOT NULL DEFAULT '[]',
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -125,6 +132,8 @@ CREATE TABLE IF NOT EXISTS workout_exercises (
   rpe REAL CHECK(rpe IS NULL OR rpe BETWEEN 1 AND 10),
   rest_sec INTEGER CHECK(rest_sec IS NULL OR rest_sec >= 0),
   note TEXT NOT NULL DEFAULT '',
+  sets_json TEXT NOT NULL DEFAULT '[]',
+  muscle_group TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   FOREIGN KEY (session_id) REFERENCES workout_sessions(id) ON DELETE CASCADE
 );
@@ -141,6 +150,8 @@ CREATE TABLE IF NOT EXISTS trading_accounts (
   starting_balance_cents INTEGER NOT NULL DEFAULT 0,
   default_risk_pct REAL NOT NULL DEFAULT 1.0 CHECK(default_risk_pct > 0 AND default_risk_pct <= 100),
   default_fee_rate_pct REAL NOT NULL DEFAULT 0.05 CHECK(default_fee_rate_pct >= 0 AND default_fee_rate_pct <= 5),
+  is_active INTEGER NOT NULL DEFAULT 1,
+  daily_loss_cap_usdt REAL CHECK(daily_loss_cap_usdt IS NULL OR daily_loss_cap_usdt > 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -320,6 +331,7 @@ CREATE TABLE IF NOT EXISTS trades (
   avg_exit_price REAL,
   total_gross_pnl_usdt REAL NOT NULL DEFAULT 0,
   total_fees_usdt REAL NOT NULL DEFAULT 0,
+  total_funding_fee_usdt REAL NOT NULL DEFAULT 0,
   total_net_pnl_usdt REAL NOT NULL DEFAULT 0,
   actual_rr REAL,
   trade_gain_pct REAL,
@@ -358,6 +370,7 @@ CREATE TABLE IF NOT EXISTS trade_exits (
   exit_screenshot_url TEXT NOT NULL DEFAULT '',
   gross_pnl_usdt REAL NOT NULL DEFAULT 0,
   fees_usdt REAL NOT NULL DEFAULT 0,
+  funding_fee_usdt REAL NOT NULL DEFAULT 0 CHECK(funding_fee_usdt >= 0),
   net_pnl_usdt REAL NOT NULL DEFAULT 0,
   actual_rr REAL,
   note TEXT NOT NULL DEFAULT '',
@@ -410,6 +423,12 @@ CREATE TABLE IF NOT EXISTS finance_logs (
   amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
   payment_method TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
+  account_id INTEGER,
+  goal_id INTEGER,
+  is_template INTEGER NOT NULL DEFAULT 0,
+  template_id INTEGER,
+  recurrence_rule_json TEXT NOT NULL DEFAULT '{}',
+  is_transfer INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
@@ -501,11 +520,14 @@ CREATE TABLE IF NOT EXISTS app_lists (
 CREATE INDEX IF NOT EXISTS idx_app_lists_kind ON app_lists(kind,is_active,sort_order,id);
 CREATE TABLE IF NOT EXISTS activity_logs (
  id INTEGER PRIMARY KEY AUTOINCREMENT, local_date TEXT NOT NULL, timestamp TEXT NOT NULL, title TEXT NOT NULL,
- category TEXT NOT NULL DEFAULT '', duration_minutes INTEGER, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, deleted_at TEXT);
+ category TEXT NOT NULL DEFAULT '', duration_minutes INTEGER, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, deleted_at TEXT,
+ started_at TEXT, ended_at TEXT, is_habit INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS wellness_logs (
  id INTEGER PRIMARY KEY AUTOINCREMENT, local_date TEXT NOT NULL, timestamp TEXT NOT NULL,
  kind TEXT NOT NULL CHECK(kind IN ('pill','supplement','water')), name TEXT NOT NULL, amount REAL, unit TEXT NOT NULL DEFAULT '',
- note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, deleted_at TEXT);
+ note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, deleted_at TEXT,
+ status TEXT NOT NULL DEFAULT 'taken' CHECK(status IN ('taken','skipped','missed')),
+ scheduled_time TEXT, inventory_units REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS trading_journal_entries (
  id INTEGER PRIMARY KEY AUTOINCREMENT, local_date TEXT NOT NULL, timestamp TEXT NOT NULL,
  kind TEXT NOT NULL CHECK(kind IN ('analysis','scenario','no_position','note','mistake','rule')),
@@ -595,3 +617,110 @@ CREATE INDEX IF NOT EXISTS idx_muse_api_log_created
 INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
   ('0006_muse_api', datetime('now')),
   ('0007_order_type_custom', datetime('now'));
+
+-- ---------------------------------------------------------------------
+-- 13. Phase 13 parity with migration 0008 (finance accounts/budgets/
+-- goals + indexes). New columns are inline in the CREATE TABLEs above.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS finance_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL CHECK(length(trim(name)) > 0),
+  currency TEXT NOT NULL DEFAULT 'IRT' CHECK(currency IN ('IRT', 'USD', 'USDT')),
+  opening_balance_minor INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+  sort_order INTEGER NOT NULL DEFAULT 50,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO finance_accounts (id, name, currency, opening_balance_minor, sort_order, created_at, updated_at)
+VALUES (1, 'نقدی', 'IRT', 0, 1, datetime('now'), datetime('now'));
+CREATE TABLE IF NOT EXISTS finance_budgets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL CHECK(length(trim(category)) > 0),
+  currency TEXT NOT NULL DEFAULT 'IRT' CHECK(currency IN ('IRT', 'USD', 'USDT')),
+  monthly_limit_minor INTEGER NOT NULL CHECK(monthly_limit_minor > 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(category, currency)
+);
+CREATE TABLE IF NOT EXISTS finance_goals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL CHECK(length(trim(name)) > 0),
+  currency TEXT NOT NULL DEFAULT 'IRT' CHECK(currency IN ('IRT', 'USD', 'USDT')),
+  target_minor INTEGER NOT NULL CHECK(target_minor > 0),
+  saved_minor INTEGER NOT NULL DEFAULT 0,
+  deadline TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_template ON daily_tasks(template_id, local_date);
+CREATE INDEX IF NOT EXISTS idx_tasks_overdue ON daily_tasks(is_done, local_date, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_finance_account ON finance_logs(account_id, local_date, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_finance_template ON finance_logs(template_id, local_date);
+CREATE INDEX IF NOT EXISTS idx_trades_account ON trades(account_id, entry_at, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_trade_exits_date ON trade_exits(exit_local_date, exit_at);
+CREATE INDEX IF NOT EXISTS idx_wellness_name ON wellness_logs(kind, name, local_date, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_activity_title ON activity_logs(title, local_date, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_exercises_name ON workout_exercises(exercise_name, session_id);
+CREATE INDEX IF NOT EXISTS idx_meal_name ON meal_logs(meal_name, local_date, deleted_at);
+INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
+  ('0008_phase13', datetime('now'));
+
+-- Phase 14 parity with migration 0009 (market-scoped symbols)
+
+INSERT OR IGNORE INTO trading_variables (kind, value, label, meta_json, sort_order) VALUES
+  ('symbol','XPTUSD','Platinum (XPT)','{"market_type":"commodity"}',25),
+  ('symbol','XPDUSD','Palladium (XPD)','{"market_type":"commodity"}',26),
+  ('symbol','BZ','Brent','{"market_type":"commodity"}',27),
+  ('symbol','ZC','Corn','{"market_type":"commodity"}',28),
+  ('symbol','ZW','Wheat','{"market_type":"commodity"}',29),
+  ('symbol','ZS','Soybean','{"market_type":"commodity"}',30),
+  ('symbol','KC','Coffee','{"market_type":"commodity"}',31),
+  ('symbol','SB','Sugar','{"market_type":"commodity"}',32),
+  ('symbol','CC','Cocoa','{"market_type":"commodity"}',33),
+  ('symbol','GBPUSD','GBP/USD','{"market_type":"forex"}',41),
+  ('symbol','USDJPY','USD/JPY','{"market_type":"forex"}',42),
+  ('symbol','USDCHF','USD/CHF','{"market_type":"forex"}',43),
+  ('symbol','AUDUSD','AUD/USD','{"market_type":"forex"}',44),
+  ('symbol','USDCAD','USD/CAD','{"market_type":"forex"}',45),
+  ('symbol','NZDUSD','NZD/USD','{"market_type":"forex"}',46),
+  ('symbol','EURGBP','EUR/GBP','{"market_type":"forex"}',47),
+  ('symbol','EURJPY','EUR/JPY','{"market_type":"forex"}',48),
+  ('symbol','GBPJPY','GBP/JPY','{"market_type":"forex"}',49),
+  ('symbol','AAPL','Apple','{"market_type":"stock"}',60),
+  ('symbol','MSFT','Microsoft','{"market_type":"stock"}',61),
+  ('symbol','NVDA','NVIDIA','{"market_type":"stock"}',62),
+  ('symbol','AMZN','Amazon','{"market_type":"stock"}',63),
+  ('symbol','GOOGL','Alphabet','{"market_type":"stock"}',64),
+  ('symbol','META','Meta','{"market_type":"stock"}',65),
+  ('symbol','TSLA','Tesla','{"market_type":"stock"}',66),
+  ('symbol','AMD','AMD','{"market_type":"stock"}',67),
+  ('symbol','NFLX','Netflix','{"market_type":"stock"}',68),
+  ('symbol','SPX500','S&P 500','{"market_type":"index"}',51),
+  ('symbol','US30','Dow Jones 30','{"market_type":"index"}',52),
+  ('symbol','GER40','DAX 40','{"market_type":"index"}',53),
+  ('symbol','UK100','FTSE 100','{"market_type":"index"}',54),
+  ('symbol','JP225','Nikkei 225','{"market_type":"index"}',55);
+
+UPDATE trading_variables SET meta_json='{"market_type":"commodity"}'
+ WHERE kind='symbol' AND value IN ('XAUUSD','XAGUSD','XPTUSD','XPDUSD','HG','CL','BZ','NG','ZC','ZW','ZS','KC','SB','CC')
+   AND meta_json NOT LIKE '%market_type%';
+UPDATE trading_variables SET meta_json='{"market_type":"forex"}'
+ WHERE kind='symbol' AND value IN ('EURUSD','GBPUSD','USDJPY','USDCHF','AUDUSD','USDCAD','NZDUSD','EURGBP','EURJPY','GBPJPY','AUDJPY','EURCHF')
+   AND meta_json NOT LIKE '%market_type%';
+UPDATE trading_variables SET meta_json='{"market_type":"stock"}'
+ WHERE kind='symbol' AND value IN ('AAPL','MSFT','NVDA','AMZN','GOOGL','META','TSLA','AMD','NFLX','AVGO')
+   AND meta_json NOT LIKE '%market_type%';
+UPDATE trading_variables SET meta_json='{"market_type":"index"}'
+ WHERE kind='symbol' AND value IN ('NAS100','SPX500','US30','GER40','UK100','JP225')
+   AND meta_json NOT LIKE '%market_type%';
+UPDATE trading_variables SET meta_json='{"market_type":"crypto"}'
+ WHERE kind='symbol' AND value LIKE '%USDT' AND meta_json NOT LIKE '%market_type%';
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
+  ('0009_symbol_markets', datetime('now'));
