@@ -23,6 +23,7 @@ import {
   listAppLists,
   listJournal,
   listWellness,
+  reorderAppLists,
   setDefaults,
   updateActivity,
   updateAppList,
@@ -30,6 +31,7 @@ import {
   updateWellness,
 } from "./routes/custom.ts";
 import { createFinance, deleteFinance, listFinance, updateFinance } from "./routes/finance.ts";
+import { handleMuseRequest } from "./routes/muse.ts";
 import { createMeal, deleteMeal, listMeals, updateMeal } from "./routes/meals.ts";
 import { restoreResource } from "./routes/restore.ts";
 import { createSleep, deleteSleep, listSleep, updateSleep } from "./routes/sleep.ts";
@@ -71,6 +73,7 @@ import {
   deleteAiReport,
   getAiDataLevel,
   listAiReports,
+  previewAiPayload,
   runAiAnalysis,
   setAiDataLevel,
 } from "./services/ai.ts";
@@ -101,6 +104,12 @@ export default {
     // Telegram Bot Webhook (protected by X-Telegram-Bot-Api-Secret-Token + user allowlist)
     if (pathname === "/bot" && method === "POST") {
       return handleBotWebhook(request, env, ctx);
+    }
+
+    // Muse API (phase 9): own MUSE_API_TOKEN auth, least-privilege surface.
+    // Must run BEFORE Telegram initData auth below.
+    if (pathname === "/api/muse" || pathname.startsWith("/api/muse/")) {
+      return handleMuseRequest(request, env, cors, ctx);
     }
 
     // All /api/* endpoints strictly require verified Telegram initData + allowed user ID
@@ -136,6 +145,9 @@ export default {
         }
         if (pathname === "/api/lists" && method === "GET") {
           return jsonResponse(await listAppLists(request, env), cors);
+        }
+        if (pathname === "/api/lists/reorder" && method === "PUT") {
+          return jsonResponse(await reorderAppLists(request, env), cors);
         }
         if (pathname === "/api/lists" && method === "POST") {
           return jsonResponse(await createAppList(request, env), cors, 201);
@@ -400,6 +412,9 @@ export default {
         }
 
         // --- AI Pattern-Mining (Gemini Interactions API) ---
+        if (pathname === "/api/ai/preview" && method === "GET") {
+          return jsonResponse(await previewAiPayload(request, env, tz), cors);
+        }
         if (pathname === "/api/ai/reports" && method === "GET") {
           return jsonResponse(await listAiReports(env), cors);
         }
@@ -441,7 +456,7 @@ export default {
       }
     }
 
-    return jsonResponse({ ok: false, error: "Not found" }, cors, 404);
+    return jsonResponse({ ok: false, error: "Not found", code: "NOT_FOUND" }, cors, 404);
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {

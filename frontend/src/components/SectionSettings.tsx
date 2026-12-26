@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Settings2, Plus, Trash2, Pencil, Check, X, ChevronDown } from "lucide-react";
+import { Settings2, Plus, Trash2, Pencil, Check, X, ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "../lib/api";
 import { BottomSheet, ErrorCard, Skeleton, SubmitButton } from "./ui";
 import { getAppTimezone, setAppTimezone } from "../lib/format";
@@ -7,6 +7,25 @@ import { getAppTimezone, setAppTimezone } from "../lib/format";
 export type ListGroup = { title: string; source: "app" | "trade"; kind: string; hint?: string };
 export type DefaultField = { key: string; label: string; step?: string; type?: "number" | "text" | "timezone" };
 export const TIMEZONE_OPTIONS = ["Asia/Tehran", "Asia/Dubai", "Asia/Istanbul", "Asia/Kabul", "Europe/London", "Europe/Berlin", "America/New_York", "America/Los_Angeles", "UTC"];
+
+/** Position-form fields, in default order; saved as defaults.trading_field_order. */
+const TRADING_FIELDS: { key: string; label: string }[] = [
+  { key: "market", label: "بازار" },
+  { key: "symbol", label: "نماد" },
+  { key: "exchange", label: "صرافی" },
+  { key: "strategy", label: "استراتژی" },
+  { key: "order_type", label: "نوع سفارش" },
+  { key: "timeframe", label: "تایم‌فریم" },
+];
+function normalizeTradingFieldOrder(raw: unknown): string[] {
+  const known = new Set(TRADING_FIELDS.map((f) => f.key));
+  const picked: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const k of raw) if (typeof k === "string" && known.has(k) && !picked.includes(k)) picked.push(k);
+  }
+  for (const f of TRADING_FIELDS) if (!picked.includes(f.key)) picked.push(f.key);
+  return picked;
+}
 
 /** Per-section settings: lazy-loads ONLY this section's data when opened,
  *  cached 60s, big 48px+ touch targets, glass rows. */
@@ -22,9 +41,17 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
   const [draft, setDraft] = useState("");
   const [editId, setEditId] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
+  const [editLabel, setEditLabel] = useState("");
+  // Pill-only meta (app_lists meta_json {daily_target, dose}), as strings
+  // so an empty field means "unset".
+  const [draftTarget, setDraftTarget] = useState("");
+  const [draftDose, setDraftDose] = useState("");
+  const [editTarget, setEditTarget] = useState("");
+  const [editDose, setEditDose] = useState("");
   const [defs, setDefs] = useState<any>({});
   const [acct, setAcct] = useState<any>({});
   const [loadError, setLoadError] = useState("");
+  const [moving, setMoving] = useState("");
 
   const load = useCallback(async (force = false) => {
     try {
@@ -44,15 +71,130 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
   useEffect(() => { if (open && !loaded) load(); }, [open, loaded, load]);
 
   const refresh = async () => { await load(true); onChanged?.(); };
+  const isPill = (g: ListGroup) => g.source === "app" && g.kind === "pill";
+  const itemMeta = (it: any): { daily_target?: number; dose?: number } => {
+    if (it?.meta && typeof it.meta === "object") return it.meta;
+    try { return JSON.parse(it?.meta_json || "{}"); } catch { return {}; }
+  };
+  // Empty = unset; a filled field must be a positive number.
+  const buildPillMeta = (target: string, dose: string) => {
+    const meta: { daily_target?: number; dose?: number } = {};
+    for (const [key, raw] of [["daily_target", target], ["dose", dose]] as const) {
+      if (!raw.trim()) continue;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      meta[key] = n;
+    }
+    return meta;
+  };
+  const pillMetaFields = (target: string, setTarget: (v: string) => void, dose: string, setDose: (v: string) => void) => (
+    <div className="grid grid-cols-2 gap-2">
+      <label className="text-[11px] text-zinc-400">هدف روزانه (قرص)
+        <input dir="ltr" inputMode="decimal" placeholder="مثلاً 3" className="input-base mt-1 min-h-11 tabular-nums"
+          value={target} onChange={e => setTarget(e.target.value)} /></label>
+      <label className="text-[11px] text-zinc-400">تعداد هر نوبت (قرص)
+        <input dir="ltr" inputMode="decimal" placeholder="1" className="input-base mt-1 min-h-11 tabular-nums"
+          value={dose} onChange={e => setDose(e.target.value)} /></label>
+    </div>
+  );
   async function add(g: ListGroup) { if (!draft.trim()) return;
-    try { await api.post(g.source === "app" ? "/api/lists" : "/api/trading/variables", { kind: g.kind, value: draft.trim(), label: draft.trim() });
-      setDraft(""); onToast("به لیست اضافه شد"); refresh(); } catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }
+    const meta = isPill(g) ? buildPillMeta(draftTarget, draftDose) : undefined;
+    if (meta === null) { onToast("هدف روزانه و تعداد هر نوبت باید بیشتر از صفر باشند", true); return; }
+    try { await api.post(g.source === "app" ? "/api/lists" : "/api/trading/variables",
+        { kind: g.kind, value: draft.trim(), label: draft.trim(), ...(meta ? { meta } : {}) });
+      setDraft(""); setDraftTarget(""); setDraftDose(""); onToast("به لیست اضافه شد"); refresh(); } catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }
   async function saveEdit(g: ListGroup, id: number) { if (!editText.trim()) return;
-    try { await api.patch(g.source === "app" ? `/api/lists/${id}` : `/api/trading/variables/${id}`, { value: editText.trim(), label: editText.trim() });
+    const meta = isPill(g) ? buildPillMeta(editTarget, editDose) : undefined;
+    if (meta === null) { onToast("هدف روزانه و تعداد هر نوبت باید بیشتر از صفر باشند", true); return; }
+    try { await api.patch(g.source === "app" ? `/api/lists/${id}` : `/api/trading/variables/${id}`,
+        // value and label are edited separately; neither overwrites the other.
+        { value: editText.trim(), label: editLabel.trim() || editText.trim(), ...(meta ? { meta } : {}) });
       setEditId(null); onToast("ویرایش شد"); refresh(); } catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }
-  async function remove(g: ListGroup, id: number) {
-    try { await api.del(g.source === "app" ? `/api/lists/${id}` : `/api/trading/variables/${id}`); onToast("حذف شد"); refresh(); }
-    catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }
+  async function remove(g: ListGroup, it: any) {
+    const path = g.source === "app" ? `/api/lists/${it.id}` : `/api/trading/variables/${it.id}`;
+    try {
+      await api.del(path);
+      onToast(`«${it.label || it.value}» حذف شد`, false, async () => {
+        try { await api.patch(path, { is_active: true }); onToast("بازگردانده شد"); refresh(); }
+        catch (e) { onToast(e instanceof Error ? e.message : "بازگردانی نشد", true); }
+      });
+      refresh();
+    } catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }
+
+  /** Swap a list item with its neighbour: optimistic local reorder, then
+   *  PATCH the two sort_orders. If orders are missing/duplicated (e.g. all
+   *  default 50), a plain swap would change nothing, so renumber the whole
+   *  list (10, 20, 30…) in the new order instead. */
+  async function moveItem(g: ListGroup, items: any[], idx: number, dir: -1 | 1) {
+    const j = idx + dir;
+    if (j < 0 || j >= items.length || moving) return;
+    const next = [...items];
+    [next[idx], next[j]] = [next[j], next[idx]];
+    const orders = items.map((it: any) => (typeof it.sort_order === "number" ? it.sort_order : null));
+    const distinct = orders.every((o) => o !== null) && new Set(orders).size === orders.length;
+    const patched = distinct
+      ? next.map((it: any, i: number) =>
+          i === idx ? { ...it, sort_order: orders[j] } : i === j ? { ...it, sort_order: orders[idx] } : it)
+      : next.map((it: any, i: number) => ({ ...it, sort_order: (i + 1) * 10 }));
+    const setList = g.source === "app" ? setApp : setTrade;
+    setList((prev: Record<string, any[]>) => ({ ...prev, [g.kind]: patched }));
+    setMoving(`${g.kind}:${items[idx].id}`);
+    try {
+      const changed = distinct ? [patched[idx], patched[j]] : patched;
+      if (g.source === "app") {
+        try {
+          // One bulk request instead of up to 50 sequential PATCHes.
+          await api.put("/api/lists/reorder", {
+            items: changed.map((it: any) => ({ id: it.id, sort_order: it.sort_order })),
+          });
+        } catch (bulkErr: any) {
+          if (bulkErr?.status !== 404) throw bulkErr;
+          // Older backend without the bulk endpoint: parallel PATCH fallback.
+          await Promise.all(changed.map((it: any) =>
+            api.patch(`/api/lists/${it.id}`, { sort_order: it.sort_order })));
+        }
+      } else {
+        await Promise.all(changed.map((it: any) =>
+          api.patch(`/api/trading/variables/${it.id}`, { sort_order: it.sort_order })));
+      }
+      onChanged?.();
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : "خطا در جابه‌جایی", true);
+      refresh();
+    } finally { setMoving(""); }
+  }
+
+  const tradingFieldOrder = normalizeTradingFieldOrder(defs.trading_field_order);
+  async function moveTradingField(idx: number, dir: -1 | 1) {
+    const j = idx + dir;
+    if (j < 0 || j >= tradingFieldOrder.length || moving) return;
+    const next = [...tradingFieldOrder];
+    [next[idx], next[j]] = [next[j]!, next[idx]!];
+    const prevDefs = defs;
+    setDefs({ ...defs, trading_field_order: next });
+    setMoving(`trading_field_order:${next[j]}`);
+    try {
+      await api.put("/api/settings/defaults",
+        { ...prevDefs, trading_field_order: next, timezone: prevDefs.timezone ?? getAppTimezone() });
+      onToast("ترتیب فیلدهای پوزیشن ذخیره شد");
+      onChanged?.();
+    } catch (e) {
+      setDefs(prevDefs);
+      onToast(e instanceof Error ? e.message : "خطا در ذخیره ترتیب فیلدها", true);
+      refresh();
+    } finally { setMoving(""); }
+  }
+
+  const moveButtons = (label: string, idx: number, total: number, busy: boolean, move: (dir: -1 | 1) => void) => (
+    <span className="shrink-0 inline-flex gap-1">
+      <button type="button" disabled={idx === 0 || busy} onClick={() => move(-1)} aria-label={`بالا بردن ${label}`}
+        className="w-11 h-11 rounded-xl bg-zinc-800/80 border border-zinc-700 text-zinc-200 grid place-items-center disabled:opacity-30">
+        <ChevronUp className="w-5 h-5" /></button>
+      <button type="button" disabled={idx === total - 1 || busy} onClick={() => move(1)} aria-label={`پایین بردن ${label}`}
+        className="w-11 h-11 rounded-xl bg-zinc-800/80 border border-zinc-700 text-zinc-200 grid place-items-center disabled:opacity-30">
+        <ChevronDown className="w-5 h-5" /></button>
+    </span>
+  );
 
   return <>
     <button type="button" onClick={() => setOpen(true)} aria-label={`تنظیمات ${title}`}
@@ -84,17 +226,36 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
                 {TIMEZONE_OPTIONS.map(tz => <option key={tz} value={tz}>{tz}</option>)}
               </select>
             ) : (
-              <input dir="ltr" inputMode={f.type === "text" ? "text" : "decimal"} className="input-base mt-1.5 min-h-12 text-base" value={defs[f.key] ?? ""}
+              <input dir={f.type === "text" ? "auto" : "ltr"} inputMode={f.type === "text" ? "text" : "decimal"}
+                placeholder={f.key === "gym_push_name" ? "Push" : f.key === "gym_pull_name" ? "Pull" : f.key === "gym_legs_name" ? "Legs" : undefined}
+                className="input-base mt-1.5 min-h-12 text-base" value={defs[f.key] ?? ""}
                 onChange={e => setDefs({ ...defs, [f.key]: f.type === "text" ? e.target.value : Number(e.target.value) })} />
             )}</label>)}</div>
-        <SubmitButton variant="secondary" onClick={async () => { try { const payload = { ...defs, timezone: defs.timezone ?? getAppTimezone() }; await api.put("/api/settings/defaults", payload);
+        <SubmitButton variant="secondary" onClick={async () => { try { const payload = { ...defs, timezone: defs.timezone ?? getAppTimezone() };
+          // Blank gym category name resets to its Push/Pull/Legs default.
+          for (const f of defaults) if (f.type === "text") {
+            const v = String(payload[f.key] ?? "").trim();
+            payload[f.key] = v || ({ gym_push_name: "Push", gym_pull_name: "Pull", gym_legs_name: "Legs" } as Record<string, string>)[f.key] || v;
+          }
+          await api.put("/api/settings/defaults", payload);
           setAppTimezone(payload.timezone); onToast("پیش‌فرض‌ها ذخیره شدند"); refresh(); } catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }}>
           ذخیره پیش‌فرض‌ها</SubmitButton>
+      </div>}
+      {tradingAccount && <div className="glass p-4 space-y-2">
+        <div className="text-sm font-bold">ترتیب فیلدهای فرم پوزیشن</div>
+        <p className="text-[11px] text-zinc-400">با دکمه‌های بالا/پایین جابه‌جا کن؛ همان لحظه ذخیره می‌شود و فرم پوزیشن با همین ترتیب چیده می‌شود.</p>
+        {tradingFieldOrder.map((key, idx) => {
+          const f = TRADING_FIELDS.find((x) => x.key === key)!;
+          return <div key={key} className="glass-row flex items-center gap-2 min-h-14 px-3 rounded-2xl">
+            <span className="flex-1 min-w-0 text-sm font-medium truncate">{idx + 1}. {f.label}</span>
+            {moveButtons(f.label, idx, tradingFieldOrder.length, moving !== "", (dir) => moveTradingField(idx, dir))}
+          </div>;
+        })}
       </div>}
       {groups.map(g => { const items = (g.source === "app" ? app[g.kind] : trade[g.kind]) ?? []; const isOpen = openGroup === g.kind;
         return <div key={g.kind} className="glass overflow-hidden">
           <button type="button" className="w-full min-h-14 px-4 flex items-center justify-between text-sm font-bold"
-            onClick={() => { setOpenGroup(isOpen ? "" : g.kind); setDraft(""); setEditId(null); }}>
+            onClick={() => { setOpenGroup(isOpen ? "" : g.kind); setDraft(""); setDraftTarget(""); setDraftDose(""); setEditId(null); }}>
             <span>{g.title}</span>
             <span className="flex items-center gap-1.5 text-zinc-400 text-xs font-medium">{items.length} مورد
               <ChevronDown className={`w-4 h-4 transition-transform ${isOpen ? "rotate-180" : ""}`} /></span>
@@ -107,23 +268,49 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
                 className="shrink-0 w-12 min-h-12 rounded-2xl bg-gradient-to-b from-indigo-500 to-indigo-700 text-white grid place-items-center shadow-lg shadow-indigo-950/50">
                 <Plus className="w-5 h-5" /></button>
             </div>
+            {isPill(g) && pillMetaFields(draftTarget, setDraftTarget, draftDose, setDraftDose)}
             {items.length === 0 && <p className="text-xs text-zinc-400 px-1 py-2">هنوز موردی نیست؛ اولین را اضافه کن.</p>}
-            {items.map((it: any) => <div key={it.id} className="glass-row flex items-center gap-2 min-h-14 px-3 rounded-2xl">
-              {editId === it.id ? <>
-                <input autoFocus className="input-base min-h-11 flex-1 text-base" value={editText} onChange={e => setEditText(e.target.value)}
-                  onKeyDown={e => e.key === "Enter" && saveEdit(g, it.id)} />
-                <button type="button" onClick={() => saveEdit(g, it.id)} aria-label="ذخیره ویرایش"
-                  className="shrink-0 w-11 h-11 rounded-xl bg-emerald-600/25 border border-emerald-500/50 text-emerald-300 grid place-items-center"><Check className="w-5 h-5" /></button>
-                <button type="button" onClick={() => setEditId(null)} aria-label="لغو"
-                  className="shrink-0 w-11 h-11 rounded-xl bg-zinc-800/80 border border-zinc-700 text-zinc-300 grid place-items-center"><X className="w-5 h-5" /></button>
-              </> : <>
-                <span className="flex-1 text-sm font-medium truncate">{it.label || it.value}</span>
-                <button type="button" onClick={() => { setEditId(it.id); setEditText(it.value); }} aria-label={`ویرایش ${it.label || it.value}`}
-                  className="shrink-0 min-w-11 h-11 px-2.5 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center gap-1 text-xs font-semibold">
-                  <Pencil className="w-4 h-4" /> ویرایش</button>
-                <button type="button" onClick={() => remove(g, it.id)} aria-label={`حذف ${it.label || it.value}`}
-                  className="shrink-0 min-w-11 h-11 px-2.5 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center gap-1 text-xs font-semibold">
-                  <Trash2 className="w-4 h-4" /> حذف</button>
+            {items.map((it: any, idx: number) => <div key={it.id} className="glass-row min-h-14 px-3 py-2 rounded-2xl space-y-2">
+              {editId === it.id ? (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 gap-2">
+                    <label className="text-[11px] text-zinc-400">مقدار (value)
+                      <input autoFocus className="input-base mt-1 min-h-11 text-base" value={editText} onChange={e => setEditText(e.target.value)}
+                        onKeyDown={e => e.key === "Enter" && saveEdit(g, it.id)} /></label>
+                    <label className="text-[11px] text-zinc-400">برچسب نمایشی (label)
+                      <input className="input-base mt-1 min-h-11 text-base" value={editLabel} onChange={e => setEditLabel(e.target.value)}
+                        onKeyDown={e => e.key === "Enter" && saveEdit(g, it.id)} /></label>
+                  </div>
+                  {isPill(g) && pillMetaFields(editTarget, setEditTarget, editDose, setEditDose)}
+                  <div className="flex gap-1.5">
+                    <button type="button" onClick={() => saveEdit(g, it.id)}
+                      className="flex-1 min-h-11 rounded-xl bg-emerald-600/25 border border-emerald-500/50 text-emerald-200 inline-flex items-center justify-center gap-1 text-xs font-bold">
+                      <Check className="w-4 h-4" /> ذخیره ویرایش</button>
+                    <button type="button" onClick={() => setEditId(null)}
+                      className="flex-1 min-h-11 rounded-xl bg-zinc-800/80 border border-zinc-700 text-zinc-200 inline-flex items-center justify-center gap-1 text-xs font-bold">
+                      <X className="w-4 h-4" /> لغو</button>
+                  </div>
+                </div>
+              ) : <>
+                <span className="block min-w-0">
+                  <span className="block text-sm font-medium break-words">{it.label || it.value}</span>
+                  {it.label && it.label !== it.value &&
+                    <span dir="ltr" className="block text-[11px] text-zinc-400 break-all text-right">{it.value}</span>}
+                  {isPill(g) && <span className="block text-[11px] text-zinc-400 tabular-nums">
+                    {itemMeta(it).daily_target ? `هدف روزانه ${itemMeta(it).daily_target} قرص` : "هدف روزانه تعیین نشده"}
+                    {` • هر نوبت ${itemMeta(it).dose ?? 1} قرص`}</span>}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  {moveButtons(it.label || it.value, idx, items.length, moving !== "", (dir) => moveItem(g, items, idx, dir))}
+                  <button type="button" onClick={() => { setEditId(it.id); setEditText(it.value); setEditLabel(it.label || it.value);
+                      setEditTarget(itemMeta(it).daily_target != null ? String(itemMeta(it).daily_target) : "");
+                      setEditDose(itemMeta(it).dose != null ? String(itemMeta(it).dose) : ""); }} aria-label={`ویرایش ${it.label || it.value}`}
+                    className="flex-1 min-h-11 px-2.5 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-xs font-semibold">
+                    <Pencil className="w-4 h-4" /> ویرایش</button>
+                  <button type="button" onClick={() => remove(g, it)} aria-label={`حذف ${it.label || it.value}`}
+                    className="flex-1 min-h-11 px-2.5 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-xs font-semibold">
+                    <Trash2 className="w-4 h-4" /> حذف</button>
+                </span>
               </>}
             </div>)}
           </div>}

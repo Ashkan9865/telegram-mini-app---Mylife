@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Moon, Utensils, Trash2, Pencil, Plus, X } from "lucide-react";
 import { api, wasQueued } from "../lib/api";
 import { datetimeLocalValue, formatDateShort, formatDuration, formatTime, fromDatetimeLocal } from "../lib/format";
@@ -12,8 +12,22 @@ type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
 type SleepMode = "pre_sleep" | "post_sleep";
 type MealMode = "pre_meal" | "post_meal";
 
-interface DreamRow { text: string; mood: string }
-interface AwakeningRow { time: string; duration_minutes: string; note: string }
+interface DreamRow { id: string; text: string; mood: string }
+interface AwakeningRow { id: string; time: string; duration_minutes: string; note: string }
+const rowId = () => (typeof crypto !== "undefined" && "randomUUID" in crypto
+  ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+const withDreamIds = (rows: unknown): DreamRow[] =>
+  (Array.isArray(rows) ? rows : []).map((d: any) => ({
+    id: typeof d?.id === "string" && d.id ? d.id : rowId(),
+    text: d?.text ?? "", mood: d?.mood ?? "",
+  }));
+const withAwakeningIds = (rows: unknown): AwakeningRow[] =>
+  (Array.isArray(rows) ? rows : []).map((a: any) => ({
+    id: typeof a?.id === "string" && a.id ? a.id : rowId(),
+    time: a?.time ?? "",
+    duration_minutes: a?.duration_minutes == null ? "" : String(a.duration_minutes),
+    note: a?.note ?? "",
+  }));
 type SleepRecord = SleepLog & {
   dreams?: { text?: string; mood?: string }[];
   awakenings?: { time?: string; duration_minutes?: number | null; note?: string }[];
@@ -127,16 +141,18 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   const [sleepState, setSleepState] = useState<{ loading: boolean; error: string; hasMore: boolean }>({ loading: true, error: "", hasMore: false });
   const [mealState, setMealState] = useState<{ loading: boolean; error: string; hasMore: boolean }>({ loading: true, error: "", hasMore: false });
 
+  const sleepLogsRef = useRef<SleepRecord[]>([]);
+  const mealLogsRef = useRef<MealLog[]>([]);
   const loadSleep = useCallback(async (beforeId?: number) => {
     setSleepState((s) => ({ ...s, loading: true, error: "" }));
     try {
       const q = beforeId ? `/api/sleep?limit=${PAGE}&before_id=${beforeId}` : `/api/sleep?limit=${PAGE}`;
       const r = await api.get<{ ok: true; items: SleepRecord[] }>(q);
-      setSleepLogs((prev) => {
-        const merged = beforeId ? [...prev, ...r.items.filter((x) => !prev.some((p) => p.id === x.id))] : r.items;
-        setSleepState({ loading: false, error: "", hasMore: r.items.length === PAGE && merged.length > (beforeId ? prev.length : 0) });
-        return merged;
-      });
+      const prev = sleepLogsRef.current;
+      const merged = beforeId ? [...prev, ...r.items.filter((x) => !prev.some((p) => p.id === x.id))] : r.items;
+      sleepLogsRef.current = merged;
+      setSleepLogs(merged);
+      setSleepState({ loading: false, error: "", hasMore: r.items.length === PAGE && merged.length > (beforeId ? prev.length : 0) });
     } catch (err) {
       setSleepState((s) => ({ ...s, loading: false, error: err instanceof Error ? err.message : "خطا در بارگذاری خواب" }));
     }
@@ -147,16 +163,18 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     try {
       const q = beforeId ? `/api/meals?limit=${PAGE}&before_id=${beforeId}` : `/api/meals?limit=${PAGE}`;
       const r = await api.get<{ ok: true; items: MealLog[] }>(q);
-      setMealLogs((prev) => {
-        const merged = beforeId ? [...prev, ...r.items.filter((x) => !prev.some((p) => p.id === x.id))] : r.items;
-        setMealState({ loading: false, error: "", hasMore: r.items.length === PAGE && merged.length > (beforeId ? prev.length : 0) });
-        return merged;
-      });
+      const prev = mealLogsRef.current;
+      const merged = beforeId ? [...prev, ...r.items.filter((x) => !prev.some((p) => p.id === x.id))] : r.items;
+      mealLogsRef.current = merged;
+      setMealLogs(merged);
+      setMealState({ loading: false, error: "", hasMore: r.items.length === PAGE && merged.length > (beforeId ? prev.length : 0) });
     } catch (err) {
       setMealState((s) => ({ ...s, loading: false, error: err instanceof Error ? err.message : "خطا در بارگذاری غذا" }));
     }
   }, []);
 
+  useEffect(() => { sleepLogsRef.current = sleepLogs; }, [sleepLogs]);
+  useEffect(() => { mealLogsRef.current = mealLogs; }, [mealLogs]);
   useEffect(() => {
     void Promise.allSettled([loadSleep(), loadMeals()]);
   }, [loadSleep, loadMeals]);
@@ -171,7 +189,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   const postSleepDraft = useFormDraft("checkin-post-sleep",
     { postQuality, postEnergy, postStress, postMoods, dreams, awakenings, postNote, postTime },
     postQuality !== null || postEnergy !== null || postStress !== null || postMoods.length > 0 || dreams.length > 0 || awakenings.length > 0 || postNote.trim() !== "" || postTime !== "",
-    (d) => { setPostQuality(scoreOrNull(d.postQuality)); setPostEnergy(scoreOrNull(d.postEnergy)); setPostStress(scoreOrNull(d.postStress)); setPostMoods(strArr(d.postMoods)); if (Array.isArray(d.dreams)) setDreams(d.dreams as DreamRow[]); if (Array.isArray(d.awakenings)) setAwakenings(d.awakenings as AwakeningRow[]); if (typeof d.postNote === "string") setPostNote(d.postNote); if (typeof d.postTime === "string") setPostTime(d.postTime); },
+    (d) => { setPostQuality(scoreOrNull(d.postQuality)); setPostEnergy(scoreOrNull(d.postEnergy)); setPostStress(scoreOrNull(d.postStress)); setPostMoods(strArr(d.postMoods)); if (Array.isArray(d.dreams)) setDreams(withDreamIds(d.dreams)); if (Array.isArray(d.awakenings)) setAwakenings(withAwakeningIds(d.awakenings)); if (typeof d.postNote === "string") setPostNote(d.postNote); if (typeof d.postTime === "string") setPostTime(d.postTime); },
     { paused: editingSleep?.type === "post_sleep" });
 
   const preMealDraft = useFormDraft("checkin-pre-meal",
@@ -268,10 +286,10 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     } else {
       setPostQuality(s.quality_score); setPostEnergy(s.energy_level); setPostStress(s.stress_level);
       setPostMoods(s.mood_tags ?? []); setPostNote(s.note ?? ""); setPostTime(datetimeLocalValue(s.timestamp));
-      setDreams(s.dreams?.length ? s.dreams.map((d) => ({ text: d.text ?? "", mood: d.mood ?? "" }))
-        : s.dream_text || s.dream_mood ? [{ text: s.dream_text ?? "", mood: s.dream_mood ?? "" }] : []);
-      setAwakenings(s.awakenings?.length ? s.awakenings.map((a) => ({ time: a.time ?? "", duration_minutes: a.duration_minutes == null ? "" : String(a.duration_minutes), note: a.note ?? "" }))
-        : s.awakenings_note ? [{ time: "", duration_minutes: "", note: s.awakenings_note }] : []);
+      setDreams(s.dreams?.length ? withDreamIds(s.dreams)
+        : s.dream_text || s.dream_mood ? [{ id: rowId(), text: s.dream_text ?? "", mood: s.dream_mood ?? "" }] : []);
+      setAwakenings(s.awakenings?.length ? withAwakeningIds(s.awakenings)
+        : s.awakenings_note ? [{ id: rowId(), time: "", duration_minutes: "", note: s.awakenings_note }] : []);
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -359,13 +377,13 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   );
 
   const recordActions = (onEdit: () => void, onDelete: () => void) => (
-    <div className="flex shrink-0 gap-1.5">
+    <div className="flex gap-1.5">
       <button type="button" onClick={onEdit} aria-label="ویرایش رکورد"
-        className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-100 inline-flex items-center gap-1 text-xs font-semibold">
+        className="flex-1 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-100 inline-flex items-center justify-center gap-1 text-xs font-semibold">
         <Pencil className="w-4 h-4" /> ویرایش
       </button>
       <button type="button" onClick={onDelete} aria-label="حذف رکورد"
-        className="min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-200 inline-flex items-center gap-1 text-xs font-semibold">
+        className="flex-1 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-200 inline-flex items-center justify-center gap-1 text-xs font-semibold">
         <Trash2 className="w-4 h-4" /> حذف
       </button>
     </div>
@@ -376,8 +394,8 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-base font-extrabold">🌙 خواب و غذا</h2>
         <SectionSettings title="خواب و غذا" onToast={onToast}
-          groups={[{ title: "قرص‌ها", source: "app", kind: "pill" }, { title: "مکمل‌ها", source: "app", kind: "supplement" }]}
-          defaults={[{ key: "water_goal", label: "هدف لیوان آب روزانه" }, { key: "timezone", label: "منطقه زمانی", type: "timezone" }]} />
+          groups={[]}
+          defaults={[{ key: "timezone", label: "منطقه زمانی", type: "timezone" }]} />
       </div>
 
       <Segmented label="بخش" value={section} onChange={setSection}
@@ -430,7 +448,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <div className="space-y-2">
                 <div className="text-xs font-medium text-zinc-300">رویا (اختیاری)</div>
                 {dreams.map((d, i) => (
-                  <div key={i} className="glass-row rounded-2xl p-3 space-y-2">
+                  <div key={d.id} className="glass-row rounded-2xl p-3 space-y-2">
                     <Field label={`رویای ${i + 1}`}>
                       <textarea className="input-base" rows={2} placeholder="رویا چه بود؟" value={d.text}
                         onChange={(e) => setDreams(dreams.map((x, j) => (j === i ? { ...x, text: e.target.value } : x)))} />
@@ -445,7 +463,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
                     </button>
                   </div>
                 ))}
-                <button type="button" onClick={() => setDreams([...dreams, { text: "", mood: "" }])}
+                <button type="button" onClick={() => setDreams([...dreams, { id: rowId(), text: "", mood: "" }])}
                   className="w-full min-h-11 rounded-xl border border-dashed border-zinc-600 text-zinc-200 text-sm font-semibold inline-flex items-center justify-center gap-1.5">
                   <Plus className="w-4 h-4" /> افزودن رویا
                 </button>
@@ -454,7 +472,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <div className="space-y-2">
                 <div className="text-xs font-medium text-zinc-300">بیداری وسط خواب (اختیاری)</div>
                 {awakenings.map((a, i) => (
-                  <div key={i} className="glass-row rounded-2xl p-3 space-y-2">
+                  <div key={a.id} className="glass-row rounded-2xl p-3 space-y-2">
                     <div className="grid grid-cols-2 gap-2">
                       <Field label="ساعت تقریبی">
                         <input type="time" dir="ltr" className="input-base" value={a.time} aria-label="ساعت تقریبی بیداری"
@@ -475,7 +493,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
                     </button>
                   </div>
                 ))}
-                <button type="button" onClick={() => setAwakenings([...awakenings, { time: "", duration_minutes: "", note: "" }])}
+                <button type="button" onClick={() => setAwakenings([...awakenings, { id: rowId(), time: "", duration_minutes: "", note: "" }])}
                   className="w-full min-h-11 rounded-xl border border-dashed border-zinc-600 text-zinc-200 text-sm font-semibold inline-flex items-center justify-center gap-1.5">
                   <Plus className="w-4 h-4" /> افزودن بیداری
                 </button>
@@ -496,7 +514,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               : sleepState.error && sleepLogs.length === 0 ? <ErrorCard message={sleepState.error} onRetry={() => loadSleep()} />
               : sleepLogs.length === 0 ? <EmptyState title="هنوز لاگ خوابی نیست" hint="اولین چک‌این قبل خواب یا بیداری را همین بالا ثبت کن." />
               : sleepLogs.map((s) => (
-                <div key={s.id} className="card p-3.5 flex items-start justify-between gap-2">
+                <div key={s.id} className="card p-3.5 space-y-2">
                   <div className="min-w-0">
                     <div className="font-semibold text-sm flex flex-wrap items-center gap-2">
                       <span className={s.type === "pre_sleep" ? "text-indigo-300" : "text-sky-300"}>
@@ -586,7 +604,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               : mealState.error && mealLogs.length === 0 ? <ErrorCard message={mealState.error} onRetry={() => loadMeals()} />
               : mealLogs.length === 0 ? <EmptyState title="هنوز لاگ غذایی نیست" hint="اولین چک‌این قبل یا بعد غذا را همین بالا ثبت کن." />
               : mealLogs.map((m) => (
-                <div key={m.id} className="card p-3.5 flex items-start justify-between gap-2">
+                <div key={m.id} className="card p-3.5 space-y-2">
                   <div className="min-w-0">
                     <div className="font-semibold text-sm flex flex-wrap items-center gap-2">
                       <span className={m.type === "pre_meal" ? "text-amber-300" : "text-emerald-300"}>

@@ -5,7 +5,7 @@ import { datetimeLocalValue, formatDateFull, formatDateShort, formatMoney, forma
 import { haptic } from "../lib/telegram";
 import { useFormDraft } from "../lib/draft";
 import type { FinanceLog } from "../types";
-import { SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
+import { DraftIndicator, LiveClock, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
@@ -15,6 +15,7 @@ interface FinanceTotal {
   kind: "expense" | "income" | "saving";
   total: number;
 }
+interface FinanceCategoryTotal extends FinanceTotal { category: string }
 
 const PAGE = 30;
 const KIND_LABEL: Record<FinanceLog["kind"], string> = {
@@ -29,6 +30,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
   const [range, setRange] = useState<"today" | "week" | "month" | "all">("month");
   const [items, setItems] = useState<FinanceLog[]>([]);
   const [totals, setTotals] = useState<FinanceTotal[]>([]);
+  const [categories, setCategories] = useState<FinanceCategoryTotal[]>([]);
   const [lists, setLists] = useState<Record<string, { id: number; value: string; label?: string }[]>>({});
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
@@ -47,12 +49,6 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
   const [note, setNote] = useState("");
   const [whenLocal, setWhenLocal] = useState(""); // datetime-local; empty = auto now
   const [showPastTime, setShowPastTime] = useState(false);
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const t = window.setInterval(() => setNow(new Date()), 30_000);
-    return () => window.clearInterval(t);
-  }, []);
 
   // Draft of the new-transaction form; frozen while editing so edit values
   // never overwrite a half-filled new entry.
@@ -79,12 +75,13 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
   const load = useCallback(async () => {
     // allSettled: a lists failure must not blank transactions/totals.
     const [res, li] = await Promise.allSettled([
-      api.get<{ ok: true; items: FinanceLog[]; totals: FinanceTotal[] }>(`/api/finance?range=${range}&limit=${PAGE}`),
+      api.get<{ ok: true; items: FinanceLog[]; totals: FinanceTotal[]; categories?: FinanceCategoryTotal[] }>(`/api/finance?range=${range}&limit=${PAGE}`),
       api.getCached<{ ok: true; lists: Record<string, { id: number; value: string; label?: string }[]> }>("/api/lists"),
     ]);
     if (res.status === "fulfilled") {
       setItems(Array.isArray(res.value.items) ? res.value.items : []);
       setTotals(Array.isArray(res.value.totals) ? res.value.totals : []);
+      setCategories(Array.isArray(res.value.categories) ? res.value.categories : []);
       setHasMore((res.value.items?.length ?? 0) >= PAGE);
       setLoadErr("");
     } else {
@@ -223,7 +220,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between"><h2 className="text-base font-extrabold">💰 مالی</h2>
-      <SectionSettings title="مالی" onToast={onToast} groups={[{title:"دسته‌های خرج",source:"app",kind:"finance_expense"},{title:"دسته‌های درآمد",source:"app",kind:"finance_income"},{title:"دسته‌های پس‌انداز",source:"app",kind:"finance_saving"}]} defaults={[]}  /></div>
+      <SectionSettings title="مالی" onToast={onToast} onChanged={() => { void load(); }} groups={[{title:"دسته‌های خرج",source:"app",kind:"finance_expense"},{title:"دسته‌های درآمد",source:"app",kind:"finance_income"},{title:"دسته‌های پس‌انداز",source:"app",kind:"finance_saving"}]} defaults={[]}  /></div>
     <div className="space-y-4">
       {/* Range filter */}
       <div className="grid grid-cols-4 gap-1 card p-1" role="group" aria-label="بازه زمانی">
@@ -282,6 +279,27 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
         );
       })}
 
+      {/* Category summary, grouped per currency (never mixing IRT with USD cents) */}
+      {(["IRT", "USD", "USDT"] as const).map((cur) => {
+        const rows = categories.filter((c) => c.currency === cur && c.total !== 0)
+          .sort((a, b) => Math.abs(b.total) - Math.abs(a.total)).slice(0, 8);
+        if (rows.length === 0) return null;
+        return (
+          <div key={cur} className="card p-3.5 space-y-2">
+            <SectionTitle>خلاصه دسته‌ها — {cur === "IRT" ? "تومان" : cur}</SectionTitle>
+            {rows.map((c) => (
+              <div key={`${c.kind}-${c.category}`} className="flex items-center justify-between gap-2 text-xs">
+                <span className="min-w-0 break-words">{c.category}
+                  <span className="text-zinc-400"> • {KIND_LABEL[c.kind]}</span></span>
+                <span dir="ltr" className={`shrink-0 font-bold tabular-nums ${c.kind === "income" ? "text-emerald-400" : c.kind === "expense" ? "text-rose-400" : "text-sky-400"}`}>
+                  {formatMoney(c.total, cur)}
+                </span>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+
       {/* Add / edit transaction form */}
       <form ref={formRef} onSubmit={submit} className="card p-4 space-y-3 scroll-mt-4">
         <SectionTitle
@@ -302,7 +320,9 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
               {whenIsoPreview ? (
                 <>زمان تراکنش: <b>{formatDateFull(whenIsoPreview)}</b> • ساعت <b className="tabular-nums">{formatTime(whenIsoPreview)}</b> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
               ) : (
-                <>ثبت خودکار: <b>{formatDateFull(now.toISOString())}</b> • ساعت <b className="tabular-nums">{formatTime(now.toISOString())}</b> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
+                <>ثبت خودکار: <LiveClock intervalMs={30_000}>{(now) => (
+                  <><b>{formatDateFull(now.toISOString())}</b> • ساعت <b className="tabular-nums">{formatTime(now.toISOString())}</b></>
+                )}</LiveClock> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
               )}
             </span>
           </div>
@@ -387,8 +407,9 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
           </label>
         </div>
 
+        {!editing && <DraftIndicator dirty={clearDraft.dirty} restored={clearDraft.restored} />}
         <SubmitButton type="submit" variant="success" loading={saving}>
-          {editing ? "ذخیره ویرایش تراکنش" : "ثبت تراکنش"}
+          {editing ? `ذخیره ویرایش ${KIND_LABEL[kind]}` : `ثبت ${KIND_LABEL[kind]}`}
         </SubmitButton>
       </form>
 
@@ -405,38 +426,37 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
           <>
             {items.map((item) => (
               <div key={item.id}
-                className={`card p-3 flex items-center justify-between gap-2 text-xs ${highlightId === item.id ? "ring-2 ring-emerald-500/60" : ""}`}>
-                <div className="min-w-0">
-                  <div className="font-semibold text-zinc-200 flex items-center gap-2 flex-wrap">
-                    <span>{item.category}</span>
-                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{KIND_LABEL[item.kind]}</span>
+                className={`card p-3 space-y-2 text-xs ${highlightId === item.id ? "ring-2 ring-emerald-500/60" : ""}`}>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-zinc-200 flex items-center gap-2 flex-wrap">
+                      <span className="break-words">{item.category}</span>
+                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{KIND_LABEL[item.kind]}</span>
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
+                      {dtLabel(item.timestamp)}
+                      {item.payment_method ? ` • ${item.payment_method}` : ""}
+                    </div>
+                    {item.note && <div className="text-[11px] text-zinc-400 mt-0.5 break-words">{item.note}</div>}
                   </div>
-                  <div className="text-[11px] text-zinc-500 mt-0.5 tabular-nums">
-                    {dtLabel(item.timestamp)}
-                    {item.payment_method ? ` • ${item.payment_method}` : ""}
-                  </div>
-                  {item.note && <div className="text-[11px] text-zinc-500 mt-0.5">{item.note}</div>}
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
                   <span
                     dir="ltr"
-                    className={`font-bold tabular-nums ${
-                      item.kind === "income"
-                        ? "text-emerald-400"
-                        : item.kind === "expense"
-                          ? "text-rose-400"
-                          : "text-sky-400"
+                    className={`shrink-0 font-bold tabular-nums ${
+                      item.kind === "income" ? "text-emerald-400"
+                        : item.kind === "expense" ? "text-rose-400" : "text-sky-400"
                     }`}
                   >
                     {item.kind === "expense" ? "-" : "+"}
                     {formatMoney(item.amount, item.currency)}
                   </span>
+                </div>
+                <div className="flex gap-1.5">
                   <button type="button" onClick={() => startEdit(item)} aria-label={`ویرایش تراکنش ${item.category}`}
-                    className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                    className="flex-1 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
                     <Pencil className="w-4 h-4" /> ویرایش
                   </button>
                   <button type="button" onClick={() => remove(item)} aria-label={`حذف تراکنش ${item.category}`}
-                    className="min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                    className="flex-1 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
                     <Trash2 className="w-4 h-4" /> حذف
                   </button>
                 </div>

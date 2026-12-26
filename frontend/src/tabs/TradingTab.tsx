@@ -5,7 +5,7 @@ import { datetimeLocalValue, formatDateFull, formatDateShort, formatDuration, fo
 import { haptic, setBackButtonHandler } from "../lib/telegram";
 import { loadDraft, useFormDraft } from "../lib/draft";
 import type { Trade, TradingVariable } from "../types";
-import { BottomSheet, ChipMultiSelect, ScorePicker, SectionTitle, SubmitButton } from "../components/ui";
+import { BottomSheet, ChipMultiSelect, LiveClock, ScorePicker, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
 import { PositionCalculator } from "../components/PositionCalculator";
 
@@ -36,6 +36,18 @@ interface TradingStatsResponse {
   };
 }
 
+interface TransferEntry {
+  id: number;
+  direction: string;
+  amount_usdt: number;
+  note?: string;
+  timestamp?: string;
+  local_date?: string;
+}
+const TRANSFER_LABEL: Record<string, string> = {
+  deposit: "واریز", withdrawal: "برداشت", margin_in: "افزایش مارجین", margin_out: "کاهش مارجین",
+};
+
 interface JournalEntry {
   id: number;
   kind: string;
@@ -55,6 +67,65 @@ const MARKET_TYPES = [
   { value: "stock", label: "سهام" },
   { value: "other", label: "سایر" },
 ] as const;
+
+const ORDER_TYPES = [
+  { value: "Limit", label: "Limit (لیمیت)" },
+  { value: "Market", label: "Market (مارکت)" },
+  { value: "Stop", label: "Stop (استاپ)" },
+] as const;
+
+const EXIT_TYPES = [
+  { value: "TP", label: "TP (حد سود)" },
+  { value: "SL", label: "SL (حد ضرر)" },
+  { value: "BE", label: "BE (سربه‌سر)" },
+  { value: "MANUAL", label: "MANUAL (بستن دستی)" },
+  { value: "LIQ", label: "LIQ (لیکویید)" },
+] as const;
+
+/** Position-form fields whose order is user-configurable (defaults.trading_field_order). */
+export type TradingFieldKey = "market" | "symbol" | "exchange" | "strategy" | "order_type" | "timeframe";
+const TRADING_FIELD_ORDER_DEFAULT: TradingFieldKey[] = [
+  "market", "symbol", "exchange", "strategy", "order_type", "timeframe",
+];
+function normalizeTradingFieldOrder(raw: unknown): TradingFieldKey[] {
+  const known = new Set<string>(TRADING_FIELD_ORDER_DEFAULT);
+  const picked: TradingFieldKey[] = [];
+  if (Array.isArray(raw)) {
+    for (const k of raw) {
+      if (typeof k === "string" && known.has(k) && !picked.includes(k as TradingFieldKey))
+        picked.push(k as TradingFieldKey);
+    }
+  }
+  for (const k of TRADING_FIELD_ORDER_DEFAULT) if (!picked.includes(k)) picked.push(k);
+  return picked;
+}
+
+const normSuggestion = (t: string) =>
+  t.trim().toLowerCase().replace(/\u064a/g, "\u06cc").replace(/\u0643/g, "\u06a9").replace(/[\u200c\s]+/g, " ");
+
+/**
+ * SuggestionInputs hold the stored value (e.g. "crypto", "calm") while the
+ * chips show Persian labels; typing filters by label too. On submit, an
+ * exactly-typed label resolves back to its stored value, a custom typed
+ * value is kept as-is, and fixed sets fall back when invalid.
+ */
+function resolveSuggestionValue(
+  input: string,
+  options: readonly { value: string; label?: string }[],
+  fallback?: string
+): string {
+  const q = normSuggestion(input);
+  const hit = options.find((o) => normSuggestion(o.value) === q || normSuggestion(o.label || o.value) === q);
+  if (hit) return hit.value;
+  return fallback !== undefined ? fallback : input.trim();
+}
+const resolveMarketType = (input: string): Trade["market_type"] =>
+  resolveSuggestionValue(input, MARKET_TYPES, "crypto") as Trade["market_type"];
+const resolveOrderType = (input: string): Trade["order_type"] =>
+  resolveSuggestionValue(input, ORDER_TYPES, "Limit") as Trade["order_type"];
+const resolveExitType = (input: string): TradeExitType =>
+  resolveSuggestionValue(input, EXIT_TYPES, "TP") as TradeExitType;
+type TradeExitType = "TP" | "SL" | "BE" | "MANUAL" | "LIQ";
 
 const JOURNAL_KINDS: [string, string][] = [
   ["analysis", "تحلیل"], ["scenario", "سناریو"], ["no_position", "روز بدون پوزیشن"],
@@ -84,6 +155,14 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [confirmDeleteExitId, setConfirmDeleteExitId] = useState<number | null>(null);
+  // Journal filters (backend: status=open|closed, market_type, symbol exact)
+  const [filterStatus, setFilterStatus] = useState<"" | "open" | "closed">("");
+  const [filterMarket, setFilterMarket] = useState("");
+  const [filterSymbol, setFilterSymbol] = useState("");
+  const [appliedFilter, setAppliedFilter] = useState({ status: "", market: "", symbol: "" });
+  const [transfers, setTransfers] = useState<TransferEntry[]>([]);
+  const [calcDefaults, setCalcDefaults] = useState({ leverage: 10, rr: 2 });
   const journalScrollRef = useRef(0);
   const defaultsAppliedRef = useRef(false);
 
@@ -94,13 +173,12 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [showOptional, setShowOptional] = useState(false);
   const [showPastTime, setShowPastTime] = useState(false);
   const [entryLocal, setEntryLocal] = useState(""); // datetime-local, empty = auto now
-  const [now, setNow] = useState(() => new Date());
-  const [marketType, setMarketType] = useState<Trade["market_type"]>("crypto");
+  const [marketType, setMarketType] = useState("crypto");
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [exchange, setExchange] = useState("Toobit");
   const [strategy, setStrategy] = useState("pullback");
   const [side, setSide] = useState<"LONG" | "SHORT">("LONG");
-  const [orderType, setOrderType] = useState<"Market" | "Limit" | "Stop">("Limit");
+  const [orderType, setOrderType] = useState("Limit");
   const [timeframe, setTimeframe] = useState("1h");
   const [entryPrice, setEntryPrice] = useState("");
   const [marginUsdt, setMarginUsdt] = useState("");
@@ -133,7 +211,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [exitTrade, setExitTrade] = useState<Trade | null>(null);
   const [exitPrice, setExitPrice] = useState("");
   const [exitPct, setExitPct] = useState("100");
-  const [exitType, setExitType] = useState<"TP" | "SL" | "BE" | "MANUAL" | "LIQ">("TP");
+  const [exitType, setExitType] = useState("TP");
   const [exitTracking, setExitTracking] = useState("hit_tp");
   const [exitFeeRate, setExitFeeRate] = useState("0.05");
   const [exitNote, setExitNote] = useState("");
@@ -158,6 +236,24 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
   const [checkinTrade, setCheckinTrade] = useState<Trade | null>(null);
   const [checkinPhase, setCheckinPhase] = useState<"in_trade" | "post_trade">("post_trade");
+  // Extra check-in sheet has its OWN state — never shared with the exit
+  // sheet's post-* fields, so opening one cannot leak into the other.
+  const [extraEmotion, setExtraEmotion] = useState("");
+  const [extraEmotionTags, setExtraEmotionTags] = useState<string[]>([]);
+  const [extraEnergy, setExtraEnergy] = useState<number | null>(null);
+  const [extraStress, setExtraStress] = useState<number | null>(null);
+  const [extraConfidence, setExtraConfidence] = useState<number | null>(null);
+  const [extraRuleAdherence, setExtraRuleAdherence] = useState<number | null>(null);
+  const [extraMistakes, setExtraMistakes] = useState<string[]>([]);
+  const [extraFollowedChecklist, setExtraFollowedChecklist] = useState<boolean | null>(null);
+  const [extraFollowedPlan, setExtraFollowedPlan] = useState<boolean | null>(null);
+  const [extraLesson, setExtraLesson] = useState("");
+  const [extraSelfTalk, setExtraSelfTalk] = useState("");
+  const extraTouched =
+    extraEmotion !== "" || extraEmotionTags.length > 0 || extraEnergy !== null || extraStress !== null ||
+    extraConfidence !== null || extraRuleAdherence !== null || extraMistakes.length > 0 ||
+    extraFollowedChecklist !== null || extraFollowedPlan !== null ||
+    extraLesson.trim() !== "" || extraSelfTalk.trim() !== "";
 
   const [transferOpen, setTransferOpen] = useState(false);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
@@ -166,6 +262,10 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [jKind, setJKind] = useState("analysis");
   const [jTitle, setJTitle] = useState("");
   const [jBody, setJBody] = useState("");
+  const [jSymbol, setJSymbol] = useState("");
+  const [jTimeframe, setJTimeframe] = useState("");
+  const [editingJournal, setEditingJournal] = useState<JournalEntry | null>(null);
+  const [tradingFieldOrder, setTradingFieldOrder] = useState<TradingFieldKey[]>(TRADING_FIELD_ORDER_DEFAULT);
   const [trDirection, setTrDirection] = useState<"deposit" | "withdrawal" | "margin_in" | "margin_out">("deposit");
   const [trAmount, setTrAmount] = useState("");
   const [trNote, setTrNote] = useState("");
@@ -191,10 +291,10 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     const score = (k: string, set: (v: number | null) => void) => {
       if (typeof d[k] === "number" || d[k] === null) set(d[k] as number | null);
     };
-    str("marketType", (v) => setMarketType(v as Trade["market_type"]));
+    str("marketType", setMarketType);
     str("symbol", setSymbol); str("exchange", setExchange); str("strategy", setStrategy);
     str("side", (v) => setSide(v as "LONG" | "SHORT"));
-    str("orderType", (v) => setOrderType(v as "Market" | "Limit" | "Stop"));
+    str("orderType", setOrderType);
     str("timeframe", setTimeframe); str("entryPrice", setEntryPrice);
     str("marginUsdt", setMarginUsdt); str("leverage", setLeverage); str("feeRate", setFeeRate);
     str("slPrice", setSlPrice); str("tpPrice", setTpPrice); str("tag", setTag);
@@ -233,7 +333,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
         if (typeof rec[k] === "number" || rec[k] === null) set(rec[k] as number | null);
       };
       str("exitPrice", setExitPrice); str("exitPct", setExitPct);
-      str("exitType", (v) => setExitType(v as "TP" | "SL" | "BE" | "MANUAL" | "LIQ"));
+      str("exitType", setExitType);
       str("exitTracking", setExitTracking); str("exitFeeRate", setExitFeeRate); str("exitNote", setExitNote);
       str("exitLocal", setExitLocal); if (rec.exitLocal) setShowExitPastTime(true);
       str("postEmotion", setPostEmotion);
@@ -251,13 +351,16 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
   const clearJournalDraft = useFormDraft(
     "trading-journal",
-    { jKind, jTitle, jBody },
-    jTitle.trim() !== "" || jBody.trim() !== "",
+    { jKind, jTitle, jBody, jSymbol, jTimeframe },
+    jTitle.trim() !== "" || jBody.trim() !== "" || jSymbol.trim() !== "" || jTimeframe.trim() !== "",
     (d) => {
       if (typeof d.jKind === "string") setJKind(d.jKind);
       if (typeof d.jTitle === "string") setJTitle(d.jTitle);
       if (typeof d.jBody === "string") setJBody(d.jBody);
-    }
+      if (typeof d.jSymbol === "string") setJSymbol(d.jSymbol);
+      if (typeof d.jTimeframe === "string") setJTimeframe(d.jTimeframe);
+    },
+    { paused: editingJournal !== null }
   );
 
   const clearTransferDraft = useFormDraft(
@@ -270,14 +373,6 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       if (typeof d.trNote === "string") setTrNote(d.trNote);
     }
   );
-
-  // Live clock for the auto-timestamp line on the position form.
-  useEffect(() => {
-    if (subView !== "new") return;
-    setNow(new Date());
-    const t = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(t);
-  }, [subView]);
 
   // Native BackButton closes an open modal / sub-view before leaving the tab.
   useEffect(() => {
@@ -296,15 +391,26 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     setJournalHasMore((j.items?.length ?? 0) >= JOURNAL_PAGE);
   }, []);
 
+  const tradesQuery = useCallback((beforeId?: number) => {
+    const q = new URLSearchParams({ limit: String(TRADES_PAGE) });
+    if (appliedFilter.status) q.set("status", appliedFilter.status);
+    if (appliedFilter.market) q.set("market_type", appliedFilter.market);
+    if (appliedFilter.symbol) q.set("symbol", appliedFilter.symbol);
+    if (beforeId) q.set("before_id", String(beforeId));
+    return `/api/trading/trades?${q.toString()}`;
+  }, [appliedFilter]);
+
   const load = useCallback(async () => {
     // allSettled: one failing endpoint must not blank the whole tab.
-    const [s, t, v, j, de] = await Promise.allSettled([
+    const [s, t, v, j, de, tr] = await Promise.allSettled([
       api.get<TradingStatsResponse>("/api/trading/stats"),
-      api.get<{ ok: true; items: Trade[] }>(`/api/trading/trades?limit=${TRADES_PAGE}`),
+      api.get<{ ok: true; items: Trade[] }>(tradesQuery()),
       api.getCached<{ ok: true; variables: Record<string, TradingVariable[]> }>("/api/trading/variables"),
       loadJournal(),
       api.getCached<{ ok: true; defaults?: Record<string, unknown> }>("/api/settings/defaults"),
+      api.get<{ ok: true; items: TransferEntry[] }>("/api/trading/transfers?limit=20"),
     ]);
+    if (tr.status === "fulfilled") setTransfers(Array.isArray(tr.value.items) ? tr.value.items : []);
     const errs: Record<string, string> = {};
     const msg = (r: PromiseRejectedResult, fallback: string) =>
       r.reason instanceof Error ? r.reason.message : fallback;
@@ -319,12 +425,19 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     if (v.status === "fulfilled") setVars(v.value.variables ?? {});
     else errs.vars = msg(v, "خطا در بارگذاری لیست‌های ترید");
     if (j.status === "rejected") errs.journal = msg(j, "خطا در بارگذاری دفترچه");
-    if (de.status === "fulfilled" && !defaultsAppliedRef.current && de.value.defaults?.default_leverage)
-      setLeverage(String(de.value.defaults.default_leverage));
+    if (de.status === "fulfilled") {
+      setTradingFieldOrder(normalizeTradingFieldOrder(de.value.defaults?.trading_field_order));
+      if (!defaultsAppliedRef.current && de.value.defaults?.default_leverage)
+        setLeverage(String(de.value.defaults.default_leverage));
+      setCalcDefaults({
+        leverage: Number(de.value.defaults?.default_leverage) || 10,
+        rr: Number(de.value.defaults?.default_rr) || 2,
+      });
+    }
     defaultsAppliedRef.current = true;
     setLoadErrs(errs);
     setLoading(false);
-  }, [loadJournal]);
+  }, [loadJournal, tradesQuery]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -333,9 +446,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     if (!last || loadingMore) return;
     setLoadingMore(true);
     try {
-      const r = await api.get<{ ok: true; items: Trade[] }>(
-        `/api/trading/trades?limit=${TRADES_PAGE}&before_id=${last.id}`
-      );
+      const r = await api.get<{ ok: true; items: Trade[] }>(tradesQuery(last.id));
       const fresh = (r.items ?? []).filter((x) => !trades.some((y) => y.id === x.id));
       setTrades((prev) => [...prev, ...fresh]);
       setHasMoreTrades(fresh.length >= TRADES_PAGE);
@@ -415,14 +526,26 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     goJournal(true);
   }
 
-  const mentalOptions = (vars.mental_state ?? []).map((m) => ({ value: m.value, label: m.label || m.value }));
-  const mistakeOptions = (vars.mistake ?? []).map((m) => ({ value: m.value, label: m.label || m.value }));
+  const varOptions = (kind: string) =>
+    (vars[kind] ?? []).map((m) => ({ value: m.value, label: m.label || m.value }));
+  const mentalOptions = varOptions("mental_state");
+  const mistakeOptions = varOptions("mistake");
+  const symbolOptions = varOptions("symbol");
+  const exchangeOptions = varOptions("exchange");
+  const strategyOptions = varOptions("strategy");
+  const timeframeOptions = varOptions("timeframe");
+  const trackingOptions = varOptions("tracking");
   const checkItems = vars.check_item ?? [];
-  const symbolOptions = vars.symbol ?? [];
 
   function validatePosition(): boolean {
     if (!symbol.trim() || !Number(entryPrice) || !Number(marginUsdt)) {
       onToast("نماد، قیمت ورود و مارجین الزامی است", true);
+      return false;
+    }
+    // Free typing stays in the field, but the server only stores
+    // Market/Limit/Stop — say so instead of silently converting to Limit.
+    if (!ORDER_TYPES.some((o) => normSuggestion(o.value) === normSuggestion(orderType) || normSuggestion(o.label) === normSuggestion(orderType))) {
+      onToast(`نوع سفارش «${orderType}» قابل ذخیره نیست؛ یکی از Limit / Market / Stop را انتخاب کن (متنت سر جایش ماند)`, true);
       return false;
     }
     if (entryLocal) {
@@ -441,13 +564,13 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     if (!validatePosition()) return;
     const entryIso = entryLocal ? fromDatetimeLocal(entryLocal) ?? undefined : undefined;
     const base = {
-      market_type: marketType,
+      market_type: resolveMarketType(marketType),
       symbol: symbol.trim().toUpperCase(),
-      exchange,
-      strategy,
+      exchange: resolveSuggestionValue(exchange, exchangeOptions),
+      strategy: resolveSuggestionValue(strategy, strategyOptions),
       side,
-      order_type: orderType,
-      timeframe,
+      order_type: resolveOrderType(orderType),
+      timeframe: resolveSuggestionValue(timeframe, timeframeOptions),
       entry_price: Number(entryPrice),
       margin_usdt: Number(marginUsdt),
       leverage: Number(leverage) || 1,
@@ -486,7 +609,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           ...(preTouched
             ? {
                 pre_checkin: {
-                  primary_emotion: prePrimaryEmotion,
+                  primary_emotion: resolveSuggestionValue(prePrimaryEmotion, mentalOptions),
                   emotion_tags: preEmotionTags,
                   energy_level: preEnergy,
                   stress_level: preStress,
@@ -518,7 +641,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
   function postCheckinBody() {
     return {
-      primary_emotion: postEmotion,
+      primary_emotion: resolveSuggestionValue(postEmotion, mentalOptions),
       emotion_tags: postEmotionTags,
       energy_level: postEnergy,
       stress_level: postStress,
@@ -550,9 +673,9 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       await api.post(`/api/trading/trades/${exitTrade.id}/exits`, {
         exit_price: Number(exitPrice),
         pct_of_margin_closed: Math.min(100, Math.max(1, Number(exitPct) || 100)),
-        exit_type: exitType,
+        exit_type: resolveExitType(exitType),
         exit_fee_rate_pct: Number(exitFeeRate) || 0,
-        tracking: exitTracking,
+        tracking: resolveSuggestionValue(exitTracking, trackingOptions),
         note: exitNote.trim(),
         ...(exitIso ? { exit_at: exitIso } : {}),
         ...(postTouched ? { post_checkin: postCheckinBody() } : {}),
@@ -573,19 +696,35 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     }
   }
 
+  function resetExtra() {
+    setExtraEmotion(""); setExtraEmotionTags([]); setExtraEnergy(null); setExtraStress(null);
+    setExtraConfidence(null); setExtraRuleAdherence(null); setExtraMistakes([]);
+    setExtraFollowedChecklist(null); setExtraFollowedPlan(null); setExtraLesson(""); setExtraSelfTalk("");
+  }
+
   async function submitExtraCheckin() {
     if (!checkinTrade) return;
-    if (!postTouched) { onToast("اول دست‌کم یک مورد از چک‌این را انتخاب کن", true); return; }
+    if (!extraTouched) { onToast("اول دست‌کم یک مورد از چک‌این را انتخاب کن", true); return; }
     setSaving(true);
     try {
       await api.post(`/api/trading/trades/${checkinTrade.id}/checkins`, {
         phase: checkinPhase,
-        ...postCheckinBody(),
+        primary_emotion: resolveSuggestionValue(extraEmotion, mentalOptions),
+        emotion_tags: extraEmotionTags,
+        energy_level: extraEnergy,
+        stress_level: extraStress,
+        confidence_level: extraConfidence,
+        rule_adherence: extraRuleAdherence,
+        followed_checklist: extraFollowedChecklist,
+        followed_plan: extraFollowedPlan,
+        mistake_tags: extraMistakes,
+        lesson_learned: extraLesson.trim(),
+        self_talk: extraSelfTalk.trim(),
       });
       haptic("success");
       onToast("چک‌این احساسی ثبت شد");
       setCheckinTrade(null);
-      resetPost();
+      resetExtra();
       await load();
     } catch (err) {
       haptic("error");
@@ -593,6 +732,20 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     } finally {
       setSaving(false);
     }
+  }
+
+  async function deleteExit(exitId: number) {
+    setConfirmDeleteExitId(null);
+    setSaving(true);
+    try {
+      await api.del(`/api/trading/exits/${exitId}`);
+      haptic("success");
+      onToast("خروج حذف شد و مجموع پوزیشن دوباره حساب شد");
+      await load();
+    } catch (err) {
+      haptic("error");
+      onToast(err instanceof Error ? err.message : "خطا در حذف خروج", true);
+    } finally { setSaving(false); }
   }
 
   async function submitTransfer() {
@@ -622,16 +775,34 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     if (!jTitle.trim() && !jBody.trim()) { onToast("عنوان یا متن دفترچه را بنویس", true); return; }
     setSaving(true);
     try {
-      await api.post("/api/trading/journal", { kind: jKind, title: jTitle.trim(), body: jBody.trim(), symbol, timeframe });
+      const payload = {
+        kind: jKind, title: jTitle.trim(), body: jBody.trim(),
+        symbol: (jSymbol.trim() || symbol).trim().toUpperCase(),
+        timeframe: resolveSuggestionValue(jTimeframe.trim() || timeframe, timeframeOptions),
+      };
+      if (editingJournal) {
+        await api.patch(`/api/trading/journal/${editingJournal.id}`, payload);
+        setEditingJournal(null);
+        onToast("دفترچه ویرایش شد");
+      } else {
+        await api.post("/api/trading/journal", payload);
+        clearJournalDraft();
+        onToast("در دفترچه ثبت شد");
+      }
       haptic("success");
-      clearJournalDraft();
-      setJTitle(""); setJBody("");
-      onToast("در دفترچه ثبت شد");
+      setJTitle(""); setJBody(""); setJSymbol(""); setJTimeframe("");
       await loadJournal();
     } catch (err) {
       haptic("error");
       onToast(err instanceof Error ? err.message : "خطا در ثبت دفترچه", true);
     } finally { setSaving(false); }
+  }
+
+  function startEditJournal(entry: JournalEntry) {
+    setEditingJournal(entry);
+    setJKind(entry.kind); setJTitle(entry.title ?? ""); setJBody(entry.body ?? "");
+    setJSymbol(entry.symbol ?? ""); setJTimeframe(entry.timeframe ?? "");
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   async function handleExport(mode: "personal" | "external") {
@@ -727,7 +898,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
         aria-expanded={showChecklist}>
         <span className="inline-flex items-center gap-1.5">
           <CheckSquare className="w-4 h-4 text-sky-400" /> چک‌لیست قبل از ورود
-          <span className="text-[11px] text-zinc-500">
+          <span className="text-[11px] text-zinc-400">
             ({checkItems.filter((i) => checklist[i.value]).length}/{checkItems.length})
           </span>
         </span>
@@ -735,7 +906,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       </button>
       {showChecklist && (
         checkItems.length === 0 ? (
-          <p className="text-xs text-zinc-500">چک‌لیستی تعریف نشده؛ از «تنظیمات این بخش» اضافه کن.</p>
+          <p className="text-xs text-zinc-400">چک‌لیستی تعریف نشده؛ از «تنظیمات این بخش» اضافه کن.</p>
         ) : (
           <div className="flex flex-wrap gap-1.5">
             {checkItems.map((item) => {
@@ -760,10 +931,52 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     </div>
   );
 
+  const suggestionField = (label: string, node: React.ReactNode) => (
+    <div className="space-y-1">
+      <div className="text-[11px] text-zinc-400">{label}</div>
+      {node}
+    </div>
+  );
+  // The 6 configurable fields, rendered below in tradingFieldOrder.
+  const tradingFields: Record<TradingFieldKey, React.ReactNode> = {
+    market: suggestionField("بازار", (
+      <SuggestionInput ariaLabel="بازار" placeholder="crypto / کریپتو، فارکس..."
+        value={marketType} onChange={setMarketType}
+        suggestions={MARKET_TYPES.map((m) => ({ value: m.value, label: m.label }))} />
+    )),
+    symbol: suggestionField("نماد", (
+      <SuggestionInput ariaLabel="نماد" placeholder="BTCUSDT / XAGUSD / HG"
+        value={symbol} onChange={setSymbol} suggestions={symbolOptions} />
+    )),
+    exchange: suggestionField("صرافی", (
+      <SuggestionInput ariaLabel="صرافی" placeholder="Toobit..."
+        value={exchange} onChange={setExchange} suggestions={exchangeOptions} />
+    )),
+    strategy: suggestionField("استراتژی", (
+      <SuggestionInput ariaLabel="استراتژی" placeholder="pullback..."
+        value={strategy} onChange={setStrategy} suggestions={strategyOptions} />
+    )),
+    order_type: suggestionField("نوع سفارش", (
+      <SuggestionInput ariaLabel="نوع سفارش" placeholder="Limit / Market / Stop"
+        value={orderType} onChange={setOrderType}
+        suggestions={ORDER_TYPES.map((o) => ({ value: o.value, label: o.label }))} />
+    )),
+    timeframe: suggestionField("تایم‌فریم", (
+      <SuggestionInput ariaLabel="تایم‌فریم" placeholder="1h / 15m / 4h"
+        value={timeframe} onChange={setTimeframe} suggestions={timeframeOptions} />
+    )),
+  };
+  // Journal title suggestions: previous titles + a kind/symbol template
+  // (e.g. «سناریو BTCUSDT»), deduplicated.
+  const journalTitleSuggestions = Array.from(new Set([
+    ...(jSymbol.trim() ? [`${journalKindLabel(jKind)} ${jSymbol.trim().toUpperCase()}`] : []),
+    ...journal.map((x) => x.title.trim()).filter(Boolean),
+  ])).map((t) => ({ value: t, label: t }));
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between"><h2 className="text-base font-extrabold">📈 ترید</h2>
-      <SectionSettings title="ترید" onToast={onToast} groups={[{title:"کوین‌ها و نمادها",source:"trade",kind:"symbol",hint:"مثل BTCUSDT"},{title:"صرافی‌ها",source:"trade",kind:"exchange"},{title:"تایم‌فریم‌ها",source:"trade",kind:"timeframe",hint:"مثل 15m یا 4h"},{title:"استراتژی‌ها",source:"trade",kind:"strategy"},{title:"حالت‌های ذهنی",source:"trade",kind:"mental_state"},{title:"اشتباه‌ها",source:"trade",kind:"mistake"},{title:"چک‌لیست قبل ترید",source:"trade",kind:"check_item"},{title:"نوع خروج / Tracking",source:"trade",kind:"tracking"}]} defaults={[{key:"default_leverage",label:"اهرم پیش‌فرض"},{key:"default_rr",label:"R:R پیش‌فرض"}]} tradingAccount /></div>
+      <SectionSettings title="ترید" onToast={onToast} groups={[{title:"کوین‌ها و نمادها",source:"trade",kind:"symbol",hint:"مثل BTCUSDT"},{title:"صرافی‌ها",source:"trade",kind:"exchange"},{title:"تایم‌فریم‌ها",source:"trade",kind:"timeframe",hint:"مثل 15m یا 4h"},{title:"استراتژی‌ها",source:"trade",kind:"strategy"},{title:"حالت‌های ذهنی",source:"trade",kind:"mental_state"},{title:"اشتباه‌ها",source:"trade",kind:"mistake"},{title:"چک‌لیست قبل ترید",source:"trade",kind:"check_item"},{title:"نوع خروج / Tracking",source:"trade",kind:"tracking"}]} defaults={[{key:"default_leverage",label:"اهرم پیش‌فرض"},{key:"default_rr",label:"R:R پیش‌فرض"}]} tradingAccount onChanged={() => { void load(); }} /></div>
     <div className="space-y-4">
       {/* Account Summary Strip */}
       <div className="card p-3.5 space-y-2.5">
@@ -789,10 +1002,10 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           </div>
         </div>
         <div className="grid grid-cols-4 gap-1.5 text-center text-[11px] pt-2 border-t border-zinc-800/80">
-          <div><div className="text-zinc-500">Win Rate</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.win_rate_pct ?? 0}%</div></div>
-          <div><div className="text-zinc-500">PF</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.profit_factor ?? "—"}</div></div>
-          <div><div className="text-zinc-500">Avg R</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.avg_rr ?? "—"}</div></div>
-          <div><div className="text-zinc-500">DD%</div><div dir="ltr" className="font-semibold tabular-nums text-rose-300">{stats?.stats.max_drawdown_pct ?? 0}%</div></div>
+          <div><div className="text-zinc-400">Win Rate</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.win_rate_pct ?? 0}%</div></div>
+          <div><div className="text-zinc-400">PF</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.profit_factor ?? "—"}</div></div>
+          <div><div className="text-zinc-400">Avg R</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.avg_rr ?? "—"}</div></div>
+          <div><div className="text-zinc-400">DD%</div><div dir="ltr" className="font-semibold tabular-nums text-rose-300">{stats?.stats.max_drawdown_pct ?? 0}%</div></div>
         </div>
       </div>
       {errBanner("stats")}
@@ -831,6 +1044,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
             defaultBalance={stats?.account.current_balance_usdt || 6000}
             defaultFeePct={stats?.account.default_fee_rate_pct || 0.05}
             defaultRiskPct={stats?.account.default_risk_pct || 1}
+            defaultLeverage={calcDefaults.leverage}
+            defaultRr={calcDefaults.rr}
             onApply={(v) => {
               setSide(v.side);
               setEntryPrice(String(v.entry));
@@ -851,7 +1066,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
             <h3 className="text-sm font-extrabold">
               {editingTrade ? `ویرایش پوزیشن #${editingTrade.trade_number ?? editingTrade.id} (${editingTrade.symbol})` : "پوزیشن جدید"}
             </h3>
-            {formDirty && !editingTrade && <span className="text-[11px] text-zinc-500">پیش‌نویس خودکار ذخیره می‌شود</span>}
+            {formDirty && !editingTrade && <span className="text-[11px] text-zinc-400">پیش‌نویس خودکار ذخیره می‌شود</span>}
           </div>
 
           {!editingTrade && (
@@ -880,7 +1095,9 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                     {entryIsoPreview ? (
                       <>زمان ورود انتخابی: <b>{formatDateFull(entryIsoPreview)}</b> • ساعت <b className="tabular-nums">{formatTime(entryIsoPreview)}</b> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
                     ) : (
-                      <>ثبت خودکار هنگام ارسال: <b>{formatDateFull(now.toISOString())}</b> • ساعت <b className="tabular-nums">{formatTime(now.toISOString())}</b> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
+                      <>ثبت خودکار هنگام ارسال: <LiveClock intervalMs={1000}>{(now) => (
+                        <><b>{formatDateFull(now.toISOString())}</b> • ساعت <b className="tabular-nums">{formatTime(now.toISOString())}</b></>
+                      )}</LiveClock> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
                     )}
                   </span>
                 </div>
@@ -924,54 +1141,9 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
               </div>
 
               <div className="grid grid-cols-2 gap-2">
-                <label className="text-[11px] text-zinc-400">بازار
-                  <select className="input-base mt-1 min-h-11 text-xs" value={marketType} onChange={(e) => setMarketType(e.target.value as Trade["market_type"])}>
-                    {MARKET_TYPES.map((m) => (
-                      <option key={m.value} value={m.value}>{m.label}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="text-[11px] text-zinc-400">نماد
-                  <input
-                    dir="ltr"
-                    list="symbol-presets"
-                    className="input-base mt-1 min-h-11 text-xs uppercase"
-                    placeholder="BTCUSDT / XAGUSD / HG"
-                    value={symbol}
-                    onChange={(e) => setSymbol(e.target.value)}
-                  />
-                </label>
-                <datalist id="symbol-presets">
-                  {symbolOptions.map((s) => (
-                    <option key={s.id} value={s.value}>{s.label}</option>
-                  ))}
-                </datalist>
-
-                <label className="text-[11px] text-zinc-400">صرافی
-                  <select className="input-base mt-1 min-h-11 text-xs" value={exchange} onChange={(e) => setExchange(e.target.value)}>
-                    {exchange && !(vars.exchange ?? []).some((ex) => ex.value === exchange) && <option value={exchange}>{exchange}</option>}
-                    {(vars.exchange ?? []).map((ex) => <option key={ex.id} value={ex.value}>{ex.label}</option>)}
-                  </select>
-                </label>
-                <label className="text-[11px] text-zinc-400">استراتژی
-                  <select className="input-base mt-1 min-h-11 text-xs" value={strategy} onChange={(e) => setStrategy(e.target.value)}>
-                    {strategy && !(vars.strategy ?? []).some((st) => st.value === strategy) && <option value={strategy}>{strategy}</option>}
-                    {(vars.strategy ?? []).map((st) => <option key={st.id} value={st.value}>{st.label}</option>)}
-                  </select>
-                </label>
-                <label className="text-[11px] text-zinc-400">نوع سفارش
-                  <select className="input-base mt-1 min-h-11 text-xs" value={orderType} onChange={(e) => setOrderType(e.target.value as Trade["order_type"])}>
-                    <option value="Limit">Limit</option>
-                    <option value="Market">Market</option>
-                    <option value="Stop">Stop</option>
-                  </select>
-                </label>
-                <label className="text-[11px] text-zinc-400">تایم‌فریم
-                  <select className="input-base mt-1 min-h-11 text-xs" value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>
-                    {timeframe && !(vars.timeframe ?? []).some((tf) => tf.value === timeframe) && <option value={timeframe}>{timeframe}</option>}
-                    {(vars.timeframe ?? []).map((tf) => <option key={tf.id} value={tf.value}>{tf.label}</option>)}
-                  </select>
-                </label>
+                {tradingFieldOrder.map((k) => (
+                  <React.Fragment key={k}>{tradingFields[k]}</React.Fragment>
+                ))}
               </div>
 
               <div className="grid grid-cols-2 gap-2">
@@ -1019,7 +1191,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
               <label className="block text-[11px] text-zinc-400">یادداشت فنی (Memo)
                 <textarea className="input-base mt-1 text-xs min-h-16" placeholder="یادداشت فنی پوزیشن" value={memo} onChange={(e) => setMemo(e.target.value)} />
               </label>
-              <p className="text-[11px] text-zinc-500">چک‌این‌های احساسی از دکمه «چک‌این احساسی» روی کارت پوزیشن ویرایش/اضافه می‌شوند.</p>
+              <p className="text-[11px] text-zinc-400">چک‌این‌های احساسی از دکمه «چک‌این احساسی» روی کارت پوزیشن ویرایش/اضافه می‌شوند.</p>
             </div>
           )}
 
@@ -1030,29 +1202,28 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                 <SectionTitle>
                   <span className="inline-flex items-center gap-1.5"><Brain className="w-4 h-4 text-indigo-400" /> احساسات و روان قبل ورود (شخصی)</span>
                 </SectionTitle>
-                <p className="text-[11px] text-zinc-500 leading-5">
+                <p className="text-[11px] text-zinc-400 leading-5">
                   امتیازها پیش‌فرض ندارند؛ هرچه را انتخاب نکنی «ثبت‌نشده» می‌ماند، نه عدد ساختگی.
                   اگر هیچ‌کدام را پر نکنی، چک‌این اصلاً ارسال نمی‌شود.
                 </p>
-                <label className="block text-[11px] text-zinc-400">حالت اصلی
-                  <select className="input-base mt-1 min-h-11 text-xs" value={prePrimaryEmotion} onChange={(e) => setPrePrimaryEmotion(e.target.value)}>
-                    <option value="">انتخاب نشده</option>
-                    {mentalOptions.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                  </select>
-                </label>
+                <div className="space-y-1">
+                  <div className="text-[11px] text-zinc-400">حالت اصلی</div>
+                  <SuggestionInput ariaLabel="حالت اصلی قبل ورود" placeholder="آرام، متمرکز، FOMO... یا خودت تایپ کن"
+                    value={prePrimaryEmotion} onChange={setPrePrimaryEmotion} suggestions={mentalOptions} />
+                </div>
                 <div className="space-y-1.5">
                   <div className="text-[11px] text-zinc-400">برچسب‌های احساسی</div>
-                  <ChipMultiSelect
+                  <ChipMultiSelect justify="between"
                     options={mentalOptions}
                     selected={preEmotionTags}
                     onToggle={(v) => setPreEmotionTags((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]))}
                   />
                 </div>
-                <ScorePicker label="انرژی" value={preEnergy} onChange={setPreEnergy} color="emerald" />
-                <ScorePicker label="استرس" value={preStress} onChange={setPreStress} color="rose" />
-                <ScorePicker label="اعتمادبه‌نفس به ستاپ" value={preConfidence} onChange={setPreConfidence} color="indigo" />
-                <ScorePicker label="تمرکز" value={preFocus} onChange={setPreFocus} color="sky" />
-                <ScorePicker label="وسوسه FOMO / عجله" value={preFomo} onChange={setPreFomo} color="amber" />
+                <ScorePicker label="انرژی" value={preEnergy} onChange={setPreEnergy} onClear={() => setPreEnergy(null)} color="emerald" />
+                <ScorePicker label="استرس" value={preStress} onChange={setPreStress} onClear={() => setPreStress(null)} color="rose" />
+                <ScorePicker label="اعتمادبه‌نفس به ستاپ" value={preConfidence} onChange={setPreConfidence} onClear={() => setPreConfidence(null)} color="indigo" />
+                <ScorePicker label="تمرکز" value={preFocus} onChange={setPreFocus} onClear={() => setPreFocus(null)} color="sky" />
+                <ScorePicker label="وسوسه FOMO / عجله" value={preFomo} onChange={setPreFomo} onClear={() => setPreFomo(null)} color="amber" />
                 <label className="block text-[11px] text-zinc-400">وضعیت جسمی
                   <input className="input-base mt-1 min-h-11 text-xs" placeholder="خواب، گرسنگی، خستگی..." value={preBodyNote} onChange={(e) => setPreBodyNote(e.target.value)} />
                 </label>
@@ -1104,7 +1275,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       {subView === "journal" && (
         <div className="space-y-2.5">
           <div className="card p-4 space-y-2.5"><SectionTitle>دفترچه: تحلیل، سناریو، روز بدون پوزیشن</SectionTitle>
-          <p className="text-[11px] text-zinc-500">ریسک ثابت فعلی: {stats?.account.default_risk_pct ?? 1}٪ — از ⚙ تنظیمات عوضش کن. خروج پله‌ای از دکمه خروج هر پوزیشن با درصد بسته‌شدن ثبت می‌شود.</p>
+          <p className="text-[11px] text-zinc-400">ریسک ثابت فعلی: {stats?.account.default_risk_pct ?? 1}٪ — از ⚙ تنظیمات عوضش کن. خروج پله‌ای از دکمه خروج هر پوزیشن با درصد بسته‌شدن ثبت می‌شود.</p>
           {errBanner("journal")}
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="نوع ثبت دفترچه">
             {JOURNAL_KINDS.map(([k, l]) => (
@@ -1112,24 +1283,48 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                 className={`min-h-11 px-3.5 rounded-full text-xs border ${jKind === k ? "bg-indigo-600 text-white" : "border-zinc-800 text-zinc-300"}`}>{l}</button>
             ))}
           </div>
-          <label className="block text-[11px] text-zinc-400">عنوان
-            <input className="input-base mt-1 min-h-11" placeholder="مثلاً تحلیل BTC امروز" value={jTitle} onChange={e => setJTitle(e.target.value)} />
-          </label>
+          <div className="space-y-1">
+            <div className="text-[11px] text-zinc-400">عنوان</div>
+            <SuggestionInput ariaLabel="عنوان دفترچه" placeholder="مثلاً تحلیل BTC امروز — عنوان‌های قبلی هنگام تایپ می‌آیند"
+              value={jTitle} onChange={setJTitle} suggestions={journalTitleSuggestions} />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {suggestionField("نماد", (
+              <SuggestionInput ariaLabel="نماد دفترچه" placeholder="BTCUSDT..."
+                value={jSymbol} onChange={setJSymbol} suggestions={symbolOptions} />
+            ))}
+            {suggestionField("تایم‌فریم", (
+              <SuggestionInput ariaLabel="تایم‌فریم دفترچه" placeholder="1h / 4h..."
+                value={jTimeframe} onChange={setJTimeframe} suggestions={timeframeOptions} />
+            ))}
+          </div>
           <label className="block text-[11px] text-zinc-400">متن
             <textarea className="input-base mt-1" rows={3} placeholder="تحلیل / سناریو / چرا امروز پوزیشن نگرفتم..." value={jBody} onChange={e => setJBody(e.target.value)} />
           </label>
-          <SubmitButton loading={saving} onClick={submitJournal}>ثبت در دفترچه</SubmitButton>
+          <SubmitButton loading={saving} onClick={submitJournal}>{editingJournal ? "ذخیره ویرایش دفترچه" : "ثبت در دفترچه"}</SubmitButton>
+          {editingJournal && (
+            <button type="button" onClick={() => { setEditingJournal(null); setJTitle(""); setJBody(""); setJSymbol(""); setJTimeframe(""); }}
+              className="w-full min-h-11 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold">
+              لغو ویرایش دفترچه
+            </button>
+          )}
           {journal.map((x) => (
             <div key={x.id} className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <b>{x.title || journalKindLabel(x.kind)}</b>
-                  <span className="text-zinc-500"> • {journalKindLabel(x.kind)} • {x.timestamp ? dtLabel(x.timestamp) : dateOnlyLabel(x.local_date)}</span>
+                  <span className="text-zinc-400"> • {journalKindLabel(x.kind)}{x.symbol ? ` • ${x.symbol}` : ""}{x.timeframe ? ` • ${x.timeframe}` : ""} • {x.timestamp ? dtLabel(x.timestamp) : dateOnlyLabel(x.local_date)}</span>
                 </div>
+                <span className="flex shrink-0 gap-1.5">
+                <button type="button" onClick={() => startEditJournal(x)} aria-label="ویرایش دفترچه"
+                  className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                  <Pencil className="w-4 h-4" /> ویرایش
+                </button>
                 <button type="button" onClick={() => deleteJournalEntry(x)} aria-label="حذف از دفترچه"
                   className="shrink-0 min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
                   <Trash2 className="w-4 h-4" /> حذف
                 </button>
+                </span>
               </div>
               {x.body && <div className="text-zinc-400 mt-1 whitespace-pre-wrap leading-6">{x.body}</div>}
             </div>
@@ -1143,12 +1338,56 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           </div>
 
           <SectionTitle>ژورنال پوزیشن‌ها ({trades.length})</SectionTitle>
+          <div className="card p-3 space-y-2">
+            <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="فیلتر وضعیت پوزیشن">
+              {([["", "همه"], ["open", "باز"], ["closed", "بسته"]] as const).map(([v, l]) => (
+                <button key={l} type="button" aria-pressed={filterStatus === v}
+                  onClick={() => { setFilterStatus(v); setAppliedFilter((p) => ({ ...p, status: v })); }}
+                  className={`min-h-11 rounded-xl text-xs font-semibold border ${filterStatus === v ? "bg-indigo-600 border-indigo-400 text-white" : "border-zinc-800 text-zinc-400"}`}>
+                  {l}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[11px] text-zinc-400">بازار
+                <select className="input-base mt-1 min-h-11 text-xs" value={filterMarket}
+                  onChange={(e) => { setFilterMarket(e.target.value); setAppliedFilter((p) => ({ ...p, market: e.target.value })); }}>
+                  <option value="">همه بازارها</option>
+                  {MARKET_TYPES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+                </select>
+              </label>
+              <label className="text-[11px] text-zinc-400">نماد دقیق (مثل BTCUSDT)
+                <input dir="ltr" className="input-base mt-1 min-h-11 text-xs" placeholder="BTCUSDT"
+                  value={filterSymbol} onChange={(e) => setFilterSymbol(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") setAppliedFilter((p) => ({ ...p, symbol: filterSymbol.trim().toUpperCase() })); }} />
+              </label>
+            </div>
+            <div className="flex gap-1.5">
+              <button type="button"
+                onClick={() => setAppliedFilter({ status: filterStatus, market: filterMarket, symbol: filterSymbol.trim().toUpperCase() })}
+                className="flex-1 min-h-11 rounded-xl bg-indigo-600 text-white text-xs font-bold">
+                اعمال جستجو
+              </button>
+              <button type="button"
+                onClick={() => { setFilterStatus(""); setFilterMarket(""); setFilterSymbol(""); setAppliedFilter({ status: "", market: "", symbol: "" }); }}
+                className="flex-1 min-h-11 rounded-xl border border-zinc-700 text-zinc-200 text-xs font-bold">
+                پاک‌کردن فیلترها
+              </button>
+            </div>
+            {(appliedFilter.status || appliedFilter.market || appliedFilter.symbol) && (
+              <p className="text-[11px] text-zinc-400">
+                فیلتر فعال: {appliedFilter.status === "open" ? "باز" : appliedFilter.status === "closed" ? "بسته" : "همه وضعیت‌ها"}
+                {appliedFilter.market ? ` • ${MARKET_TYPES.find((m) => m.value === appliedFilter.market)?.label ?? appliedFilter.market}` : ""}
+                {appliedFilter.symbol ? ` • ${appliedFilter.symbol}` : ""}
+              </p>
+            )}
+          </div>
           {errBanner("trades")}
           {loading ? (
             <div className="space-y-2">{[1, 2, 3].map((i) => <div key={i} className="skeleton h-28 rounded-3xl" />)}</div>
           ) : trades.length === 0 ? (
             <div className="card p-6 text-center space-y-3">
-              <p className="text-xs text-zinc-400">هنوز پوزیشنی ثبت نشده است.</p>
+              <p className="text-xs text-zinc-400">{(appliedFilter.status || appliedFilter.market || appliedFilter.symbol) ? "با این فیلتر پوزیشنی نیست؛ فیلترها را پاک کن." : "هنوز پوزیشنی ثبت نشده است."}</p>
               <button type="button" onClick={goNew}
                 className="min-h-11 px-5 rounded-xl bg-emerald-600 text-white text-sm font-bold inline-flex items-center gap-1.5">
                 <Plus className="w-4 h-4" /> پوزیشن جدید
@@ -1169,7 +1408,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-[11px] text-zinc-500 tabular-nums">#{t.trade_number ?? t.id}</span>
+                        <span className="text-[11px] text-zinc-400 tabular-nums">#{t.trade_number ?? t.id}</span>
                         <span dir="ltr" className="text-sm font-bold">{t.symbol}</span>
                         <span className={`text-[11px] px-1.5 py-0.5 rounded font-semibold ${t.side === "LONG" ? "bg-emerald-500/20 text-emerald-300" : "bg-rose-500/20 text-rose-300"}`}>
                           {t.side} {t.leverage}x
@@ -1197,13 +1436,37 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                     <div>TP: {t.take_profit_price ?? "—"}</div>
                   </div>
 
+                  {/^https?:\/\//i.test(t.entry_screenshot_url || "") && (
+                    <a href={t.entry_screenshot_url} target="_blank" rel="noreferrer"
+                      className="block rounded-xl overflow-hidden border border-zinc-800">
+                      <img src={t.entry_screenshot_url} alt={`اسکرین‌شات ورود ${t.symbol}`}
+                        loading="lazy" className="w-full max-h-44 object-cover" />
+                      <span className="block px-2.5 py-1.5 text-[11px] text-sky-300">مشاهده اسکرین‌شات ورود ↗</span>
+                    </a>
+                  )}
                   {t.exits.length > 0 && (
                     <div className="space-y-1">
                       {t.exits.map((ex) => (
                         <div key={ex.id} className="text-[11px] text-zinc-400 flex items-center justify-between gap-2">
                           <span>خروج {ex.exit_type} • {dtLabel(ex.exit_at)} • {ex.pct_of_margin_closed}%</span>
-                          <span dir="ltr" className={`tabular-nums font-semibold ${ex.net_pnl_usdt >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                            {ex.net_pnl_usdt >= 0 ? "+" : ""}{formatNum(ex.net_pnl_usdt, 2)}$
+                          <span className="flex items-center gap-1.5 shrink-0">
+                            <span dir="ltr" className={`tabular-nums font-semibold ${ex.net_pnl_usdt >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                              {ex.net_pnl_usdt >= 0 ? "+" : ""}{formatNum(ex.net_pnl_usdt, 2)}$
+                            </span>
+                            {confirmDeleteExitId === ex.id ? (
+                              <>
+                                <button type="button" disabled={saving} onClick={() => deleteExit(ex.id)}
+                                  className="min-h-11 px-2.5 rounded-lg bg-rose-600 text-white font-bold disabled:opacity-50">حذف قطعی؟</button>
+                                <button type="button" onClick={() => setConfirmDeleteExitId(null)}
+                                  className="min-h-11 px-2.5 rounded-lg bg-zinc-800 text-zinc-200 font-bold">انصراف</button>
+                              </>
+                            ) : (
+                              <button type="button" onClick={() => setConfirmDeleteExitId(ex.id)}
+                                aria-label={`حذف خروج ${ex.exit_type}`}
+                                className="min-w-11 min-h-11 px-2 rounded-lg bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 font-semibold">
+                                <Trash2 className="w-3.5 h-3.5" /> حذف خروج
+                              </button>
+                            )}
                           </span>
                         </div>
                       ))}
@@ -1221,7 +1484,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                   )}
 
                   {t.duration_minutes !== null && (
-                    <div className="text-[11px] text-zinc-500">مدت: {formatDuration(t.duration_minutes)}</div>
+                    <div className="text-[11px] text-zinc-400">مدت: {formatDuration(t.duration_minutes)}</div>
                   )}
 
                   {confirmDeleteId === t.id ? (
@@ -1250,6 +1513,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                       <button
                         type="button"
                         onClick={() => {
+                          resetExtra();
                           setCheckinTrade(t);
                           setCheckinPhase(isOpen ? "in_trade" : "post_trade");
                         }}
@@ -1301,21 +1565,15 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           <label className="text-[11px] text-zinc-400">درصد خروج از مارجین (%)
             <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={exitPct} onChange={(e) => setExitPct(e.target.value)} />
           </label>
-          <label className="text-[11px] text-zinc-400">نوع خروج
-            <select className="input-base mt-1 min-h-11 text-xs" value={exitType} onChange={(e) => setExitType(e.target.value as typeof exitType)}>
-              <option value="TP">TP</option>
-              <option value="SL">SL</option>
-              <option value="BE">Break Even</option>
-              <option value="MANUAL">بستن دستی</option>
-              <option value="LIQ">Liquidation</option>
-            </select>
-          </label>
-          <label className="text-[11px] text-zinc-400">Tracking
-            <select className="input-base mt-1 min-h-11 text-xs" value={exitTracking} onChange={(e) => setExitTracking(e.target.value)}>
-              {exitTracking && !(vars.tracking ?? []).some((tr) => tr.value === exitTracking) && <option value={exitTracking}>{exitTracking}</option>}
-              {(vars.tracking ?? []).map((tr) => <option key={tr.id} value={tr.value}>{tr.label}</option>)}
-            </select>
-          </label>
+          {suggestionField("نوع خروج", (
+            <SuggestionInput ariaLabel="نوع خروج" placeholder="TP / SL / BE..."
+              value={exitType} onChange={setExitType}
+              suggestions={EXIT_TYPES.map((o) => ({ value: o.value, label: o.label }))} />
+          ))}
+          {suggestionField("Tracking", (
+            <SuggestionInput ariaLabel="Tracking" placeholder="hit_tp..."
+              value={exitTracking} onChange={setExitTracking} suggestions={trackingOptions} />
+          ))}
         </div>
         <label className="block text-[11px] text-zinc-400">کارمزد خروج (Exit Fee %)
           <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 text-xs tabular-nums" value={exitFeeRate} onChange={(e) => setExitFeeRate(e.target.value)} />
@@ -1337,32 +1595,31 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
         <div className="pt-2 border-t border-zinc-800 space-y-2.5">
           <div className="text-xs font-semibold text-indigo-300">چک‌این احساسی و انضباط بعد پوزیشن</div>
-          <p className="text-[11px] text-zinc-500">بدون پیش‌فرض ساختگی؛ پرنکردن یعنی چک‌این ارسال نمی‌شود.</p>
-          <label className="block text-[11px] text-zinc-400">حس اصلی
-            <select className="input-base mt-1 min-h-11 text-xs" value={postEmotion} onChange={(e) => setPostEmotion(e.target.value)}>
-              <option value="">انتخاب نشده</option>
-              {mentalOptions.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-            </select>
-          </label>
+          <p className="text-[11px] text-zinc-400">بدون پیش‌فرض ساختگی؛ پرنکردن یعنی چک‌این ارسال نمی‌شود.</p>
+          <div className="space-y-1">
+            <div className="text-[11px] text-zinc-400">حس اصلی</div>
+            <SuggestionInput ariaLabel="حس اصلی" placeholder="آرام، پشیمان، مطمئن... یا خودت تایپ کن"
+              value={postEmotion} onChange={setPostEmotion} suggestions={mentalOptions} />
+          </div>
           <div className="space-y-1.5">
             <div className="text-[11px] text-zinc-400">برچسب‌های احساسی</div>
-            <ChipMultiSelect
+            <ChipMultiSelect justify="between"
               options={mentalOptions}
               selected={postEmotionTags}
               onToggle={(v) => setPostEmotionTags((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]))}
             />
           </div>
-          <ScorePicker label="پایبندی به قوانین" value={postRuleAdherence} onChange={setPostRuleAdherence} color="emerald" />
-          <ScorePicker label="انرژی بعد پوزیشن" value={postEnergy} onChange={setPostEnergy} color="sky" />
-          <ScorePicker label="استرس بعد پوزیشن" value={postStress} onChange={setPostStress} color="rose" />
-          <ScorePicker label="اعتمادبه‌نفس" value={postConfidence} onChange={setPostConfidence} color="indigo" />
+          <ScorePicker label="پایبندی به قوانین" value={postRuleAdherence} onChange={setPostRuleAdherence} onClear={() => setPostRuleAdherence(null)} color="emerald" />
+          <ScorePicker label="انرژی بعد پوزیشن" value={postEnergy} onChange={setPostEnergy} onClear={() => setPostEnergy(null)} color="sky" />
+          <ScorePicker label="استرس بعد پوزیشن" value={postStress} onChange={setPostStress} onClear={() => setPostStress(null)} color="rose" />
+          <ScorePicker label="اعتمادبه‌نفس" value={postConfidence} onChange={setPostConfidence} onClear={() => setPostConfidence(null)} color="indigo" />
           <div className="flex gap-2">
             {followedBtn("چک‌لیست رعایت شد", postFollowedChecklist, setPostFollowedChecklist)}
             {followedBtn("طبق پلن بود", postFollowedPlan, setPostFollowedPlan)}
           </div>
           <div className="space-y-1.5">
             <div className="text-[11px] text-zinc-400">اشتباهات احتمالی</div>
-            <ChipMultiSelect
+            <ChipMultiSelect justify="between"
               options={mistakeOptions}
               selected={postMistakes}
               onToggle={(v) => setPostMistakes((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]))}
@@ -1390,33 +1647,40 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           <button type="button" aria-pressed={checkinPhase === "in_trade"} onClick={() => setCheckinPhase("in_trade")} className={`min-h-11 rounded-xl text-xs border ${checkinPhase === "in_trade" ? "bg-amber-600/20 border-amber-500 text-amber-200" : "bg-zinc-950 border-zinc-800 text-zinc-400"}`}>حین پوزیشن</button>
           <button type="button" aria-pressed={checkinPhase === "post_trade"} onClick={() => setCheckinPhase("post_trade")} className={`min-h-11 rounded-xl text-xs border ${checkinPhase === "post_trade" ? "bg-indigo-600/20 border-indigo-500 text-indigo-200" : "bg-zinc-950 border-zinc-800 text-zinc-400"}`}>بعد بستن</button>
         </div>
-        <label className="block text-[11px] text-zinc-400">حس اصلی
-          <select className="input-base mt-1 min-h-11 text-xs" value={postEmotion} onChange={(e) => setPostEmotion(e.target.value)}>
-            <option value="">انتخاب نشده</option>
-            {mentalOptions.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </label>
+        <div className="space-y-1">
+          <div className="text-[11px] text-zinc-400">حس اصلی</div>
+          <SuggestionInput ariaLabel="حس اصلی" placeholder="آرام، پشیمان، مطمئن... یا خودت تایپ کن"
+            value={extraEmotion} onChange={setExtraEmotion} suggestions={mentalOptions} />
+        </div>
         <div className="space-y-1.5">
           <div className="text-[11px] text-zinc-400">برچسب‌های احساسی</div>
-          <ChipMultiSelect
+          <ChipMultiSelect justify="between"
             options={mentalOptions}
-            selected={postEmotionTags}
-            onToggle={(v) => setPostEmotionTags((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]))}
+            selected={extraEmotionTags}
+            onToggle={(v) => setExtraEmotionTags((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]))}
           />
         </div>
-        <ScorePicker label="پایبندی به قوانین" value={postRuleAdherence} onChange={setPostRuleAdherence} color="emerald" />
-        <ScorePicker label="انرژی" value={postEnergy} onChange={setPostEnergy} color="sky" />
-        <ScorePicker label="استرس" value={postStress} onChange={setPostStress} color="rose" />
-        <ScorePicker label="اعتمادبه‌نفس" value={postConfidence} onChange={setPostConfidence} color="indigo" />
+        <ScorePicker label="پایبندی به قوانین" value={extraRuleAdherence} onChange={setExtraRuleAdherence} onClear={() => setExtraRuleAdherence(null)} color="emerald" />
+        <ScorePicker label="انرژی" value={extraEnergy} onChange={setExtraEnergy} onClear={() => setExtraEnergy(null)} color="sky" />
+        <ScorePicker label="استرس" value={extraStress} onChange={setExtraStress} onClear={() => setExtraStress(null)} color="rose" />
+        <ScorePicker label="اعتمادبه‌نفس" value={extraConfidence} onChange={setExtraConfidence} onClear={() => setExtraConfidence(null)} color="indigo" />
         <div className="flex gap-2">
-          {followedBtn("چک‌لیست رعایت شد", postFollowedChecklist, setPostFollowedChecklist)}
-          {followedBtn("طبق پلن بود", postFollowedPlan, setPostFollowedPlan)}
+          {followedBtn("چک‌لیست رعایت شد", extraFollowedChecklist, setExtraFollowedChecklist)}
+          {followedBtn("طبق پلن بود", extraFollowedPlan, setExtraFollowedPlan)}
+        </div>
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-zinc-400">اشتباهات احتمالی</div>
+          <ChipMultiSelect justify="between"
+            options={mistakeOptions}
+            selected={extraMistakes}
+            onToggle={(v) => setExtraMistakes((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]))}
+          />
         </div>
         <label className="block text-[11px] text-zinc-400">احساس، محرک یا فکر
-          <textarea className="input-base mt-1 text-xs min-h-16" placeholder="اختیاری" value={postSelfTalk} onChange={(e) => setPostSelfTalk(e.target.value)} />
+          <textarea className="input-base mt-1 text-xs min-h-16" placeholder="اختیاری" value={extraSelfTalk} onChange={(e) => setExtraSelfTalk(e.target.value)} />
         </label>
         <label className="block text-[11px] text-zinc-400">درس
-          <textarea className="input-base mt-1 text-xs min-h-14" placeholder="اختیاری" value={postLesson} onChange={(e) => setPostLesson(e.target.value)} />
+          <textarea className="input-base mt-1 text-xs min-h-14" placeholder="اختیاری" value={extraLesson} onChange={(e) => setExtraLesson(e.target.value)} />
         </label>
         <SubmitButton loading={saving} onClick={submitExtraCheckin}>ثبت چک‌این</SubmitButton>
       </BottomSheet>
@@ -1438,6 +1702,24 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           <input className="input-base mt-1 min-h-11 text-xs" placeholder="اختیاری" value={trNote} onChange={(e) => setTrNote(e.target.value)} />
         </label>
         <SubmitButton loading={saving} onClick={submitTransfer}>ثبت انتقال</SubmitButton>
+        <div className="pt-2 border-t border-zinc-800 space-y-1.5">
+          <div className="text-xs font-semibold text-zinc-200">انتقال‌های اخیر ({transfers.length})</div>
+          {transfers.length === 0 ? (
+            <p className="text-[11px] text-zinc-400">هنوز انتقالی ثبت نشده است.</p>
+          ) : transfers.map((tr) => (
+            <div key={tr.id} className="flex items-center justify-between gap-2 bg-zinc-950/70 rounded-xl px-3 py-2 text-xs">
+              <span className="min-w-0">
+                <span className="font-medium text-zinc-200">{TRANSFER_LABEL[tr.direction] ?? tr.direction}</span>
+                <span className="block text-[11px] text-zinc-400 tabular-nums">
+                  {tr.timestamp ? dtLabel(tr.timestamp) : dateOnlyLabel(tr.local_date)}{tr.note ? ` • ${tr.note}` : ""}
+                </span>
+              </span>
+              <span dir="ltr" className={`shrink-0 font-bold tabular-nums ${tr.direction === "deposit" || tr.direction === "margin_in" ? "text-emerald-400" : "text-rose-400"}`}>
+                {tr.direction === "deposit" || tr.direction === "margin_in" ? "+" : "-"}{formatNum(tr.amount_usdt, 2)}$
+              </span>
+            </div>
+          ))}
+        </div>
       </BottomSheet>
     </div></div>
   );

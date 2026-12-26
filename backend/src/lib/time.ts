@@ -85,3 +85,28 @@ export function isValidIsoDateString(value: string): boolean {
   const dt = new Date(Date.UTC(y, mo - 1, d));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
+
+/**
+ * UTC instant (ISO) of local midnight at the start of `localDate` in `tz`.
+ * Used for per-local-day quotas: a Tehran day starts at 20:30 UTC the day
+ * before, not at UTC midnight. Offset is derived from Intl at that date
+ * (correct across DST zones too, via one refinement pass).
+ */
+export function localDayStartUtcIso(localDate: string, timeZone = DEFAULT_TIMEZONE): string {
+  const tz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
+  const [y, m, d] = localDate.split("-").map(Number);
+  const utcMidnight = Date.UTC(y!, m! - 1, d!);
+  const offsetMs = (atMs: number): number => {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz, hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    }).formatToParts(new Date(atMs));
+    const get = (k: string) => Number(parts.find((p) => p.type === k)?.value ?? 0);
+    const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
+    return asUtc - Math.floor(atMs / 1000) * 1000;
+  };
+  let start = utcMidnight - offsetMs(utcMidnight);
+  start = utcMidnight - offsetMs(start); // refine around DST transitions
+  return new Date(start).toISOString();
+}

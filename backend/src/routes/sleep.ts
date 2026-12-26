@@ -1,6 +1,6 @@
 import type { Env } from "../types.ts";
 import { AppError, parseJsonSafe } from "../lib/errors.ts";
-import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
 import { diffMinutes, nowIso, toLocalDate } from "../lib/time.ts";
 import {
   createSleepSchema,
@@ -63,12 +63,13 @@ export async function listSleep(request: Request, env: Env) {
      ORDER BY timestamp DESC, id DESC
      LIMIT ?`
   )
-    .bind(...cursor.binds, limit)
+    .bind(...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
 
-  const items = res.results.map(mapSleepRow);
+  const { items: pageRows, ...meta } = pageSlice(res.results, limit);
+  const items = pageRows.map(mapSleepRow);
   await attachSleepChildren(env, items);
-  return { ok: true, items, ...pageMeta(items, limit) };
+  return { ok: true, items, ...meta };
 }
 
 /**

@@ -14,6 +14,26 @@ export function SectionTitle({ children, action }: { children: React.ReactNode; 
   );
 }
 
+/**
+ * Isolated live clock: only this tiny subtree re-renders on each tick,
+ * never the whole tab/form around it. Children receive the current Date.
+ */
+export function LiveClock({
+  intervalMs = 1000,
+  children,
+}: {
+  intervalMs?: number;
+  children: (now: Date) => React.ReactNode;
+}) {
+  const [now, setNow] = React.useState(() => new Date());
+  React.useEffect(() => {
+    setNow(new Date());
+    const t = window.setInterval(() => setNow(new Date()), intervalMs);
+    return () => window.clearInterval(t);
+  }, [intervalMs]);
+  return <>{children(now)}</>;
+}
+
 /** Persistent field label + optional hint, wrapping any control. */
 export function Field({
   label,
@@ -104,16 +124,21 @@ export function ChipMultiSelect({
   options,
   selected,
   onToggle,
+  justify = "start",
 }: {
   label?: string;
   options: { value: string; label: string }[];
   selected: string[];
   onToggle: (value: string) => void;
+  /** "between" spreads chips edge-to-edge (justify-aligned rows). */
+  justify?: "start" | "center" | "between";
 }) {
+  const justifyClass =
+    justify === "between" ? "justify-between" : justify === "center" ? "justify-center" : "justify-start";
   return (
     <div className="space-y-1.5">
       {label && <div className="text-xs font-medium text-zinc-300">{label}</div>}
-      <div className="flex flex-wrap gap-1.5">
+      <div className={`flex flex-wrap gap-1.5 ${justifyClass}`}>
         {options.map((opt) => {
           const active = selected.includes(opt.value);
           return (
@@ -182,7 +207,7 @@ export function SuggestionInput({
         onBlur={() => setOpen(false)}
       />
       {open && visible.length > 0 && (
-        <div className="flex flex-wrap gap-1 pt-1.5" role="listbox" aria-label={ariaLabel}>
+        <div className="flex flex-wrap gap-1.5 pt-1.5" role="listbox" aria-label={ariaLabel}>
           {visible.map((x) => (
             <button
               key={x.value}
@@ -191,7 +216,7 @@ export function SuggestionInput({
               aria-selected={value === x.value}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => { haptic("select"); onChange(x.value); setOpen(false); }}
-              className="min-h-9 px-2.5 rounded-full text-[11px] font-medium border border-indigo-500/40 bg-indigo-600/15 text-indigo-100"
+              className="min-h-11 px-3.5 rounded-full text-xs font-medium border border-indigo-500/40 bg-indigo-600/15 text-indigo-100"
             >
               {x.label || x.value}
             </button>
@@ -355,13 +380,39 @@ export function BottomSheet({
   onClose: () => void;
   children: React.ReactNode;
 }) {
+  const closeRef = React.useRef<HTMLButtonElement>(null);
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeRef.current?.focus();
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center">
-      <div className="w-full max-w-lg bg-zinc-900 border-t border-zinc-700 rounded-t-3xl max-h-[90vh] flex flex-col">
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="w-full max-w-lg bg-zinc-900 border-t border-zinc-700 rounded-t-3xl max-h-[90vh] flex flex-col"
+      >
         <div className="flex items-center justify-between px-4 py-2 border-b border-zinc-800">
           <h3 className="text-sm font-semibold">{title}</h3>
           <button
+            ref={closeRef}
             type="button"
             onClick={onClose}
             className="min-w-11 min-h-11 grid place-items-center rounded-xl bg-zinc-800 text-zinc-200"

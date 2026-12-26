@@ -292,7 +292,7 @@ CREATE TABLE IF NOT EXISTS trades (
   symbol TEXT NOT NULL CHECK(length(trim(symbol)) > 0),
   strategy TEXT NOT NULL DEFAULT '',
   side TEXT NOT NULL CHECK(side IN ('LONG', 'SHORT')),
-  order_type TEXT NOT NULL DEFAULT 'Market' CHECK(order_type IN ('Market', 'Limit', 'Stop')),
+  order_type TEXT NOT NULL DEFAULT 'Market' CHECK(length(trim(order_type)) BETWEEN 1 AND 40),
   timeframe TEXT NOT NULL DEFAULT '1h',
   entry_at TEXT NOT NULL,
   entry_local_date TEXT NOT NULL,
@@ -578,3 +578,20 @@ CREATE INDEX IF NOT EXISTS idx_workout_page ON workout_sessions(deleted_at, chec
 CREATE INDEX IF NOT EXISTS idx_activity_page ON activity_logs(deleted_at, local_date, timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_wellness_page ON wellness_logs(deleted_at, local_date, timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);
+
+-- ---------------------------------------------------------------------
+-- 12. Phase 9 parity with migration 0006 (Muse API audit log).
+-- method/endpoint/status only; never payloads or the token.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS muse_api_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  method TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_muse_api_log_created
+  ON muse_api_log(created_at DESC, id DESC);
+INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
+  ('0006_muse_api', datetime('now')),
+  ('0007_order_type_custom', datetime('now'));

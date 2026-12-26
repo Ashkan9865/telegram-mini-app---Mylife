@@ -1,6 +1,6 @@
 import type { Env } from "../types.ts";
 import { buildCsvFromObjects } from "../lib/csv.ts";
-import { sendTelegramMessage } from "../lib/telegram.ts";
+import { escapeHtml, sendTelegramMessage } from "../lib/telegram.ts";
 import { addDaysToLocalDate, formatTehranTimestamp, nowIso, toLocalDate } from "../lib/time.ts";
 import { resolveTimezone } from "../lib/settings.ts";
 import { errorFields, logEvent } from "../lib/log.ts";
@@ -108,6 +108,7 @@ const RESTORE_INSERT_ORDER = [
   "activity_logs",
   "wellness_logs",
   "ai_reports",
+  "muse_api_log",
   "backup_runs",
 ];
 
@@ -144,31 +145,80 @@ export async function restoreFromBackupDump(
     }
   }
 
-  const restored: Record<string, number> = {};
-  const chunk = async (stmts: D1PreparedStatement[]) => {
-    for (let i = 0; i < stmts.length; i += 50) {
-      await env.DB.batch(stmts.slice(i, i + 50));
+  // Validate the WHOLE dump and build every statement BEFORE deleting
+  // anything: a malformed dump must fail with the database untouched.
+  // Checks: tables are arrays, rows are plain objects, values are scalars
+  // (string/finite number/null), and every NOT NULL column without a
+  // default is present and non-null in each row.
+  const notNullByTable = new Map<string, string[]>();
+  for (const table of ordered) {
+    try {
+      const info = await env.DB.prepare(`PRAGMA table_info("${table}")`).all<{
+        name: string;
+        notnull: number;
+        dflt_value: unknown;
+        pk: number;
+      }>();
+      notNullByTable.set(
+        table,
+        info.results
+          .filter((c) => c.notnull === 1 && c.dflt_value === null && c.pk === 0)
+          .map((c) => c.name)
+      );
+    } catch {
+      notNullByTable.set(table, []);
     }
-  };
-
-  // Delete children before parents, then insert parents before children.
-  await chunk([...ordered].reverse().map((t) => env.DB.prepare(`DELETE FROM "${t}"`)));
+  }
+  const invalid = (why: string) => new AppError(`فایل بکاپ معتبر نیست: ${why}`, 400, "INVALID_BACKUP");
+  const insertStmts: D1PreparedStatement[] = [];
+  const restored: Record<string, number> = {};
   for (const table of ordered) {
     const cols = columnsByTable.get(table) ?? [];
-    const rows = Array.isArray(dump.tables[table]) ? dump.tables[table]! : [];
-    const stmts: D1PreparedStatement[] = [];
+    const rows = dump.tables[table];
+    if (!Array.isArray(rows)) throw invalid(`جدول ${table} آرایه نیست`);
+    let count = 0;
     for (const row of rows) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        throw invalid(`ردیف نامعتبر در ${table}`);
+      }
+      for (const [k, v] of Object.entries(row)) {
+        if (v !== null && typeof v !== "string" && !(typeof v === "number" && Number.isFinite(v))) {
+          throw invalid(`مقدار غیراسکالر در ${table}.${k}`);
+        }
+      }
+      for (const req of notNullByTable.get(table) ?? []) {
+        if (!(req in row) || row[req] === null || row[req] === undefined) {
+          throw invalid(`ستون الزامی ${table}.${req} خالی است`);
+        }
+      }
       const useCols = cols.filter((c) => c in row);
       if (useCols.length === 0) continue;
       const ph = useCols.map(() => "?").join(", ");
-      stmts.push(
+      insertStmts.push(
         env.DB.prepare(
           `INSERT INTO "${table}" (${useCols.map((c) => `"${c}"`).join(", ")}) VALUES (${ph})`
         ).bind(...useCols.map((c) => row[c] ?? null))
       );
+      count++;
     }
-    await chunk(stmts);
-    restored[table] = stmts.length;
+    restored[table] = count;
+  }
+
+  // Delete children before parents, then insert parents before children.
+  // One DB.batch (transactional) when the whole restore fits a sane batch
+  // size => all-or-nothing. Larger restores fall back to 50-statement
+  // batches, but only after the full validation above.
+  const allStmts = [
+    ...[...ordered].reverse().map((t) => env.DB.prepare(`DELETE FROM "${t}"`)),
+    ...insertStmts,
+  ];
+  const SINGLE_BATCH_MAX = 1000;
+  if (allStmts.length <= SINGLE_BATCH_MAX) {
+    if (allStmts.length > 0) await env.DB.batch(allStmts);
+  } else {
+    for (let i = 0; i < allStmts.length; i += 50) {
+      await env.DB.batch(allStmts.slice(i, i + 50));
+    }
   }
 
   logEvent("info", "backup_restore_completed", {
@@ -215,24 +265,26 @@ export async function runFullBackup(
   try {
     // 1. Export every table (dynamic discovery) to UTF-8 BOM CSV, plus a
     //    single full JSON dump that restoreFromBackupDump can replay.
-    const dumpTables: FullBackupDump["tables"] = {};
+    // Memory: serialize each table to its CSV + JSON fragment, then let the
+    // row objects go — never hold rows + CSVs + a second full JSON object
+    // graph at once. The Drive payload format is unchanged.
+    const jsonTableParts: string[] = [];
     for (const table of await listBackupTables(env)) {
       const rows = await fetchAllRows(env, table);
-      dumpTables[table] = rows;
       rowCounts[table] = rows.length;
       files.push({
         name: `${table}_${localDate}.csv`,
         mimeType: "text/csv;charset=utf-8",
         content: buildCsvFromObjects(rows, true),
       });
+      jsonTableParts.push(`${JSON.stringify(table)}:${JSON.stringify(rows)}`);
     }
     files.push({
       name: `full_backup_${localDate}.json`,
       mimeType: "application/json;charset=utf-8",
-      content: JSON.stringify(
-        { version: 1, exported_at: startedAt, tables: dumpTables } satisfies FullBackupDump
-      ),
+      content: `{"version":1,"exported_at":${JSON.stringify(startedAt)},"tables":{${jsonTableParts.join(",")}}}`,
     });
+    jsonTableParts.length = 0;
 
     // 2. Dual trading CSVs (personal with psychology + external clean)
     const [personalTradesCsv, externalTradesCsv] = await Promise.all([
@@ -260,7 +312,7 @@ export async function runFullBackup(
     files.push({
       name: `ai_daily_digest_${localDate}.json`,
       mimeType: "application/json;charset=utf-8",
-      content: JSON.stringify(digest, null, 2),
+      content: JSON.stringify(digest),
     });
 
     // 4. Write to Cloudflare R2 (durable secondary backup)
@@ -283,17 +335,20 @@ export async function runFullBackup(
     // 5. Push to Google Drive via hardened Apps Script Web App
     if (env.GDRIVE_WEBHOOK_URL && env.GDRIVE_BACKUP_SECRET) {
       try {
+        // Blob parts: avoids materializing one extra full-payload string
+        // copy on top of the per-file contents. Wire format is identical.
+        const bodyParts: string[] = [
+          `{"secret":${JSON.stringify(env.GDRIVE_BACKUP_SECRET)},"folder_date":${JSON.stringify(localDate)},"exported_at":${JSON.stringify(startedAt)},"mode":"daily_overwrite","files":[`,
+        ];
+        files.forEach((f, i) => {
+          bodyParts.push((i > 0 ? "," : "") + JSON.stringify(f));
+        });
+        bodyParts.push("]}");
         const res = await fetch(env.GDRIVE_WEBHOOK_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           redirect: "follow",
-          body: JSON.stringify({
-            secret: env.GDRIVE_BACKUP_SECRET,
-            folder_date: localDate,
-            exported_at: startedAt,
-            mode: "daily_overwrite",
-            files,
-          }),
+          body: new Blob(bodyParts, { type: "application/json" }),
         });
 
         const text = await res.text();
@@ -349,11 +404,11 @@ export async function runFullBackup(
       const icon = status === "ok" ? "✅" : status === "partial" ? "⚠️" : "❌";
       const summary =
         `${icon} <b>بکاپ روزانه (${localDate})</b>\n` +
-        `وضعیت: <code>${status}</code>\n` +
-        `Google Drive: <code>${gdriveStatus}</code>\n` +
-        (r2Prefix ? `R2: <code>${r2Prefix}</code>\n` : "") +
+        `وضعیت: <code>${escapeHtml(status)}</code>\n` +
+        `Google Drive: <code>${escapeHtml(gdriveStatus)}</code>\n` +
+        (r2Prefix ? `R2: <code>${escapeHtml(r2Prefix)}</code>\n` : "") +
         `تریدها: ${rowCounts.trades ?? 0} | خواب: ${rowCounts.sleep_logs ?? 0} | غذا: ${rowCounts.meal_logs ?? 0} | تمرین: ${rowCounts.workout_sessions ?? 0} | مالی: ${rowCounts.finance_logs ?? 0}` +
-        (errorMessage ? `\nخطا: ${errorMessage}` : "");
+        (errorMessage ? `\nخطا: ${escapeHtml(errorMessage)}` : "");
       await sendTelegramMessage(env.BOT_TOKEN, chatId, summary);
     }
 
@@ -371,7 +426,7 @@ export async function runFullBackup(
       await sendTelegramMessage(
         env.BOT_TOKEN,
         chatId,
-        `❌ <b>بکاپ روزانه ناموفق بود</b>\nخطا: ${msg.slice(0, 300)}`
+        `❌ <b>بکاپ روزانه ناموفق بود</b>\nخطا: ${escapeHtml(msg.slice(0, 300))}`
       );
     }
     return {

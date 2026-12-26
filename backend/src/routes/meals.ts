@@ -8,7 +8,7 @@ import {
   parsePositiveIntId,
   updateMealSchema,
 } from "../lib/validation.ts";
-import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
 
 export async function listMeals(request: Request, env: Env) {
   const { limit, beforeId } = parsePageParams(request, 30);
@@ -19,10 +19,11 @@ export async function listMeals(request: Request, env: Env) {
      ORDER BY timestamp DESC, id DESC
      LIMIT ?`
   )
-    .bind(...cursor.binds, limit)
+    .bind(...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
 
-  return { ok: true, items: res.results, ...pageMeta(res.results, limit) };
+  const { items, ...meta } = pageSlice(res.results, limit);
+  return { ok: true, items, ...meta };
 }
 
 export async function createMeal(request: Request, env: Env, tz: string) {

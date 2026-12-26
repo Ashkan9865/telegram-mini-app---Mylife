@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { CloudUpload, Sparkles, AlertTriangle, CheckCircle2, Trash2, Eye, ShieldCheck } from "lucide-react";
 import { api } from "../lib/api";
-import { formatDateShort, formatTime } from "../lib/format";
+import { backupStatusFa, destinationFa, formatDateShort, formatTime } from "../lib/format";
 import { haptic } from "../lib/telegram";
 import { SectionTitle, SubmitButton } from "../components/ui";
 
@@ -103,15 +103,19 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewConfirmed, setPreviewConfirmed] = useState(false);
   const [serverPreview, setServerPreview] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [destinations, setDestinations] = useState<{ r2?: boolean; gdrive?: boolean }>({});
   const [previewLoading, setPreviewLoading] = useState(false);
 
   const load = useCallback(async () => {
     // allSettled: backups/digest/reports fail independently.
-    const [b, d, r] = await Promise.allSettled([
+    const [b, d, r, bs] = await Promise.allSettled([
       api.get<{ ok: true; items: BackupRun[] }>("/api/backups"),
       api.get<{ ok: true; days: DigestDay[] }>("/api/analytics/digest"),
       api.get<{ ok: true; ai_configured: boolean; data_level?: number; items: AiReport[] }>("/api/ai/reports"),
+      api.get<{ ok: true; destinations?: { r2?: boolean; gdrive?: boolean } }>("/api/backups/status"),
     ]);
+    if (bs.status === "fulfilled" && bs.value.destinations) setDestinations(bs.value.destinations);
     const errs: Record<string, string> = {};
     const msg = (x: PromiseRejectedResult, fallback: string) =>
       x.reason instanceof Error ? x.reason.message : fallback;
@@ -135,11 +139,12 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
   useEffect(() => {
     setPreviewConfirmed(false);
     setServerPreview(null);
+    setPreviewError("");
   }, [dataLevel, selectedDays, selectedFocus]);
 
   async function changeDataLevel(level: 1 | 2 | 3) {
     setDataLevel(level);
-    if (level === 3) setPreviewOpen(true);
+    if (level === 3) void openPreview(level);
     try {
       await api.put("/api/settings/ai-data-level", { level });
       onToast("سطح داده ارسالی به Gemini ذخیره شد");
@@ -148,20 +153,24 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
     }
   }
 
-  /** Try the server-side exact preview; degrade to the client summary. */
-  async function openPreview() {
+  /** Real server-side exact preview: GET /api/ai/preview?days&focus&data_level.
+   *  Failure is shown, not silently replaced by the client summary. */
+  async function openPreview(levelOverride?: 1 | 2 | 3) {
     setPreviewOpen(true);
     setPreviewLoading(true);
+    setPreviewError("");
     try {
       const r = await api.get<Record<string, unknown>>(
-        `/api/ai/preview?days=${selectedDays}&focus=${selectedFocus}&data_level=${dataLevel}`
+        `/api/ai/preview?days=${selectedDays}&focus=${selectedFocus}&data_level=${levelOverride ?? dataLevel}`
       );
-      const payload = (r.preview ?? r.data ?? r) as unknown;
+      const payload = (r.preview_text ?? r.preview ?? r.text ?? r.digest ?? r.data ?? r) as unknown;
       setServerPreview(
-        typeof payload === "string" ? payload : JSON.stringify(payload, null, 2).slice(0, 6000)
+        typeof payload === "string" ? payload : JSON.stringify(payload, null, 2).slice(0, 8000)
       );
-    } catch {
-      setServerPreview(null); // endpoint absent: client summary below is the preview
+    } catch (err) {
+      setServerPreview(null);
+      setPreviewConfirmed(false);
+      setPreviewError(err instanceof Error ? err.message : "پیش‌نمایش سرور در دسترس نیست");
     } finally {
       setPreviewLoading(false);
     }
@@ -214,7 +223,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
     try {
       const res = await api.post<{ ok: boolean; status: string; gdriveStatus: string }>("/api/backups/run");
       haptic(res.ok ? "success" : "error");
-      onToast(`بکاپ انجام شد (${res.status})`, !res.ok);
+      onToast(`بکاپ انجام شد (${backupStatusFa(res.status)})`, !res.ok);
       await load();
     } catch (err) {
       haptic("error");
@@ -253,11 +262,11 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
       <div className="flex items-start justify-between gap-2">
         <div>
           <h3 className="text-sm font-bold text-zinc-100">{report.headline}</h3>
-          <div className="text-[11px] text-zinc-500 mt-0.5 tabular-nums">
+          <div className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
             {dateOnlyLabel(report.range_from)} تا {dateOnlyLabel(report.range_to)} • {FOCUS_LABELS[report.focus]}
             {report.data_level ? ` • سطح داده ${report.data_level}` : ""} • ساخته‌شده {dtLabel(report.created_at)}
           </div>
-          <div dir="ltr" className="text-[11px] text-zinc-600 text-right">{report.model}</div>
+          <div dir="ltr" className="text-[11px] text-zinc-400 text-right">{report.model}</div>
         </div>
         {confirmDeleteReportId === report.id ? (
           <div className="flex items-center gap-1.5 shrink-0">
@@ -292,7 +301,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
                   <span className={`text-[11px] px-1.5 py-0.5 rounded border ${st.cls}`}>{st.label}</span>
                 </div>
                 <div className="text-xs text-zinc-200 leading-relaxed">{c.finding}</div>
-                <div className="text-[11px] text-zinc-500">{c.evidence}{typeof c.sample_size === "number" ? ` • نمونه: ${c.sample_size}` : ""}</div>
+                <div className="text-[11px] text-zinc-400">{c.evidence}{typeof c.sample_size === "number" ? ` • نمونه: ${c.sample_size}` : ""}</div>
               </div>
             );
           })}
@@ -325,7 +334,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
       )}
 
       {isLatest && report.confidence_note && (
-        <div className="text-[11px] text-zinc-500 italic border-t border-zinc-800 pt-2">
+        <div className="text-[11px] text-zinc-400 italic border-t border-zinc-800 pt-2">
           {report.confidence_note}
         </div>
       )}
@@ -406,7 +415,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
               </button>
             ))}
           </div>
-          <p className="text-[11px] text-zinc-500 leading-relaxed">
+          <p className="text-[11px] text-zinc-400 leading-relaxed">
             سطح ۲ پیش‌فرض است: نام غذا و یادداشت خام ارسال نمی‌شود و به‌جای آن برچسب‌هایی مثل سنگین/سبک، پروتئین بالا، کافئین‌دار و استرس/خستگی می‌رود تا ارتباط‌سنجی حفظ شود.
           </p>
         </div>
@@ -452,14 +461,17 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
                 <pre dir="ltr" className="max-h-56 overflow-auto rounded-xl bg-black/50 border border-zinc-800 p-2.5 text-[11px] leading-5 whitespace-pre-wrap break-words">{serverPreview}</pre>
               </div>
             ) : (
-              <p className="text-[11px] text-zinc-500">
-                پیش‌نمایش دقیق سمت سرور در دسترس نیست؛ خلاصه بالا بر اساس سطح انتخابی و داده‌های همین صفحه است.
+              <p role="alert" className="text-[11px] text-rose-300 leading-6">
+                پیش‌نمایش دقیق سرور گرفته نشد{previewError ? `: ${previewError}` : ""}.
+                خلاصه بالا فقط توضیح کلی سطح است، نه متن واقعی ارسالی.
+                {dataLevel === 3 ? " تا پیش‌نمایش واقعی نیاید، تأیید سطح ۳ ممکن نیست." : ""}
               </p>
             )}
             {dataLevel === 3 && (
               <label className="flex items-center gap-2.5 min-h-11 rounded-xl border border-rose-500/40 bg-rose-600/10 px-3 cursor-pointer">
                 <input type="checkbox" className="w-5 h-5 accent-rose-500"
-                  checked={previewConfirmed}
+                  disabled={!serverPreview}
+                  checked={previewConfirmed && Boolean(serverPreview)}
                   onChange={(e) => setPreviewConfirmed(e.target.checked)} />
                 <span className="font-semibold text-rose-100">
                   دیدم؛ متن کامل یادداشت‌ها و احساساتم به Gemini ارسال شود
@@ -516,13 +528,15 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         {backups[0] && (
           <p className="text-xs text-zinc-400">
             آخرین بکاپ: <b className="text-zinc-200">{dtLabel(backups[0].started_at)}</b>
-            {" • وضعیت: "}<b className={backups[0].status === "ok" ? "text-emerald-300" : "text-amber-300"}>{backups[0].status}</b>
-            {" • Drive: "}{backups[0].gdrive_status || "—"}
+            {" • وضعیت: "}<b className={backups[0].status === "ok" ? "text-emerald-300" : "text-amber-300"}>{backupStatusFa(backups[0].status)}</b>
+            {" • Drive: "}{backupStatusFa(backups[0].gdrive_status)}
           </p>
         )}
         <p className="text-xs text-zinc-400 leading-relaxed">
           کرون خودکار هر شب ساعت ۲۳:۰۰ به وقت تهران، تمام جداول را بدون برش <code dir="ltr">LIMIT</code> به فرمت CSV (با UTF-8 BOM) همراه با
-          دو خروجی ترید (کامل و تمیز) و فایل <code dir="ltr">ai_daily_digest.json</code> در R2 و Google Drive ذخیره می‌کند.
+          دو خروجی ترید (کامل و تمیز) و فایل <code dir="ltr">ai_daily_digest.json</code> ذخیره می‌کند.
+          مقصدها الان: Google Drive {destinationFa(destinations.gdrive)}، R2 {destinationFa(destinations.r2)}.
+          {destinations.r2 ? "" : " تا وقتی R2 فعال نشود، بکاپ فقط روی Google Drive می‌نشیند."}
         </p>
         <SubmitButton variant="sky" loading={running} onClick={runBackupNow}>
           اجرای دستی بکاپ همین الان
@@ -536,7 +550,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         {loading ? (
           <div className="space-y-2">{[1, 2, 3].map((i) => <div key={i} className="skeleton h-16 rounded-3xl" />)}</div>
         ) : days.length === 0 ? (
-          <div className="card p-5 text-center text-xs text-zinc-500">هنوز داده‌ای برای تحلیل موجود نیست.</div>
+          <div className="card p-5 text-center text-xs text-zinc-400">هنوز داده‌ای برای تحلیل موجود نیست.</div>
         ) : (
           days.map((d) => (
             <div key={d.date} className="card p-3 text-xs flex items-center justify-between gap-2">
@@ -552,7 +566,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
                 <div dir="ltr" className={`font-bold ${(d.trading?.net_pnl_usdt ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                   {d.trading && d.trading.trades_count > 0 ? `${d.trading.net_pnl_usdt >= 0 ? "+" : ""}${d.trading.net_pnl_usdt}$` : "—"}
                 </div>
-                <div className="text-[11px] text-zinc-500">انضباط: {d.trading?.avg_rule_adherence ?? "—"}</div>
+                <div className="text-[11px] text-zinc-400">انضباط: {d.trading?.avg_rule_adherence ?? "—"}</div>
               </div>
             </div>
           ))
@@ -563,7 +577,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
       <div className="space-y-2">
         <SectionTitle>تاریخچه اجراهای بکاپ</SectionTitle>
         {backups.length === 0 ? (
-          <div className="card p-5 text-center text-xs text-zinc-500">هنوز بکاپی اجرا نشده است.</div>
+          <div className="card p-5 text-center text-xs text-zinc-400">هنوز بکاپی اجرا نشده است.</div>
         ) : (
           backups.map((b) => (
             <div key={b.id} className="card p-3 text-xs space-y-1">
@@ -578,10 +592,10 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
                       ? "bg-amber-500/20 text-amber-300"
                       : "bg-rose-500/20 text-rose-300"
                 }`}>
-                  {b.status}
+                  {backupStatusFa(b.status)}
                 </span>
               </div>
-              <div className="text-[11px] text-zinc-400">Drive: {b.gdrive_status || "—"}{b.r2_prefix ? <> • R2: <span dir="ltr">{b.r2_prefix}</span></> : null}</div>
+              <div className="text-[11px] text-zinc-400">Drive: {backupStatusFa(b.gdrive_status)}{b.r2_prefix ? <> • R2: <span dir="ltr">{b.r2_prefix}</span></> : " • R2: —"}</div>
               {b.error_message && <div className="text-[11px] text-rose-300">{b.error_message}</div>}
             </div>
           ))

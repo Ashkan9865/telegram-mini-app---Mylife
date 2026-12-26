@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Trash2, Dumbbell, Pencil, X } from "lucide-react";
 import { api } from "../lib/api";
 import { datetimeLocalValue, formatDateShort, formatDuration, formatNum, formatTime, fromDatetimeLocal } from "../lib/format";
@@ -14,16 +14,29 @@ const HISTORY_PAGE = 15;
 const dtLabel = (iso?: string | null) => (iso ? `${formatDateShort(iso)} • ${formatTime(iso)}` : "—");
 const dateOnlyLabel = (d?: string | null) => (d ? formatDateShort(d) : "—");
 
+// Per-pill daily target / per-dose count live in app_lists meta_json,
+// surfaced by GET /api/lists as `meta` (edited in SectionSettings).
+type PillMeta = { daily_target?: number; dose?: number };
+type GymListItem = { id: number; value: string; label?: string; meta?: PillMeta };
+type WellnessLog = { id: number; kind: string; name: string; amount?: number | null; unit?: string; timestamp?: string };
+const pillMeta = (x: GymListItem): PillMeta => (x.meta && typeof x.meta === "object" ? x.meta : {});
+const positiveOr = (v: unknown, fallback: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
 
 export function GymTab({ onToast }: { onToast: ToastFn }) {
   const [active, setActive] = useState<WorkoutSession | null>(null);
   const [exercises, setExercises] = useState<WorkoutExercise[]>([]);
   const [history, setHistory] = useState<WorkoutSession[]>([]);
-  const [lists, setLists] = useState<Record<string, { id: number; value: string; label?: string }[]>>({});
+  const [lists, setLists] = useState<Record<string, GymListItem[]>>({});
   const [split, setSplit] = useState<"exercise_push" | "exercise_pull" | "exercise_legs">("exercise_push");
-  const [wellness, setWellness] = useState<{ id: number; kind: string; name: string; timestamp?: string }[]>([]);
+  const [wellness, setWellness] = useState<WellnessLog[]>([]);
   const [loading, setLoading] = useState(true);
-  const [waterGoal, setWaterGoal] = useState(8);
+  // Customizable exercise-category names (ui_defaults gym_*_name).
+  const [gymNames, setGymNames] = useState({ push: "Push", pull: "Pull", legs: "Legs" });
+  const gymNamesRef = useRef(gymNames);
   const [loadErr, setLoadErr] = useState("");
   const [historyErr, setHistoryErr] = useState("");
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
@@ -32,7 +45,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
   const [highlightId, setHighlightId] = useState<number | null>(null);
 
   // Pre-workout check-in: no fake score defaults (untouched = null).
-  const [workoutType, setWorkoutType] = useState("بالاتنه / Push");
+  const [workoutType, setWorkoutType] = useState("Push");
   const [preEnergy, setPreEnergy] = useState<number | null>(null);
   const [preStress, setPreStress] = useState<number | null>(null);
   const [preMood, setPreMood] = useState("");
@@ -67,6 +80,17 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
   const [editPostMood, setEditPostMood] = useState("");
   const [editNote, setEditNote] = useState("");
 
+  // Edit / delete today's pill logs
+  const [editingPill, setEditingPill] = useState<WellnessLog | null>(null);
+  const [pillName, setPillName] = useState("");
+  const [pillAmount, setPillAmount] = useState("1");
+  const [pillTime, setPillTime] = useState("");
+  const [confirmDeletePillId, setConfirmDeletePillId] = useState<number | null>(null);
+  const [confirmDeleteSupplementId, setConfirmDeleteSupplementId] = useState<number | null>(null);
+  const [busyWellness, setBusyWellness] = useState<Record<string, boolean>>({});
+  const setsTouchedRef = useRef(false);
+  const repsTouchedRef = useRef(false);
+
   const scoreRestore = (v: unknown, set: (n: number | null) => void) => {
     if (typeof v === "number" || v === null) set(v as number | null);
   };
@@ -74,7 +98,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
     "gym-pre",
     { workoutType, preEnergy, preStress, preMood, preNote },
     preMood.trim() !== "" || preNote.trim() !== "" || preEnergy !== null || preStress !== null ||
-      workoutType !== "بالاتنه / Push",
+      workoutType !== gymNames.push,
     (d) => {
       if (typeof d.workoutType === "string") setWorkoutType(d.workoutType);
       scoreRestore(d.preEnergy, setPreEnergy);
@@ -112,7 +136,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
     const [act, hist, li, we, de] = await Promise.allSettled([
       api.get<{ ok: true; session: WorkoutSession | null; exercises: WorkoutExercise[] }>("/api/workout/active"),
       api.get<{ ok: true; items: WorkoutSession[] }>(`/api/workouts?limit=${HISTORY_PAGE}`),
-      api.getCached<{ ok: true; lists: Record<string, { id: number; value: string; label?: string }[]> }>("/api/lists"),
+      api.getCached<{ ok: true; lists: Record<string, GymListItem[]> }>("/api/lists"),
       api.get<{ ok: true; items: typeof wellness }>("/api/wellness"),
       api.getCached<{ ok: true; defaults?: Record<string, unknown> }>("/api/settings/defaults"),
     ]);
@@ -130,9 +154,28 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
     if (li.status === "fulfilled") setLists(li.value?.lists ?? {});
     if (we.status === "fulfilled") setWellness(Array.isArray(we.value?.items) ? we.value.items : []);
     if (de.status === "fulfilled" && de.value?.defaults) {
-      setSets(String(de.value.defaults.default_sets ?? 3));
-      setReps(String(de.value.defaults.default_reps ?? 10));
-      setWaterGoal(Number(de.value.defaults.water_goal ?? 8));
+      // Defaults only seed untouched fields; a background reload (after a
+      // pill/supplement tap) must never reset typed sets/reps.
+      if (!setsTouchedRef.current) setSets(String(de.value.defaults.default_sets ?? 3));
+      if (!repsTouchedRef.current) setReps(String(de.value.defaults.default_reps ?? 10));
+      const nameOr = (v: unknown, fallback: string) =>
+        typeof v === "string" && v.trim() ? v.trim() : fallback;
+      const names = {
+        push: nameOr(de.value.defaults.gym_push_name, "Push"),
+        pull: nameOr(de.value.defaults.gym_pull_name, "Pull"),
+        legs: nameOr(de.value.defaults.gym_legs_name, "Legs"),
+      };
+      const prevNames = gymNamesRef.current;
+      gymNamesRef.current = names;
+      setGymNames(names);
+      // Follow a renamed category if the current type is still that
+      // category (incl. legacy defaults); keep free-typed types as-is.
+      setWorkoutType((prev) =>
+        prev === prevNames.push || prev === "بالاتنه / Push" ? names.push
+        : prev === prevNames.pull ? names.pull
+        : prev === prevNames.legs || prev === "Legs / پا" ? names.legs
+        : prev
+      );
     }
     setLoading(false);
   }, []);
@@ -202,6 +245,8 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
       setExName("");
       setRpe("");
       setWeight("0");
+      setsTouchedRef.current = false;
+      repsTouchedRef.current = false;
       await load();
     } catch (err) {
       haptic("error");
@@ -214,19 +259,34 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
   function startEditExercise(ex: WorkoutExercise) {
     setEditingExercise(ex);
     setExName(ex.exercise_name); setSets(String(ex.sets)); setReps(String(ex.reps));
+    setsTouchedRef.current = true; repsTouchedRef.current = true;
     setWeight(String(ex.weight)); setRpe(ex.rpe != null ? String(ex.rpe) : "");
   }
 
   async function removeExercise(id: number) {
     // Exercise delete is a hard delete server-side (no restore resource),
-    // so it asks for an explicit second tap instead of offering Undo.
+    // so Undo re-creates the row from the snapshot kept here.
     setConfirmDeleteExerciseId(null);
     const idx = exercises.findIndex((x) => x.id === id);
     const removed = exercises[idx];
     setExercises((prev) => prev.filter((x) => x.id !== id));
     try {
       await api.del(`/api/workout/exercise/${id}`);
-      onToast("حرکت حذف شد");
+      onToast("حرکت حذف شد", false, async () => {
+        if (!removed) return;
+        try {
+          await api.post("/api/workout/exercise", {
+            session_id: removed.session_id,
+            exercise_name: removed.exercise_name,
+            sets: removed.sets, reps: removed.reps, weight: removed.weight,
+            weight_unit: removed.weight_unit, rpe: removed.rpe, note: removed.note ?? "",
+          });
+          onToast("حرکت بازگردانده شد");
+          await load();
+        } catch (e) {
+          onToast(e instanceof Error ? e.message : "بازگردانی حرکت نشد (شاید جلسه بسته شده)", true);
+        }
+      });
     } catch (err) {
       if (removed) setExercises((prev) => {
         const next = [...prev];
@@ -331,15 +391,100 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
     }
   }
 
-  async function addWellness(kind: string, name: string) {
+  async function addSupplement(name: string) {
+    const key = `supplement:${name}`;
+    if (busyWellness[key]) return;
+    setBusyWellness((p) => ({ ...p, [key]: true }));
     try {
-      await api.post("/api/wellness", kind === "water"
-        ? { kind, name, amount: 1, unit: "لیوان" }
-        : { kind, name });
+      await api.post("/api/wellness", { kind: "supplement", name });
       haptic("success");
       await load();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "خطا در ثبت", true);
+      onToast(err instanceof Error ? err.message : "خطا در ثبت مکمل", true);
+    } finally {
+      setBusyWellness((p) => ({ ...p, [key]: false }));
+    }
+  }
+
+  async function addPill(x: GymListItem) {
+    const key = `pill:${x.value}`;
+    if (busyWellness[key]) return;
+    setBusyWellness((p) => ({ ...p, [key]: true }));
+    try {
+      await api.post("/api/wellness", {
+        kind: "pill",
+        name: x.value,
+        amount: positiveOr(pillMeta(x).dose, 1),
+        unit: "قرص",
+      });
+      haptic("success");
+      await load();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "خطا در ثبت قرص", true);
+    } finally {
+      setBusyWellness((p) => ({ ...p, [key]: false }));
+    }
+  }
+
+  function startEditPill(w: WellnessLog) {
+    setEditingPill(w);
+    setPillName(w.name);
+    setPillAmount(String(w.amount ?? 1));
+    setPillTime(w.timestamp ? datetimeLocalValue(w.timestamp) : "");
+  }
+  const editingKindLabel = editingPill?.kind === "supplement" ? "مکمل" : "قرص";
+
+  async function submitEditPill() {
+    if (!editingPill) return;
+    const amount = Number(pillAmount);
+    if (!pillName.trim()) { onToast(`نام ${editingKindLabel} را وارد کن`, true); return; }
+    if (!Number.isFinite(amount) || amount <= 0) { onToast("تعداد باید بیشتر از صفر باشد", true); return; }
+    const tsIso = pillTime ? fromDatetimeLocal(pillTime) ?? undefined : undefined;
+    if (pillTime && !tsIso) { onToast("ساعت معتبر نیست", true); return; }
+    setSaving(true);
+    try {
+      await api.patch(`/api/wellness/${editingPill.id}`, {
+        kind: editingPill.kind,
+        name: pillName.trim(),
+        amount,
+        unit: editingPill.unit || (editingPill.kind === "pill" ? "قرص" : ""),
+        ...(tsIso ? { timestamp: tsIso } : {}),
+      });
+      haptic("success");
+      setEditingPill(null);
+      onToast(`${editingKindLabel} ویرایش شد`);
+      await load();
+    } catch (err) {
+      haptic("error");
+      onToast(err instanceof Error ? err.message : `خطا در ویرایش ${editingKindLabel}`, true);
+    } finally { setSaving(false); }
+  }
+
+  async function removePill(w: WellnessLog) {
+    setConfirmDeletePillId(null);
+    setConfirmDeleteSupplementId(null);
+    const kindLabel = w.kind === "supplement" ? "مکمل" : "قرص";
+    const idx = wellness.findIndex((x) => x.id === w.id);
+    setWellness((prev) => prev.filter((x) => x.id !== w.id));
+    try {
+      await api.del(`/api/wellness/${w.id}`);
+      haptic("success");
+      onToast(`${kindLabel} حذف شد`, false, async () => {
+        try {
+          await api.post(`/api/restore/wellness/${w.id}`);
+          onToast(`${kindLabel} بازگردانده شد`);
+          await load();
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "بازگردانی ناموفق بود", true);
+        }
+      });
+    } catch (err) {
+      setWellness((prev) => {
+        const next = [...prev];
+        next.splice(Math.max(0, idx), 0, w);
+        return next;
+      });
+      onToast(err instanceof Error ? err.message : `خطا در حذف ${kindLabel}`, true);
     }
   }
 
@@ -348,42 +493,47 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
   const splitBtn = (k: typeof split, l: string, onPick?: () => void) => (
     <button key={k} type="button" aria-pressed={split === k}
       onClick={() => { setSplit(k); onPick?.(); }}
-      className={`min-h-11 rounded-xl text-xs border ${split === k ? "bg-rose-600 text-white" : "border-zinc-800 text-zinc-400"}`}>{l}</button>
+      className={`min-h-11 rounded-xl text-xs border ${split === k ? "bg-indigo-600 border-indigo-400 text-white font-bold" : "border-zinc-800 text-zinc-400"}`}>{l}</button>
   );
+
+  const supplementLogs = wellness.filter((w) => w.kind === "supplement");
+  const pillLogs = wellness.filter((w) => w.kind === "pill");
+  const pillTaken = (x: GymListItem) =>
+    pillLogs.filter((w) => w.name === x.value).reduce((sum, w) => sum + (w.amount ?? 1), 0);
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between"><h2 className="text-base font-extrabold">🏋️ باشگاه</h2>
       <SectionSettings title="باشگاه" onToast={onToast} onChanged={load}
-        groups={[{title:"حرکات Push",source:"app",kind:"exercise_push"},{title:"حرکات Pull",source:"app",kind:"exercise_pull"},{title:"حرکات پا (Legs)",source:"app",kind:"exercise_legs"},{title:"مکمل‌ها",source:"app",kind:"supplement"},{title:"قرص‌ها",source:"app",kind:"pill"}]}
-        defaults={[{key:"default_sets",label:"ست پیش‌فرض"},{key:"default_reps",label:"تکرار پیش‌فرض"},{key:"water_goal",label:"هدف لیوان آب روزانه"}]} /></div>
+        groups={[{title:`حرکات ${gymNames.push}`,source:"app",kind:"exercise_push"},{title:`حرکات ${gymNames.pull}`,source:"app",kind:"exercise_pull"},{title:`حرکات ${gymNames.legs}`,source:"app",kind:"exercise_legs"},{title:"مکمل‌ها",source:"app",kind:"supplement"},{title:"قرص‌ها",source:"app",kind:"pill"}]}
+        defaults={[{key:"default_sets",label:"ست پیش‌فرض"},{key:"default_reps",label:"تکرار پیش‌فرض"},{key:"gym_push_name",label:"نام دسته اول تمرین",type:"text"},{key:"gym_pull_name",label:"نام دسته دوم تمرین",type:"text"},{key:"gym_legs_name",label:"نام دسته سوم تمرین",type:"text"}]} /></div>
       {loadErr && <div className="glass p-4 text-xs text-rose-200 flex items-center justify-between gap-2"><span>{loadErr}</span><button type="button" className="min-h-11 px-4 rounded-xl bg-rose-600 text-white font-bold" onClick={() => { setLoadErr(""); setLoading(true); load(); }}>تلاش دوباره</button></div>}
       {!active ? (
         <div className="card p-4 space-y-3.5">
           <SectionTitle>شروع جلسه باشگاه (چک‌این ورود)</SectionTitle>
           <div className="grid grid-cols-3 gap-2">
-            {splitBtn("exercise_push", "Push", () => setWorkoutType("Push"))}
-            {splitBtn("exercise_pull", "Pull", () => setWorkoutType("Pull"))}
-            {splitBtn("exercise_legs", "Legs / پا", () => setWorkoutType("Legs / پا"))}
+            {splitBtn("exercise_push", gymNames.push, () => setWorkoutType(gymNames.push))}
+            {splitBtn("exercise_pull", gymNames.pull, () => setWorkoutType(gymNames.pull))}
+            {splitBtn("exercise_legs", gymNames.legs, () => setWorkoutType(gymNames.legs))}
           </div>
           <label className="block text-[11px] text-zinc-400">نوع تمرین
             <input
               className="input-base mt-1 min-h-11"
-              placeholder="مثلاً Push / پا / هوازی"
+              placeholder={`مثلاً ${gymNames.push} / هوازی`}
               value={workoutType}
               onChange={(e) => setWorkoutType(e.target.value)}
             />
           </label>
-          <ScorePicker label="انرژی قبل تمرین" value={preEnergy} onChange={setPreEnergy} color="rose" />
-          <ScorePicker label="استرس قبل تمرین" value={preStress} onChange={setPreStress} color="amber" />
-          <p className="text-[11px] text-zinc-500">امتیازها پیش‌فرض ندارند؛ انتخاب‌نکردن یعنی ثبت‌نشده.</p>
+          <ScorePicker label="انرژی قبل تمرین" value={preEnergy} onChange={setPreEnergy} onClear={() => setPreEnergy(null)} color="rose" />
+          <ScorePicker label="استرس قبل تمرین" value={preStress} onChange={setPreStress} onClear={() => setPreStress(null)} color="amber" />
+          <p className="text-[11px] text-zinc-400">امتیازها پیش‌فرض ندارند؛ انتخاب‌نکردن یعنی ثبت‌نشده.</p>
           <label className="block text-[11px] text-zinc-400">حال و هوای قبل تمرین
             <input className="input-base mt-1 min-h-11" placeholder="اختیاری" value={preMood} onChange={(e) => setPreMood(e.target.value)} />
           </label>
           <label className="block text-[11px] text-zinc-400">یادداشت
             <input className="input-base mt-1 min-h-11" placeholder="اختیاری" value={preNote} onChange={(e) => setPreNote(e.target.value)} />
           </label>
-          <SubmitButton variant="danger" loading={saving} onClick={startSession}>
+          <SubmitButton variant="primary" loading={saving} onClick={startSession}>
             <span className="inline-flex items-center gap-1.5 justify-center">
               <Dumbbell className="w-4 h-4" /> ثبت ورود و شروع تمرین
             </span>
@@ -405,9 +555,9 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
             </div>
 
             <div className="grid grid-cols-3 gap-2">
-              {splitBtn("exercise_push", "Push")}
-              {splitBtn("exercise_pull", "Pull")}
-              {splitBtn("exercise_legs", "Legs")}
+              {splitBtn("exercise_push", gymNames.push)}
+              {splitBtn("exercise_pull", gymNames.pull)}
+              {splitBtn("exercise_legs", gymNames.legs)}
             </div>
             <form onSubmit={submitExercise} className="space-y-2.5">
               {editingExercise && (
@@ -423,14 +573,14 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
                 <SuggestionInput ariaLabel="نام حرکت" placeholder="مثلاً پرس سینه هالتر — پیشنهادها هنگام تایپ می‌آیند" value={exName} onChange={setExName}
                   suggestions={(lists[split] ?? []).map((x) => ({ value: x.value, label: x.label }))} />
               </div>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-2 min-[420px]:grid-cols-4 gap-1.5">
                 <label className="text-[11px] text-zinc-400 text-center">
                   ست
-                  <input dir="ltr" inputMode="numeric" className="input-base text-center mt-1 min-h-11 tabular-nums" value={sets} onChange={(e) => setSets(e.target.value)} />
+                  <input dir="ltr" inputMode="numeric" className="input-base text-center mt-1 min-h-11 tabular-nums" value={sets} onChange={(e) => { setsTouchedRef.current = true; setSets(e.target.value); }} />
                 </label>
                 <label className="text-[11px] text-zinc-400 text-center">
                   تکرار
-                  <input dir="ltr" inputMode="numeric" className="input-base text-center mt-1 min-h-11 tabular-nums" value={reps} onChange={(e) => setReps(e.target.value)} />
+                  <input dir="ltr" inputMode="numeric" className="input-base text-center mt-1 min-h-11 tabular-nums" value={reps} onChange={(e) => { repsTouchedRef.current = true; setReps(e.target.value); }} />
                 </label>
                 <label className="text-[11px] text-zinc-400 text-center">
                   وزنه (kg)
@@ -486,9 +636,9 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
 
           <div className="card p-4 space-y-3">
             <SectionTitle>چک‌این بعد تمرین و ثبت خروج</SectionTitle>
-            <ScorePicker label="انرژی بعد تمرین" value={postEnergy} onChange={setPostEnergy} color="emerald" />
-            <ScorePicker label="پمپ / کیفیت تمرین" value={postPump} onChange={setPostPump} color="indigo" />
-            <ScorePicker label="خستگی / کوفتگی" value={postSoreness} onChange={setPostSoreness} color="amber" />
+            <ScorePicker label="انرژی بعد تمرین" value={postEnergy} onChange={setPostEnergy} onClear={() => setPostEnergy(null)} color="emerald" />
+            <ScorePicker label="پمپ / کیفیت تمرین" value={postPump} onChange={setPostPump} onClear={() => setPostPump(null)} color="indigo" />
+            <ScorePicker label="خستگی / کوفتگی" value={postSoreness} onChange={setPostSoreness} onClear={() => setPostSoreness(null)} color="amber" />
             <label className="block text-[11px] text-zinc-400">احساس بعد تمرین
               <input className="input-base mt-1 min-h-11" placeholder="اختیاری" value={postMood} onChange={(e) => setPostMood(e.target.value)} />
             </label>
@@ -499,24 +649,109 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
         </>
       )}
 
-      <div className="card p-4 space-y-3"><SectionTitle>آب، مکمل و قرص امروز</SectionTitle>
-        <div className="flex flex-wrap gap-1.5">
-          <button type="button" className="min-h-11 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-medium"
-            onClick={() => addWellness("water", "آب")}>
-            💧 +۱ لیوان آب ({wellness.filter(w => w.kind === "water").length}/{waterGoal})
-          </button>
-          {(lists.supplement ?? []).map((x) => (
-            <button key={x.id} type="button" className="min-h-11 px-3.5 rounded-xl border border-zinc-800 text-xs"
-              onClick={() => addWellness("supplement", x.value)}>+ {x.label || x.value}</button>
-          ))}
-          {(lists.pill ?? []).map((x) => (
-            <button key={x.id} type="button" className="min-h-11 px-3.5 rounded-xl border border-zinc-800 text-xs"
-              onClick={() => addWellness("pill", x.value)}>💊 {x.label || x.value}</button>
-          ))}
-        </div>
-        {wellness.length > 0 && (
-          <div className="text-xs text-zinc-400 leading-6">
-            {wellness.map(w => w.timestamp ? `${w.name} (${formatTime(w.timestamp)})` : w.name).join(" • ")}
+      <div className="card p-4 space-y-3"><SectionTitle>مکمل‌های امروز</SectionTitle>
+        {(lists.supplement ?? []).length === 0 ? (
+          <p className="text-xs text-zinc-400">مکملی تعریف نشده؛ از «تنظیمات این بخش» اضافه کن.</p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {(lists.supplement ?? []).map((x) => (
+              <button key={x.id} type="button" disabled={busyWellness[`supplement:${x.value}`]}
+                className="min-h-11 px-3.5 rounded-xl border border-zinc-800 text-xs disabled:opacity-50"
+                onClick={() => addSupplement(x.value)}>+ {x.label || x.value}</button>
+            ))}
+          </div>
+        )}
+        {supplementLogs.length > 0 && (
+          <div className="space-y-1.5 pt-2 border-t border-zinc-800">
+            {supplementLogs.map((w) => (
+              <div key={w.id} className="flex items-center justify-between gap-2 bg-zinc-950/70 rounded-xl px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <div className="font-medium text-zinc-200 break-words">{w.name}</div>
+                  <div className="text-[11px] text-zinc-400 tabular-nums">
+                    {w.amount ? `${formatNum(w.amount)} ${w.unit || ""} • ` : ""}{w.timestamp ? formatTime(w.timestamp) : ""}
+                  </div>
+                </div>
+                {confirmDeleteSupplementId === w.id ? (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button type="button" onClick={() => removePill(w)}
+                      className="min-h-11 px-3 rounded-xl bg-rose-600 text-white text-[11px] font-bold">حذف قطعی؟</button>
+                    <button type="button" onClick={() => setConfirmDeleteSupplementId(null)}
+                      className="min-h-11 px-3 rounded-xl bg-zinc-800 text-zinc-200 text-[11px] font-bold">انصراف</button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button type="button" onClick={() => startEditPill(w)} aria-label={`ویرایش مکمل ${w.name}`}
+                      className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                      <Pencil className="w-4 h-4" /> ویرایش
+                    </button>
+                    <button type="button" onClick={() => setConfirmDeleteSupplementId(w.id)} aria-label={`حذف مکمل ${w.name}`}
+                      className="min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                      <Trash2 className="w-4 h-4" /> حذف
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card p-4 space-y-3"><SectionTitle>قرص‌های امروز</SectionTitle>
+        {(lists.pill ?? []).length === 0 ? (
+          <p className="text-xs text-zinc-400">قرصی تعریف نشده؛ از «تنظیمات این بخش» با هدف روزانه و تعداد هر نوبت اضافه کن.</p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {(lists.pill ?? []).map((x) => {
+              const meta = pillMeta(x);
+              const taken = pillTaken(x);
+              const target = positiveOr(meta.daily_target, 0);
+              const dose = positiveOr(meta.dose, 1);
+              const done = target > 0 && taken >= target;
+              return (
+                <button key={x.id} type="button" disabled={busyWellness[`pill:${x.value}`]}
+                  aria-label={`ثبت ${formatNum(dose)} قرص ${x.label || x.value}`}
+                  className={`min-h-11 px-3.5 rounded-xl border text-xs disabled:opacity-50 ${done ? "border-emerald-500/60 bg-emerald-500/10 text-emerald-200" : "border-zinc-800"}`}
+                  onClick={() => addPill(x)}>
+                  💊 {x.label || x.value} • <span className="tabular-nums">{formatNum(taken)}{target > 0 ? `/${formatNum(target)}` : ""}</span> قرص
+                  {dose !== 1 ? <span className="text-zinc-400"> (+{formatNum(dose)})</span> : null}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {pillLogs.length === 0 ? (
+          <p className="text-xs text-zinc-400">امروز قرصی ثبت نشده است.</p>
+        ) : (
+          <div className="space-y-1.5 pt-2 border-t border-zinc-800">
+            {pillLogs.map((w) => (
+              <div key={w.id} className="flex items-center justify-between gap-2 bg-zinc-950/70 rounded-xl px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <div className="font-medium text-zinc-200">💊 {w.name}</div>
+                  <div className="text-[11px] text-zinc-400 tabular-nums">
+                    {formatNum(w.amount ?? 1)} {w.unit || "قرص"}{w.timestamp ? ` • ${formatTime(w.timestamp)}` : ""}
+                  </div>
+                </div>
+                {confirmDeletePillId === w.id ? (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button type="button" onClick={() => removePill(w)}
+                      className="min-h-11 px-3 rounded-xl bg-rose-600 text-white text-[11px] font-bold">حذف قطعی؟</button>
+                    <button type="button" onClick={() => setConfirmDeletePillId(null)}
+                      className="min-h-11 px-3 rounded-xl bg-zinc-800 text-zinc-200 text-[11px] font-bold">انصراف</button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button type="button" onClick={() => startEditPill(w)} aria-label={`ویرایش ${w.name}`}
+                      className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                      <Pencil className="w-4 h-4" /> ویرایش
+                    </button>
+                    <button type="button" onClick={() => setConfirmDeletePillId(w.id)} aria-label={`حذف ${w.name}`}
+                      className="min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                      <Trash2 className="w-4 h-4" /> حذف
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -597,11 +832,11 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
               value={editCheckOut} onChange={(e) => setEditCheckOut(e.target.value)} />
           </label>
         </div>
-        <ScorePicker label="انرژی قبل تمرین" value={editPreEnergy} onChange={setEditPreEnergy} color="rose" />
-        <ScorePicker label="استرس قبل تمرین" value={editPreStress} onChange={setEditPreStress} color="amber" />
-        <ScorePicker label="انرژی بعد تمرین" value={editPostEnergy} onChange={setEditPostEnergy} color="emerald" />
-        <ScorePicker label="پمپ / کیفیت تمرین" value={editPostPump} onChange={setEditPostPump} color="indigo" />
-        <ScorePicker label="خستگی / کوفتگی" value={editPostSoreness} onChange={setEditPostSoreness} color="amber" />
+        <ScorePicker label="انرژی قبل تمرین" value={editPreEnergy} onChange={setEditPreEnergy} onClear={() => setEditPreEnergy(null)} color="rose" />
+        <ScorePicker label="استرس قبل تمرین" value={editPreStress} onChange={setEditPreStress} onClear={() => setEditPreStress(null)} color="amber" />
+        <ScorePicker label="انرژی بعد تمرین" value={editPostEnergy} onChange={setEditPostEnergy} onClear={() => setEditPostEnergy(null)} color="emerald" />
+        <ScorePicker label="پمپ / کیفیت تمرین" value={editPostPump} onChange={setEditPostPump} onClear={() => setEditPostPump(null)} color="indigo" />
+        <ScorePicker label="خستگی / کوفتگی" value={editPostSoreness} onChange={setEditPostSoreness} onClear={() => setEditPostSoreness(null)} color="amber" />
         <label className="block text-[11px] text-zinc-400">حال و هوای قبل تمرین
           <input className="input-base mt-1 min-h-11" value={editPreMood} onChange={(e) => setEditPreMood(e.target.value)} />
         </label>
@@ -612,6 +847,29 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
           <textarea className="input-base mt-1 min-h-14" value={editNote} onChange={(e) => setEditNote(e.target.value)} />
         </label>
         <SubmitButton loading={saving} onClick={submitEditSession}>ذخیره ویرایش جلسه</SubmitButton>
+      </BottomSheet>
+
+      {/* Edit today's pill log */}
+      <BottomSheet
+        open={Boolean(editingPill)}
+        title={`ویرایش ${editingKindLabel}${editingPill?.timestamp ? ` • ${formatTime(editingPill.timestamp)}` : ""}`}
+        onClose={() => setEditingPill(null)}
+      >
+        <div className="block text-[11px] text-zinc-400"><span className="block mb-1">نام {editingKindLabel}</span>
+          <SuggestionInput ariaLabel={`نام ${editingKindLabel}`} placeholder={`نام ${editingKindLabel}`} value={pillName} onChange={setPillName}
+            suggestions={((editingPill?.kind === "supplement" ? lists.supplement : lists.pill) ?? []).map((x) => ({ value: x.value, label: x.label }))} />
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="text-[11px] text-zinc-400">تعداد
+            <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums"
+              value={pillAmount} onChange={(e) => setPillAmount(e.target.value)} />
+          </label>
+          <label className="text-[11px] text-zinc-400">ساعت مصرف
+            <input dir="ltr" type="datetime-local" className="input-base mt-1 min-h-11 tabular-nums"
+              value={pillTime} onChange={(e) => setPillTime(e.target.value)} />
+          </label>
+        </div>
+        <SubmitButton loading={saving} disabled={!pillName.trim()} onClick={submitEditPill}>ذخیره ویرایش {editingKindLabel}</SubmitButton>
       </BottomSheet>
     </div>
   );

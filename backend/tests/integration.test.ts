@@ -7,7 +7,8 @@ import { cleanupIdempotencyKeys } from "../src/lib/idempotency.ts";
 import { createFinance, listFinance, updateFinance } from "../src/routes/finance.ts";
 import { createMeal, listMeals } from "../src/routes/meals.ts";
 import { createSleep, listSleep, updateSleep } from "../src/routes/sleep.ts";
-import { addTradeExit, createTrade, listTrades, updateTrade } from "../src/routes/trading.ts";
+import { addTradeExit, createTrade, generateTradesCsv, listTrades, updateTrade } from "../src/routes/trading.ts";
+import { runAiAnalysis } from "../src/services/ai.ts";
 import { startWorkout, updateWorkout } from "../src/routes/workout.ts";
 import {
   buildFullBackupDump,
@@ -88,6 +89,10 @@ class FakeD1 {
 const SCHEMA = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 const MIGRATION_0005 = readFileSync(
   new URL("../migrations/0005_dreams_awakenings_pagination.sql", import.meta.url),
+  "utf8"
+);
+const MIGRATION_0007 = readFileSync(
+  new URL("../migrations/0007_order_type_custom.sql", import.meta.url),
   "utf8"
 );
 
@@ -793,4 +798,668 @@ test("scheduled cron: backup run + idempotency cleanup", async () => {
   }[];
   assert.equal(runs.length, 1);
   assert.equal(runs[0]!.status, "not_configured"); // no R2/GDrive in test env
+});
+
+// --- Phase 9: UI defaults, app_lists meta, Muse API ------------------------
+
+test("defaults phase9: trading_field_order + gym names, validated", async () => {
+  const env = makeEnv();
+  const got = await api(env, "GET", "/api/settings/defaults");
+  assert.deepEqual(got.json.defaults.trading_field_order, [
+    "market",
+    "symbol",
+    "exchange",
+    "strategy",
+    "order_type",
+    "timeframe",
+  ]);
+  assert.equal(got.json.defaults.gym_push_name, "Push");
+  assert.equal(got.json.defaults.gym_pull_name, "Pull");
+  assert.equal(got.json.defaults.gym_legs_name, "Legs");
+  assert.equal(got.json.defaults.water_goal, 8); // kept for compat
+
+  const put = await api(env, "PUT", "/api/settings/defaults", {
+    trading_field_order: ["symbol", "market", "timeframe"],
+    gym_push_name: "سینه و سرشانه",
+  });
+  assert.equal(put.status, 200);
+  assert.deepEqual(put.json.defaults.trading_field_order, ["symbol", "market", "timeframe"]);
+  assert.equal(put.json.defaults.gym_push_name, "سینه و سرشانه");
+  assert.equal(put.json.defaults.gym_pull_name, "Pull"); // merged, not reset
+
+  for (const bad of [
+    { trading_field_order: ["symbol", "symbol"] }, // duplicate
+    { trading_field_order: ["bogus"] }, // unknown field
+    { trading_field_order: [] }, // empty
+    {
+      trading_field_order: [
+        "market",
+        "symbol",
+        "exchange",
+        "strategy",
+        "order_type",
+        "timeframe",
+        "market",
+      ],
+    }, // > 6
+    { gym_legs_name: "" },
+    { gym_legs_name: "x".repeat(41) },
+  ]) {
+    const res = await api(env, "PUT", "/api/settings/defaults", bad);
+    assert.equal(res.status, 400, JSON.stringify(bad));
+  }
+});
+
+test("app_lists meta: create/update merge, null clears, invalid rejected", async () => {
+  const env = makeEnv();
+  const created = await api(env, "POST", "/api/lists", {
+    kind: "supplement",
+    value: "کراتین مونوهیدرات",
+    meta: { daily_target: 1, dose: 5 },
+  });
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.json.meta, { daily_target: 1, dose: 5 });
+  const id = created.json.id;
+
+  // Partial meta patch merges: dose survives a daily_target-only update.
+  const patched = await api(env, "PATCH", `/api/lists/${id}`, {
+    meta: { daily_target: 2 },
+  });
+  assert.equal(patched.status, 200);
+  assert.deepEqual(patched.json.meta, { daily_target: 2, dose: 5 });
+
+  const lists = await api(env, "GET", "/api/lists");
+  const item = lists.json.items.find((i: any) => i.id === id);
+  assert.deepEqual(item.meta, { daily_target: 2, dose: 5 });
+  assert.deepEqual(lists.json.lists.supplement.find((i: any) => i.id === id).meta, item.meta);
+
+  // null clears one key; the other stays.
+  const cleared = await api(env, "PATCH", `/api/lists/${id}`, { meta: { dose: null } });
+  assert.deepEqual(cleared.json.meta, { daily_target: 2 });
+
+  // Re-creating (reactivating) without meta must not wipe stored meta.
+  await api(env, "DELETE", `/api/lists/${id}`);
+  const recreated = await api(env, "POST", "/api/lists", {
+    kind: "supplement",
+    value: "کراتین مونوهیدرات",
+  });
+  assert.deepEqual(recreated.json.meta, { daily_target: 2 });
+
+  for (const bad of [
+    { kind: "pill", value: "x", meta: { daily_target: "2" } },
+    { kind: "pill", value: "x", meta: { dose: -1 } },
+    { kind: "pill", value: "x", meta: { unknown_key: 1 } },
+  ]) {
+    const res = await api(env, "POST", "/api/lists", bad);
+    assert.equal(res.status, 400, JSON.stringify(bad));
+  }
+});
+
+const MUSE_TOKEN = "test-muse-token-0123456789abcdef-fedcba";
+
+async function museApi(
+  env: ReturnType<typeof makeEnv>,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {}
+) {
+  const req = new Request(`https://api.test${path}`, {
+    method,
+    headers: { "Content-Type": "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const res = await worker.fetch(req, env as never, { waitUntil() {} } as never);
+  return { status: res.status, json: (await res.json()) as Record<string, any> };
+}
+
+function museEnv() {
+  const env = makeEnv();
+  (env as Record<string, unknown>).MUSE_API_TOKEN = MUSE_TOKEN;
+  return env;
+}
+
+test("muse api auth: 503 unconfigured/short, 401 wrong/missing, 200 summary", async () => {
+  // No secret at all -> fail closed, even with a presented token.
+  const bare = makeEnv();
+  const unconfigured = await museApi(bare, "GET", "/api/muse/summary", undefined, {
+    "X-Muse-Token": MUSE_TOKEN,
+  });
+  assert.equal(unconfigured.status, 503);
+  assert.equal(unconfigured.json.code, "MUSE_NOT_CONFIGURED");
+
+  // Short secret (< 32 chars) is also "not configured".
+  const short = makeEnv();
+  (short as Record<string, unknown>).MUSE_API_TOKEN = "too-short";
+  const shortRes = await museApi(short, "GET", "/api/muse/summary", undefined, {
+    "X-Muse-Token": "too-short",
+  });
+  assert.equal(shortRes.status, 503);
+  assert.equal(shortRes.json.code, "MUSE_NOT_CONFIGURED");
+
+  const env = museEnv();
+  const missing = await museApi(env, "GET", "/api/muse/summary");
+  assert.equal(missing.status, 401);
+  const wrong = await museApi(env, "GET", "/api/muse/summary", undefined, {
+    "X-Muse-Token": "wrong-token-0123456789abcdef-fedcba",
+  });
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.json.code, "UNAUTHORIZED");
+
+  // Correct token works WITHOUT Telegram initData, both header forms.
+  const ok = await museApi(env, "GET", "/api/muse/summary", undefined, {
+    "X-Muse-Token": MUSE_TOKEN,
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.ok, true);
+  assert.ok(ok.json.today);
+  assert.ok(Array.isArray(ok.json.recent.sleep));
+  assert.ok(Array.isArray(ok.json.recent.journal));
+  const bearer = await museApi(env, "GET", "/api/muse/summary", undefined, {
+    Authorization: `Bearer ${MUSE_TOKEN}`,
+  });
+  assert.equal(bearer.status, 200);
+
+  // Unknown muse route is 404 after auth; non-muse API still needs Telegram.
+  const unknown = await museApi(env, "GET", "/api/muse/bogus", undefined, {
+    "X-Muse-Token": MUSE_TOKEN,
+  });
+  assert.equal(unknown.status, 404);
+  const telegramOnly = await museApi(env, "GET", "/api/summary", undefined, {
+    "X-Muse-Token": MUSE_TOKEN,
+  });
+  assert.equal(telegramOnly.status, 401);
+
+  // Audit log: method/endpoint/status only, never the token.
+  const rows = env.DB.sqlite
+    .prepare("SELECT method, endpoint, status, created_at FROM muse_api_log ORDER BY id")
+    .all() as Record<string, unknown>[];
+  assert.deepEqual(
+    rows.map((r) => r.status),
+    [401, 401, 200, 200, 404]
+  );
+  assert.ok(rows.every((r) => String(r.endpoint).startsWith("/api/muse/")));
+  assert.ok(!JSON.stringify(rows).includes(MUSE_TOKEN));
+
+  // Pre-migration: missing muse_api_log must not break the API.
+  const preMigration = museEnv();
+  preMigration.DB.sqlite.exec("DROP TABLE muse_api_log");
+  const tolerated = await museApi(preMigration, "GET", "/api/muse/summary", undefined, {
+    "X-Muse-Token": MUSE_TOKEN,
+  });
+  assert.equal(tolerated.status, 200);
+});
+
+test("muse api writes: morning/evening/journal, idempotent, checkins digest", async () => {
+  const env = museEnv();
+  const auth = { "X-Muse-Token": MUSE_TOKEN };
+
+  const morning = await museApi(
+    env,
+    "POST",
+    "/api/muse/checkins/morning",
+    { energy: 3.5, sleep_at: hoursAgo(9), wake_at: hoursAgo(1), note: "خواب سبک" },
+    { ...auth, "Idempotency-Key": "muse-morning-1" }
+  );
+  assert.equal(morning.status, 201);
+  assert.equal(morning.json.energy, 3.5);
+  assert.equal(morning.json.energy_level, 2); // round(3.5/2)
+  assert.equal(morning.json.sleep.duration_minutes, 480);
+  const sleepRow = env.DB.sqlite
+    .prepare("SELECT * FROM sleep_logs WHERE id = ?")
+    .get(morning.json.sleep.id) as Record<string, unknown>;
+  assert.equal(sleepRow.type, "post_sleep");
+  assert.ok(String(sleepRow.note).includes("energy 3.5/10"));
+  assert.ok(String(sleepRow.note).includes("خواب سبک"));
+
+  // Idempotent replay: same key, no second sleep log.
+  const replay = await museApi(
+    env,
+    "POST",
+    "/api/muse/checkins/morning",
+    { energy: 3.5, sleep_at: hoursAgo(9), wake_at: hoursAgo(1) },
+    { ...auth, "Idempotency-Key": "muse-morning-1" }
+  );
+  assert.equal(replay.json.sleep.id, morning.json.sleep.id);
+  const sleepCount = env.DB.sqlite
+    .prepare("SELECT COUNT(*) AS c FROM sleep_logs")
+    .get() as { c: number };
+  assert.equal(sleepCount.c, 1);
+
+  const badEnergy = await museApi(
+    env,
+    "POST",
+    "/api/muse/checkins/morning",
+    { energy: 11 },
+    auth
+  );
+  assert.equal(badEnergy.status, 400);
+  const badTimes = await museApi(
+    env,
+    "POST",
+    "/api/muse/checkins/morning",
+    { energy: 5, sleep_at: hoursAgo(1), wake_at: hoursAgo(9) },
+    auth
+  );
+  assert.equal(badTimes.status, 400);
+
+  const evening = await museApi(
+    env,
+    "POST",
+    "/api/muse/checkins/evening",
+    {
+      trading_sentence: "No position today; reviewed BTC structure.",
+      blocks_done: 3,
+      tomorrow_order: ["trading", "study", "gym", "app"],
+      wind_down: "phone aside at 22:00",
+    },
+    { ...auth, "Idempotency-Key": "muse-evening-1" }
+  );
+  assert.equal(evening.status, 201);
+  const journalRow = env.DB.sqlite
+    .prepare("SELECT * FROM trading_journal_entries WHERE id = ?")
+    .get(evening.json.journal.id) as Record<string, unknown>;
+  assert.equal(journalRow.kind, "note");
+  assert.ok(String(journalRow.title).includes("چک‌این شبانه"));
+  assert.ok(String(journalRow.body).includes("Trading: No position today"));
+  assert.ok(String(journalRow.body).includes("Blocks done: 3"));
+  assert.ok(String(journalRow.body).includes("Tomorrow order: trading, study, gym, app"));
+  assert.ok(String(journalRow.body).includes("Wind-down: phone aside at 22:00"));
+
+  const noSentence = await museApi(env, "POST", "/api/muse/checkins/evening", {}, auth);
+  assert.equal(noSentence.status, 400);
+
+  const journal = await museApi(
+    env,
+    "POST",
+    "/api/muse/journal",
+    { kind: "rule", title: "قانون", body: "بدون ستاپ، بدون پوزیشن" },
+    auth
+  );
+  assert.equal(journal.status, 201);
+  const emptyJournal = await museApi(env, "POST", "/api/muse/journal", { kind: "note" }, auth);
+  assert.equal(emptyJournal.status, 400);
+
+  // Summary now surfaces the recent journal/sleep rows.
+  const summary = await museApi(env, "GET", "/api/muse/summary", undefined, auth);
+  assert.equal(summary.json.recent.journal.length, 2);
+  assert.equal(summary.json.recent.sleep.length, 1);
+
+  // Check-ins digest: level 2, exact day count, range validated.
+  const digest = await museApi(env, "GET", "/api/muse/checkins?days=7", undefined, auth);
+  assert.equal(digest.status, 200);
+  assert.equal(digest.json.days_count, 7);
+  assert.equal(digest.json.data_level, 2);
+  assert.equal(digest.json.days.length, 7);
+  assert.equal((await museApi(env, "GET", "/api/muse/checkins?days=31", undefined, auth)).status, 400);
+  assert.equal((await museApi(env, "GET", "/api/muse/checkins?days=abc", undefined, auth)).status, 400);
+  assert.equal((await museApi(env, "GET", "/api/muse/checkins", undefined, auth)).status, 200);
+});
+
+test("muse weekly: full raw data all domains, auth, range, audit", async () => {
+  const env = museEnv();
+  const auth = { "X-Muse-Token": MUSE_TOKEN };
+  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date().toISOString();
+  const db = env.DB.sqlite;
+  db.prepare("INSERT INTO sleep_logs (pair_id,type,timestamp,local_date,energy_level,note,created_at,updated_at) VALUES ('p1','post_sleep',?,?,4,'یادداشت خام خواب',?,?)").run(now, today, now, now);
+  const sleepId = Number((db.prepare("SELECT id FROM sleep_logs").get() as any).id);
+  db.prepare("INSERT INTO sleep_dreams (sleep_log_id,text,created_at,updated_at) VALUES (?,'رویای خام',?,?)").run(sleepId, now, now);
+  db.prepare("INSERT INTO meal_logs (pair_id,type,timestamp,local_date,meal_name,note,created_at,updated_at) VALUES ('p2','post_meal',?,?,'ناهار','یادداشت غذا',?,?)").run(now, today, now, now);
+  db.prepare("INSERT INTO wellness_logs (local_date,timestamp,kind,name,amount,unit,note,created_at) VALUES (?,?,'pill','قرص تست',1,'عدد','',?)").run(today, now, now);
+  db.prepare("INSERT INTO wellness_logs (local_date,timestamp,kind,name,amount,unit,note,created_at) VALUES (?,?,'supplement','کراتین',5,'g','',?)").run(today, now, now);
+  db.prepare("INSERT INTO activity_logs (local_date,timestamp,title,category,duration_minutes,note,created_at) VALUES (?,?,'مطالعه','study',60,'یادداشت فعالیت',?)").run(today, now, now);
+  db.prepare("INSERT INTO finance_logs (timestamp,local_date,kind,currency,category,amount_minor,note,created_at,updated_at) VALUES (?,?,'expense','IRT','غذا',1000,'یادداشت مالی',?,?)").run(now, today, now, now);
+  db.prepare("INSERT INTO trading_journal_entries (local_date,timestamp,kind,title,body,created_at) VALUES (?,?,'note','عنوان','بدنه خام ژورنال',?)").run(today, now, now);
+  // Old row outside 7-day range must be excluded.
+  db.prepare("INSERT INTO activity_logs (local_date,timestamp,title,category,created_at) VALUES ('2020-01-01',?,'قدیمی','study',?)").run(now, now);
+
+  assert.equal((await museApi(env, "GET", "/api/muse/weekly?days=7")).status, 401);
+  const res = await museApi(env, "GET", "/api/muse/weekly?days=7", undefined, auth);
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  assert.equal(res.json.data_level, "full");
+  assert.equal(res.json.days_count, 7);
+  assert.equal(res.json.data.sleep[0].note, "یادداشت خام خواب");
+  assert.equal(res.json.data.dreams[0].text, "رویای خام");
+  assert.equal(res.json.data.meals[0].note, "یادداشت غذا");
+  // pills/supplements deduped into wellness (filter by kind).
+  assert.equal(res.json.counts.wellness, 2);
+  assert.equal(res.json.data.pills, undefined);
+  assert.equal(res.json.data.supplements, undefined);
+  assert.equal(res.json.data.wellness.filter((w: any) => w.kind === "pill").length, 1);
+  assert.equal(res.json.row_cap, 2000);
+  assert.deepEqual(res.json.truncated, {});
+  assert.equal(res.json.counts.activity, 1);
+  assert.equal(res.json.data.finance[0].note, "یادداشت مالی");
+  assert.equal(res.json.data.journal[0].body, "بدنه خام ژورنال");
+  for (const k of ["workouts","exercises","trades","trade_exits","trade_checkins","transfers","tasks","awakenings"])
+    assert.ok(Array.isArray(res.json.data[k]), k);
+  assert.equal((await museApi(env, "GET", "/api/muse/weekly?days=31", undefined, auth)).status, 400);
+  const audit = db.prepare("SELECT endpoint,status FROM muse_api_log WHERE endpoint='/api/muse/weekly'").all() as any[];
+  assert.ok(audit.length >= 2 && audit.some((r) => r.status === 200));
+});
+
+// --- Review waves 0-3 backend fixes ---
+
+test("lists reorder: bulk PUT, missing id rejects whole batch unchanged", async () => {
+  const env = makeEnv();
+  const ids: number[] = [];
+  for (const value of ["الف", "ب", "ج"]) {
+    const created = await api(env, "POST", "/api/lists", { kind: "pill", value, sort_order: 50 });
+    ids.push(created.json.id);
+  }
+  const reordered = await api(env, "PUT", "/api/lists/reorder", {
+    items: [
+      { id: ids[2], sort_order: 1 },
+      { id: ids[0], sort_order: 2 },
+      { id: ids[1], sort_order: 3 },
+    ],
+  });
+  assert.equal(reordered.status, 200, JSON.stringify(reordered.json));
+  assert.equal(reordered.json.updated, 3);
+  const listed = await api(env, "GET", "/api/lists");
+  const pills = listed.json.lists.pill.filter((i: any) => ids.includes(i.id));
+  assert.deepEqual(pills.map((i: any) => i.id), [ids[2], ids[0], ids[1]]);
+
+  const missing = await api(env, "PUT", "/api/lists/reorder", {
+    items: [{ id: ids[0], sort_order: 99 }, { id: 999999, sort_order: 1 }],
+  });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.json.code, "NOT_FOUND");
+  const after = await api(env, "GET", "/api/lists");
+  assert.equal(after.json.items.find((i: any) => i.id === ids[0]).sort_order, 2); // unchanged
+
+  const dup = await api(env, "PUT", "/api/lists/reorder", {
+    items: [{ id: ids[0], sort_order: 1 }, { id: ids[0], sort_order: 2 }],
+  });
+  assert.equal(dup.status, 400);
+});
+
+test("ai preview: real endpoint, levels respected, no Gemini/store/quota", async () => {
+  const env = makeEnv();
+  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date().toISOString();
+  const db = env.DB.sqlite;
+  db.prepare("INSERT INTO activity_logs (local_date,timestamp,title,category,duration_minutes,note,created_at) VALUES (?,?,'مطالعه عمیق','study',90,'یادداشت محرمانه فعالیت',?)").run(today, now, now);
+  db.prepare("INSERT INTO wellness_logs (local_date,timestamp,kind,name,amount,unit,note,created_at) VALUES (?,?,'pill','داروی محرمانه',1,'عدد','',?)").run(today, now, now);
+  db.prepare("INSERT INTO trading_journal_entries (local_date,timestamp,kind,title,body,symbol,created_at) VALUES (?,?,'analysis','تحلیل','بدنه ژورنال محرمانه','BTCUSDT',?)").run(today, now, now);
+  db.prepare("INSERT INTO sleep_logs (pair_id,type,timestamp,local_date,energy_level,created_at,updated_at) VALUES ('pv','post_sleep',?,?,4,?,?)").run(now, today, now, now);
+  const sleepId = Number((db.prepare("SELECT id FROM sleep_logs").get() as any).id);
+  db.prepare("INSERT INTO sleep_dreams (sleep_log_id,text,mood,created_at,updated_at) VALUES (?,'رویای محرمانه','خوب',?,?)").run(sleepId, now, now);
+  db.prepare("INSERT INTO sleep_awakenings (sleep_log_id,time,duration_minutes,note,created_at,updated_at) VALUES (?,'03:00',15,'بیداری محرمانه',?,?)").run(sleepId, now, now);
+
+  const l2 = await api(env, "GET", "/api/ai/preview?days=7&focus=overview&data_level=2");
+  assert.equal(l2.status, 200, JSON.stringify(l2.json).slice(0, 400));
+  assert.equal(l2.json.data_level, 2);
+  const prompt2 = l2.json.preview.prompt as string;
+  for (const domain of ["activity", "wellness", "journal", "dreams_count", "awakenings_count"])
+    assert.ok(prompt2.includes(domain), domain);
+  for (const secret of ["داروی محرمانه", "یادداشت محرمانه", "بدنه ژورنال محرمانه", "رویای محرمانه", "بیداری محرمانه", "مطالعه عمیق"])
+    assert.ok(!prompt2.includes(secret), `level2 leaked: ${secret}`);
+  const day2 = l2.json.preview.digest.days.find((d: any) => d.date === today);
+  assert.equal(day2.wellness.counts.pill, 1);
+  assert.equal(day2.activity.total_duration_minutes, 90);
+  assert.equal(day2.journal.count, 1);
+  assert.equal(day2.sleep.dreams_count, 1);
+  assert.equal(day2.sleep.awakenings_total_minutes, 15);
+
+  const l3 = await api(env, "GET", "/api/ai/preview?days=7&data_level=3");
+  assert.ok((l3.json.preview.prompt as string).includes("داروی محرمانه"));
+  assert.ok((l3.json.preview.prompt as string).includes("رویای محرمانه"));
+
+  const l1 = await api(env, "GET", "/api/ai/preview?days=7&data_level=1");
+  const day1 = l1.json.preview.digest.days.find((d: any) => d.date === today);
+  assert.equal(day1.activity.categories, undefined);
+  assert.equal(day1.wellness.items, undefined);
+  assert.equal(day1.journal.symbols, undefined);
+
+  assert.equal((await api(env, "GET", "/api/ai/preview?days=181")).status, 400);
+  assert.equal((await api(env, "GET", "/api/ai/preview?days=7&data_level=9")).status, 400);
+  assert.equal((await api(env, "GET", "/api/ai/preview?days=7&focus=bogus")).status, 400);
+  const reports = db.prepare("SELECT COUNT(*) AS c FROM ai_reports").get() as any;
+  assert.equal(reports.c, 0); // preview stores nothing
+});
+
+test("ai fallback: never cached, no cooldown/quota burn; daily cap is local-day", async () => {
+  const env = makeEnv(); // no GEMINI_API_KEY -> local fallback
+  const first = await runAiAnalysis(env as never, 7, "overview", TEHRAN);
+  assert.equal(first.cached, false);
+  assert.equal(first.report.model, "local-stats-only");
+  const second = await runAiAnalysis(env as never, 7, "overview", TEHRAN);
+  assert.equal(second.cached, false); // not replayed from cache, no cooldown error
+  const rows = env.DB.sqlite.prepare("SELECT cache_key FROM ai_reports").all() as any[];
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((r) => r.cache_key === null));
+
+  // 20 real Gemini reports on a previous local day do not consume today's cap.
+  const env2 = makeEnv();
+  const old = new Date(Date.now() - 48 * 3600_000).toISOString();
+  for (let i = 0; i < 20; i++) {
+    env2.DB.sqlite.prepare(
+      "INSERT INTO ai_reports (range_from,range_to,focus,model,headline,summary_fa,created_at) VALUES ('2026-01-01','2026-01-07','overview','gemini-x','h','s',?)"
+    ).run(old);
+  }
+  const okRun = await runAiAnalysis(env2 as never, 7, "overview", TEHRAN, { force: true });
+  assert.equal(okRun.ok, true);
+
+  // 20 today (local) -> cap hits even with force.
+  const env3 = makeEnv();
+  const nowIsoStr = new Date().toISOString();
+  for (let i = 0; i < 20; i++) {
+    env3.DB.sqlite.prepare(
+      "INSERT INTO ai_reports (range_from,range_to,focus,model,headline,summary_fa,created_at) VALUES ('2026-01-01','2026-01-07','overview','gemini-x','h','s',?)"
+    ).run(nowIsoStr);
+  }
+  await assert.rejects(
+    runAiAnalysis(env3 as never, 7, "overview", TEHRAN, { force: true }),
+    (err: any) => err.code === "AI_DAILY_LIMIT"
+  );
+  await assert.rejects(
+    runAiAnalysis(env3 as never, 181, "overview", TEHRAN),
+    (err: any) => err.status === 400
+  );
+});
+
+test("analytics digest: range cap and inverted range rejected with code", async () => {
+  const env = makeEnv();
+  const tooWide = await api(env, "GET", "/api/analytics/digest?from=2020-01-01&to=2026-01-01");
+  assert.equal(tooWide.status, 400);
+  assert.equal(tooWide.json.code, "VALIDATION_ERROR");
+  const inverted = await api(env, "GET", "/api/analytics/digest?from=2026-12-20&to=2026-12-10");
+  assert.equal(inverted.status, 400);
+  const bad = await api(env, "GET", "/api/analytics/digest?from=not-a-date");
+  assert.equal(bad.status, 400);
+});
+
+test("trading: custom order_type stored, SL/TP direction, exit>=entry", async () => {
+  const env = makeEnv();
+  const created = await api(env, "POST", "/api/trading/trades", {
+    symbol: "BTCUSDT", side: "LONG", order_type: "Stop-Limit سفارشی",
+    entry_price: 100, margin_usdt: 50, stop_loss_price: 90, take_profit_price: 120,
+    entry_at: hoursAgo(5),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const row = env.DB.sqlite.prepare("SELECT order_type FROM trades WHERE id=?").get(created.json.id) as any;
+  assert.equal(row.order_type, "Stop-Limit سفارشی");
+
+  const badSl = await api(env, "POST", "/api/trading/trades", {
+    symbol: "ETHUSDT", side: "LONG", entry_price: 100, margin_usdt: 50, stop_loss_price: 110,
+  });
+  assert.equal(badSl.status, 400);
+  const badTpShort = await api(env, "POST", "/api/trading/trades", {
+    symbol: "ETHUSDT", side: "SHORT", entry_price: 100, margin_usdt: 50, take_profit_price: 120,
+  });
+  assert.equal(badTpShort.status, 400);
+
+  const badPatch = await api(env, "PATCH", `/api/trading/trades/${created.json.id}`, {
+    stop_loss_price: 130,
+  });
+  assert.equal(badPatch.status, 400);
+  assert.equal(badPatch.json.code, "INVALID_SL_TP_DIRECTION");
+
+  const earlyExit = await api(env, "POST", `/api/trading/trades/${created.json.id}/exits`, {
+    exit_at: hoursAgo(6), exit_price: 110, pct_of_margin_closed: 50,
+  });
+  assert.equal(earlyExit.status, 400);
+  assert.equal(earlyExit.json.code, "EXIT_BEFORE_ENTRY");
+
+  const exit1 = await api(env, "POST", `/api/trading/trades/${created.json.id}/exits`, {
+    exit_at: hoursAgo(1), exit_price: 110, pct_of_margin_closed: 60,
+  });
+  assert.equal(exit1.status, 201, JSON.stringify(exit1.json));
+  const overExit = await api(env, "POST", `/api/trading/trades/${created.json.id}/exits`, {
+    exit_at: hoursAgo(0.5), exit_price: 112, pct_of_margin_closed: 60,
+  });
+  assert.equal(overExit.status, 400);
+});
+
+test("trades CSV: duplicate checkins deterministic (pre=first, in/post=latest)", async () => {
+  const env = makeEnv();
+  const trade = await createTrade(
+    jsonReq("/api/trading/trades", {
+      symbol: "BTCUSDT", side: "LONG", entry_price: 100, margin_usdt: 50, entry_at: hoursAgo(9),
+    }),
+    env, TEHRAN
+  );
+  const db = env.DB.sqlite;
+  const ins = (phase: string, emotion: string, ts: string) =>
+    db.prepare(
+      "INSERT INTO trade_checkins (trade_id,phase,timestamp,local_date,primary_emotion,created_at,updated_at) VALUES (?,?,?,?,?,?,?)"
+    ).run(trade.id, phase, ts, ts.slice(0, 10), emotion, ts, ts);
+  ins("pre_trade", "pre-first", hoursAgo(8));
+  ins("pre_trade", "pre-second", hoursAgo(7));
+  ins("in_trade", "in-first", hoursAgo(6));
+  ins("in_trade", "in-latest", hoursAgo(5));
+  const csv = await generateTradesCsv(env as never, "personal");
+  assert.ok(csv.includes("pre-first") && !csv.includes("pre-second"));
+  assert.ok(csv.includes("in-latest") && !csv.includes("in-first"));
+});
+
+test("migration 0007: rebuild preserves rows/FKs/indexes, custom order_type", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(SCHEMA);
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO trades (trade_number,symbol,side,order_type,entry_at,entry_local_date,entry_price,margin_usdt,order_value_usdt,qty,created_at,updated_at)
+     VALUES (1,'BTCUSDT','LONG','Limit',?,'2026-12-20',100,50,50,0.5,?,?)`
+  ).run(now, now, now);
+  const tradeId = Number((db.prepare("SELECT id FROM trades").get() as any).id);
+  db.prepare(
+    "INSERT INTO trade_exits (trade_id,exit_at,exit_local_date,exit_price,pct_of_margin_closed,created_at) VALUES (?,?, '2026-12-20',110,100,?)"
+  ).run(tradeId, now, now);
+  db.exec(MIGRATION_0007);
+  const trade = db.prepare("SELECT * FROM trades WHERE id=?").get(tradeId) as any;
+  assert.equal(trade.order_type, "Limit");
+  assert.equal((db.prepare("SELECT COUNT(*) AS c FROM trade_exits").get() as any).c, 1);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  const idx = (db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='trades'").all() as any[]).map((r) => r.name);
+  for (const name of ["idx_trades_date", "idx_trades_symbol", "idx_trades_status", "uq_trades_trade_number", "idx_trades_page"])
+    assert.ok(idx.includes(name), name);
+  db.prepare(
+    `INSERT INTO trades (trade_number,symbol,side,order_type,entry_at,entry_local_date,entry_price,margin_usdt,order_value_usdt,qty,created_at,updated_at)
+     VALUES (2,'ETHUSDT','SHORT','Trailing سفارشی',?,'2026-12-20',100,50,50,0.5,?,?)`
+  ).run(now, now, now);
+  assert.ok(db.prepare("SELECT id FROM schema_migrations WHERE id='0007_order_type_custom'").get());
+});
+
+test("finance categories: top-20 per currency, USD not crowded out by IRT", async () => {
+  const env = makeEnv();
+  const db = env.DB.sqlite;
+  const now = new Date().toISOString();
+  const today = now.slice(0, 10);
+  for (let i = 0; i < 25; i++) {
+    db.prepare(
+      "INSERT INTO finance_logs (timestamp,local_date,kind,currency,category,amount_minor,created_at,updated_at) VALUES (?,?,'expense','IRT',?,?,?,?)"
+    ).run(now, today, `دسته-${i}`, 1000000 + i, now, now);
+  }
+  db.prepare(
+    "INSERT INTO finance_logs (timestamp,local_date,kind,currency,category,amount_minor,created_at,updated_at) VALUES (?,?,'expense','USD','small-usd',500,?,?)"
+  ).run(now, today, now, now);
+  const res = await listFinance(new Request("https://api.test/api/finance?range=all"), env, TEHRAN);
+  assert.ok(res.categories.some((c) => c.currency === "USD" && c.category === "small-usd"));
+  assert.equal(res.categories.filter((c) => c.currency === "IRT").length, 20);
+});
+
+test("tasks: overdue recurring tick advances to next occurrence >= today", async () => {
+  const env = makeEnv();
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: TEHRAN }).format(new Date());
+  const shift = (d: string, n: number) =>
+    new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+
+  const daily = await api(env, "POST", "/api/tasks", {
+    title: "روزانه عقب‌افتاده", local_date: shift(today, -3), recurrence: "daily",
+  });
+  const ticked = await api(env, "PATCH", `/api/tasks/${daily.json.id}`, { is_done: true });
+  assert.equal(ticked.json.next_occurrence_date, today);
+  const dailyNext = env.DB.sqlite
+    .prepare("SELECT local_date FROM daily_tasks WHERE title='روزانه عقب‌افتاده' AND is_done=0")
+    .all() as any[];
+  assert.deepEqual(dailyNext.map((r) => r.local_date), [today]);
+
+  const weekly = await api(env, "POST", "/api/tasks", {
+    title: "هفتگی عقب‌افتاده", local_date: shift(today, -10), recurrence: "weekly",
+  });
+  const tickedWeekly = await api(env, "PATCH", `/api/tasks/${weekly.json.id}`, { is_done: true });
+  assert.ok(tickedWeekly.json.next_occurrence_date >= today);
+  assert.equal(
+    new Date(`${tickedWeekly.json.next_occurrence_date}T12:00:00Z`).getUTCDay(),
+    new Date(`${shift(today, -10)}T12:00:00Z`).getUTCDay()
+  );
+});
+
+test("restore: invalid dump rejected before any delete", async () => {
+  const env = makeEnv();
+  await createSleep(jsonReq("/api/sleep", { type: "post_sleep", timestamp: hoursAgo(2) }), env, TEHRAN);
+  const dump = await buildFullBackupDump(env as never);
+  const broken = structuredClone(dump) as any;
+  delete broken.tables.sleep_logs[0].pair_id; // NOT NULL, no default
+  await assert.rejects(
+    restoreFromBackupDump(env as never, broken),
+    (err: any) => err.code === "INVALID_BACKUP"
+  );
+  assert.equal((env.DB.sqlite.prepare("SELECT COUNT(*) AS c FROM sleep_logs").get() as any).c, 1);
+
+  const notArray = structuredClone(dump) as any;
+  notArray.tables.sleep_logs = { nope: true };
+  await assert.rejects(restoreFromBackupDump(env as never, notArray), (err: any) => err.code === "INVALID_BACKUP");
+  assert.equal((env.DB.sqlite.prepare("SELECT COUNT(*) AS c FROM sleep_logs").get() as any).c, 1);
+});
+
+test("pagination: exact-multiple final page reports has_more=false", async () => {
+  const env = makeEnv();
+  for (let i = 0; i < 4; i++) {
+    await createFinance(
+      jsonReq("/api/finance", { kind: "expense", category: "غذا", amount: 1000 + i, timestamp: hoursAgo(10 - i) }),
+      env, TEHRAN
+    );
+  }
+  const p1 = await listFinance(new Request("https://api.test/api/finance?range=all&limit=2"), env, TEHRAN);
+  assert.equal(p1.has_more, true);
+  const p2 = await listFinance(
+    new Request(`https://api.test/api/finance?range=all&limit=2&before_id=${p1.next_before_id}`),
+    env, TEHRAN
+  );
+  assert.equal(p2.items.length, 2);
+  assert.equal(p2.has_more, false);
+  assert.equal(p2.next_before_id, null);
+});
+
+test("bot webhook: bad secret is JSON with code; CORS preflight allows PUT", async () => {
+  const env = makeEnv();
+  const botRes = await worker.fetch(
+    new Request("https://api.test/bot", { method: "POST", body: "{}" }),
+    env as never, { waitUntil() {} } as never
+  );
+  assert.equal(botRes.status, 403);
+  assert.equal(((await botRes.json()) as any).code, "FORBIDDEN");
+
+  const preflight = await worker.fetch(
+    new Request("https://api.test/api/settings/defaults", {
+      method: "OPTIONS",
+      headers: { Origin: "https://example.pages.dev", "Access-Control-Request-Method": "PUT" },
+    }),
+    env as never, { waitUntil() {} } as never
+  );
+  assert.equal(preflight.status, 204);
+  assert.ok(preflight.headers.get("Access-Control-Allow-Methods")!.includes("PUT"));
 });

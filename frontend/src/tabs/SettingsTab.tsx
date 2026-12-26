@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Dumbbell, CandlestickChart, Wallet, MoonStar, CalendarCheck2, ChevronLeft, Globe2, CloudUpload, Sparkles } from "lucide-react";
 import { api } from "../lib/api";
-import { DEFAULT_TIMEZONE, formatDateShort, formatTime, getAppTimezone, setAppTimezone } from "../lib/format";
-import { SectionTitle } from "../components/ui";
+import { DEFAULT_TIMEZONE, backupStatusFa, destinationFa, formatDateShort, formatTime, getAppTimezone, setAppTimezone } from "../lib/format";
+import { LiveClock, SectionTitle } from "../components/ui";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -24,10 +24,10 @@ const TIMEZONES: { value: string; label: string }[] = [
 ];
 
 const SECTIONS = [
-  { id: "gym", label: "باشگاه", desc: "حرکات Push/Pull/Legs، ست و تکرار، هدف آب، مکمل و قرص", Icon: Dumbbell, grad: "from-rose-500/30 to-rose-500/5 border-rose-500/40" },
+  { id: "gym", label: "باشگاه", desc: "حرکات Push/Pull/Legs، ست و تکرار، مکمل و قرص", Icon: Dumbbell, grad: "from-rose-500/30 to-rose-500/5 border-rose-500/40" },
   { id: "trading", label: "ترید", desc: "کوین‌ها، صرافی، تایم‌فریم، استراتژی، سرمایه اولیه، ریسک ثابت، کارمزد، اهرم و R:R", Icon: CandlestickChart, grad: "from-indigo-500/30 to-indigo-500/5 border-indigo-500/40" },
   { id: "finance", label: "مالی", desc: "دسته‌های جدا خرج، درآمد و پس‌انداز", Icon: Wallet, grad: "from-emerald-500/30 to-emerald-500/5 border-emerald-500/40" },
-  { id: "checkin", label: "خواب و غذا", desc: "قرص‌ها، مکمل‌ها و هدف آب روزانه", Icon: MoonStar, grad: "from-sky-500/30 to-sky-500/5 border-sky-500/40" },
+  { id: "checkin", label: "خواب و غذا", desc: "منطقه زمانی چک‌این‌های خواب و غذا", Icon: MoonStar, grad: "from-sky-500/30 to-sky-500/5 border-sky-500/40" },
   { id: "today", label: "امروز و فعالیت", desc: "پیش‌تنظیم فعالیت روز و قرص‌ها", Icon: CalendarCheck2, grad: "from-amber-500/30 to-amber-500/5 border-amber-500/40" },
 ];
 
@@ -36,8 +36,10 @@ interface BackupStatus {
   status?: string;
   startedAt?: string;
   finishedAt?: string;
+  lastSuccessAt?: string;
+  gdriveConfigured?: boolean;
+  r2Configured?: boolean;
   gdriveStatus?: string;
-  r2Status?: string;
   tablesCount?: number;
   errorMessage?: string;
 }
@@ -70,28 +72,29 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
   const [savingTz, setSavingTz] = useState(false);
   const [backup, setBackup] = useState<BackupStatus | null>(null);
   const [backupUnavailable, setBackupUnavailable] = useState(false);
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const t = window.setInterval(() => setNow(new Date()), 30_000);
-    return () => window.clearInterval(t);
-  }, []);
 
   const loadBackup = useCallback(async () => {
     // Prefer the dedicated status endpoint; degrade to backup history.
     try {
       const r = await api.get<Record<string, unknown>>("/api/backups/status");
-      const last = (r.last_backup ?? r.last ?? r.latest ?? r) as Record<string, unknown>;
+      // Real contract: { last_run, last_success, destinations:{r2,gdrive},
+      // tables_included:[...], tables_excluded:[...] }
+      const last = (r.last_run ?? null) as Record<string, unknown> | null;
+      const lastOk = (r.last_success ?? null) as Record<string, unknown> | null;
+      const dest = (r.destinations ?? {}) as Record<string, unknown>;
+      const tables = r.tables_included;
       setBackup({
         source: "status",
-        status: String(last.status ?? r.status ?? ""),
-        startedAt: (last.started_at ?? last.startedAt) as string | undefined,
-        finishedAt: (last.finished_at ?? last.finishedAt ?? last.completed_at) as string | undefined,
-        gdriveStatus: (last.gdrive_status ?? last.gdriveStatus) as string | undefined,
-        r2Status: (last.r2_status ?? last.r2Status) as string | undefined,
-        tablesCount: typeof (last.tables_count ?? r.tables_count) === "number"
-          ? Number(last.tables_count ?? r.tables_count) : undefined,
-        errorMessage: (last.error_message ?? last.errorMessage) as string | undefined,
+        status: last ? String(last.status ?? "") : "",
+        startedAt: last?.started_at as string | undefined,
+        finishedAt: last?.finished_at as string | undefined,
+        lastSuccessAt: (lastOk?.finished_at ?? lastOk?.started_at) as string | undefined,
+        gdriveConfigured: typeof dest.gdrive === "boolean" ? dest.gdrive : undefined,
+        r2Configured: typeof dest.r2 === "boolean" ? dest.r2 : undefined,
+        gdriveStatus: last?.gdrive_status as string | undefined,
+        tablesCount: Array.isArray(tables) ? tables.length
+          : typeof tables === "number" ? tables : undefined,
+        errorMessage: last?.error_message as string | undefined,
       });
       setBackupUnavailable(false);
       return;
@@ -105,6 +108,7 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
           status: String(last.status ?? ""),
           startedAt: last.started_at as string | undefined,
           gdriveStatus: last.gdrive_status as string | undefined,
+          r2Configured: Boolean(last.r2_prefix),
           errorMessage: last.error_message as string | undefined,
         });
         setBackupUnavailable(false);
@@ -180,7 +184,7 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
           <Globe2 className="w-4 h-4 text-sky-300" /> منطقه زمانی اپ
         </span>
       </SectionTitle>
-      <p className="text-[11px] text-zinc-500 leading-5">
+      <p className="text-[11px] text-zinc-400 leading-5">
         «روز» همه ثبت‌ها و ساعت نمایش‌داده‌شده با این منطقه حساب می‌شود. پیش‌فرض تهران است؛
         اگر گوشی‌ات روی دبی است و می‌خواهی روز اپ با گوشی یکی باشد، دبی را انتخاب کن.
       </p>
@@ -192,7 +196,8 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
         </select>
       </label>
       <div className="glass-row rounded-2xl p-3 text-xs leading-6">
-        الان در <span dir="ltr" className="font-semibold">{timezone}</span>: <b>{tzPreview(timezone, now)}</b>
+        الان در <span dir="ltr" className="font-semibold">{timezone}</span>:{" "}
+        <b><LiveClock intervalMs={30_000}>{(now) => tzPreview(timezone, now)}</LiveClock></b>
         {savedTimezone !== timezone && (
           <div className="text-amber-300 mt-1">هنوز ذخیره نشده؛ فعلی: <span dir="ltr">{savedTimezone}</span></div>
         )}
@@ -229,7 +234,7 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
             className={`min-h-12 rounded-2xl text-sm font-bold border ${ai === v ? (v === 3 ? "bg-rose-600 text-white border-rose-400" : "bg-indigo-600 text-white border-indigo-400") : "border-zinc-700 text-zinc-400"}`}>
             سطح {v}</button>)}
       </div>
-      <p className="text-[11px] text-zinc-500 leading-5">
+      <p className="text-[11px] text-zinc-400 leading-5">
         پیش‌فرض سطح ۲ است: فقط برچسب و آمار، نه متن خام. سطح ۳ متن کامل می‌فرستد و قبل از هر تحلیل،
         در بخش گزارش AI پیش‌نمایش و تأیید می‌خواهد.
       </p>
@@ -258,6 +263,7 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
         <p className="text-xs text-zinc-400 leading-6">هنوز بکاپی اجرا نشده است.</p>
       ) : (
         <div className="space-y-1.5 text-xs leading-6">
+          {!backup.startedAt && <p className="text-zinc-400">هنوز بکاپی اجرا نشده است.</p>}
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">آخرین اجرا</span>
             <b className="tabular-nums">{dtLabel(backup.finishedAt ?? backup.startedAt)}</b>
@@ -268,16 +274,22 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
               backupOk ? "bg-emerald-500/20 text-emerald-300"
                 : backup.status === "partial" ? "bg-amber-500/20 text-amber-300"
                 : "bg-rose-500/20 text-rose-300"
-            }`}>{backup.status || "نامشخص"}</span>
+            }`}>{backupStatusFa(backup.status)}</span>
           </div>
-          {backup.gdriveStatus && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-zinc-400">Google Drive</span>
+            <span>{backup.gdriveConfigured !== undefined
+              ? destinationFa(backup.gdriveConfigured)
+              : backupStatusFa(backup.gdriveStatus)}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-zinc-400">R2</span>
+            <span>{destinationFa(backup.r2Configured)}</span>
+          </div>
+          {backup.lastSuccessAt && (
             <div className="flex items-center justify-between gap-2">
-              <span className="text-zinc-400">Google Drive</span><span>{backup.gdriveStatus}</span>
-            </div>
-          )}
-          {backup.r2Status && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-zinc-400">R2</span><span>{backup.r2Status}</span>
+              <span className="text-zinc-400">آخرین بکاپ موفق</span>
+              <b className="tabular-nums">{dtLabel(backup.lastSuccessAt)}</b>
             </div>
           )}
           {typeof backup.tablesCount === "number" && (
@@ -287,7 +299,7 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
             </div>
           )}
           {backup.errorMessage && <p className="text-rose-300">{backup.errorMessage}</p>}
-          <p className="text-[11px] text-zinc-500">
+          <p className="text-[11px] text-zinc-400">
             {backup.source === "status" ? "منبع: endpoint وضعیت بکاپ" : "منبع: تاریخچه اجراهای بکاپ"}
             {" • "}اجرای دستی در بخش گزارش AI.
           </p>

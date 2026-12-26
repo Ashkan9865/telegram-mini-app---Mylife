@@ -2,7 +2,7 @@ import type { Currency, Env } from "../types.ts";
 import { AppError } from "../lib/errors.ts";
 import { addDaysToLocalDate, nowIso, toLocalDate } from "../lib/time.ts";
 import { createFinanceSchema, parseBody, parsePositiveIntId, updateFinanceSchema } from "../lib/validation.ts";
-import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
 
 function toMinorUnits(amountMajor: number, currency: Currency): number {
   if (currency === "IRT") {
@@ -55,7 +55,7 @@ export async function listFinance(request: Request, env: Env, tz: string) {
     env.DB.prepare(
       `SELECT * FROM finance_logs WHERE ${whereSql}${cursor.sql} ORDER BY timestamp DESC, id DESC LIMIT ?`
     )
-      .bind(...binds, ...cursor.binds, limit)
+      .bind(...binds, ...cursor.binds, limit + 1)
       .all<Record<string, unknown>>(),
     env.DB.prepare(
       `SELECT currency, kind, SUM(amount_minor) AS total_minor
@@ -65,13 +65,21 @@ export async function listFinance(request: Request, env: Env, tz: string) {
     )
       .bind(...binds)
       .all<{ currency: Currency; kind: string; total_minor: number }>(),
+    // Top 20 categories PER CURRENCY: Toman amounts must not crowd USD/USDT
+    // cents out of one shared LIMIT (amounts are not comparable across
+    // currencies).
     env.DB.prepare(
-      `SELECT currency, kind, category, SUM(amount_minor) AS total_minor
-       FROM finance_logs
-       WHERE ${whereSql}
-       GROUP BY currency, kind, category
-       ORDER BY total_minor DESC
-       LIMIT 20`
+      `SELECT currency, kind, category, total_minor FROM (
+         SELECT currency, kind, category, SUM(amount_minor) AS total_minor,
+                ROW_NUMBER() OVER (
+                  PARTITION BY currency
+                  ORDER BY SUM(amount_minor) DESC, kind ASC, category ASC
+                ) AS rn
+         FROM finance_logs
+         WHERE ${whereSql}
+         GROUP BY currency, kind, category
+       ) WHERE rn <= 20
+       ORDER BY currency ASC, total_minor DESC`
     )
       .bind(...binds)
       .all<{ currency: Currency; kind: string; category: string; total_minor: number }>(),
@@ -91,12 +99,13 @@ export async function listFinance(request: Request, env: Env, tz: string) {
     total: fromMinorUnits(r.total_minor, r.currency),
   }));
 
+  const { items: pageRows, ...meta } = pageSlice(itemsRes.results, limit);
   return {
     ok: true,
     range,
     from_date: fromDate,
-    items: itemsRes.results.map(mapFinanceRow),
-    ...pageMeta(itemsRes.results, limit),
+    items: pageRows.map(mapFinanceRow),
+    ...meta,
     totals,
     categories,
   };

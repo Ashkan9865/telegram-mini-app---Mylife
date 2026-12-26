@@ -478,6 +478,26 @@ export const psychologyCheckinSchema = z
   })
   .strict();
 
+/** Free-typing order type (phase 9 suggestion input): any short label the
+ *  user types is stored as-is; Market/Limit/Stop are just suggestions. */
+export const orderTypeSchema = z.string().trim().min(1).max(40);
+
+export function slTpDirectionError(
+  side: "LONG" | "SHORT",
+  entryPrice: number,
+  stopLoss: number | null | undefined,
+  takeProfit: number | null | undefined
+): string | null {
+  if (side === "LONG") {
+    if (stopLoss != null && stopLoss >= entryPrice) return "حد ضرر در LONG باید پایین‌تر از قیمت ورود باشد";
+    if (takeProfit != null && takeProfit <= entryPrice) return "حد سود در LONG باید بالاتر از قیمت ورود باشد";
+  } else {
+    if (stopLoss != null && stopLoss <= entryPrice) return "حد ضرر در SHORT باید بالاتر از قیمت ورود باشد";
+    if (takeProfit != null && takeProfit >= entryPrice) return "حد سود در SHORT باید پایین‌تر از قیمت ورود باشد";
+  }
+  return null;
+}
+
 export const createTradeSchema = z
   .object({
     tag: z.string().trim().max(60).default(""),
@@ -489,7 +509,7 @@ export const createTradeSchema = z
     symbol: z.string().trim().min(1).max(30),
     strategy: z.string().trim().max(80).default(""),
     side: z.enum(["LONG", "SHORT"]),
-    order_type: z.enum(["Market", "Limit", "Stop"]).default("Market"),
+    order_type: orderTypeSchema.default("Market"),
     timeframe: z.string().trim().max(20).default("1h"),
     entry_at: isoDateTimeSchema.optional(),
     entry_price: z.number().positive().max(100_000_000),
@@ -503,7 +523,11 @@ export const createTradeSchema = z
     memo: z.string().max(2000).default(""),
     pre_checkin: psychologyCheckinSchema.omit({ phase: true }).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((body, ctx) => {
+    const err = slTpDirectionError(body.side, body.entry_price, body.stop_loss_price, body.take_profit_price);
+    if (err) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["stop_loss_price"], message: err });
+  });
 
 export const updateTradeSchema = z
   .object({
@@ -514,7 +538,7 @@ export const updateTradeSchema = z
     symbol: z.string().trim().min(1).max(30).optional(),
     strategy: z.string().trim().max(80).optional(),
     side: z.enum(["LONG", "SHORT"]).optional(),
-    order_type: z.enum(["Market", "Limit", "Stop"]).optional(),
+    order_type: orderTypeSchema.optional(),
     timeframe: z.string().trim().max(20).optional(),
     entry_at: isoDateTimeSchema.optional(),
     entry_price: z.number().positive().max(100_000_000).optional(),

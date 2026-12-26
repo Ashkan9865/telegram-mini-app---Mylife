@@ -23,11 +23,16 @@ export function PositionCalculator({
   defaultBalance = 6000,
   defaultFeePct = 0.05,
   defaultRiskPct = 1,
+  defaultLeverage = 10,
+  defaultRr = 2,
   onApply,
 }: {
   defaultBalance?: number;
   defaultFeePct?: number;
   defaultRiskPct?: number;
+  /** From ui_defaults.default_leverage / default_rr (SectionSettings). */
+  defaultLeverage?: number;
+  defaultRr?: number;
   onApply?: (result: PositionCalcResult) => void;
 }) {
   const [balance, setBalance] = useState(String(defaultBalance));
@@ -35,8 +40,8 @@ export function PositionCalculator({
   const [entry, setEntry] = useState("");
   const [stopLoss, setStopLoss] = useState("");
   const [riskPct, setRiskPct] = useState(String(defaultRiskPct));
-  const [rr, setRr] = useState("2");
-  const [leverage, setLeverage] = useState("10");
+  const [rr, setRr] = useState(String(defaultRr));
+  const [leverage, setLeverage] = useState(String(defaultLeverage));
   const [feePct, setFeePct] = useState(String(defaultFeePct));
   const touchedRef = useRef<Set<string>>(new Set());
   const touch = (key: string) => { touchedRef.current.add(key); };
@@ -52,6 +57,12 @@ export function PositionCalculator({
   useEffect(() => {
     if (!touchedRef.current.has("feePct")) setFeePct(String(defaultFeePct));
   }, [defaultFeePct]);
+  useEffect(() => {
+    if (!touchedRef.current.has("leverage")) setLeverage(String(defaultLeverage));
+  }, [defaultLeverage]);
+  useEffect(() => {
+    if (!touchedRef.current.has("rr")) setRr(String(defaultRr));
+  }, [defaultRr]);
 
   useFormDraft(
     "position-calculator",
@@ -186,16 +197,16 @@ export function PositionCalculator({
       {result ? (
         <>
           <div className="glass-row rounded-2xl p-3.5 grid grid-cols-2 gap-2.5 text-xs">
-            <div><div className="text-zinc-500">حجم (Qty)</div><div dir="ltr" className="font-bold tabular-nums">{formatNum(result.qty, 5)}</div></div>
-            <div><div className="text-zinc-500">مارجین لازم</div><div dir="ltr" className="font-bold tabular-nums text-indigo-300">{formatNum(result.marginUsd, 2)} USDT</div></div>
-            <div><div className="text-zinc-500">ارزش سفارش</div><div dir="ltr" className="font-semibold tabular-nums">{formatNum(result.orderValue, 2)} USDT</div></div>
-            <div><div className="text-zinc-500">مارجین از حساب</div><div dir="ltr" className="font-semibold tabular-nums">{formatNum(result.marginPctOfBalance, 1)}%</div></div>
-            <div><div className="text-zinc-500">ریسک دلاری</div><div dir="ltr" className="font-semibold tabular-nums text-rose-300">{formatNum(result.riskUsd, 2)} USDT</div></div>
-            <div><div className="text-zinc-500">فاصله SL</div><div dir="ltr" className="font-semibold tabular-nums">{formatNum(result.slToEntryPct, 2)}%</div></div>
-            <div><div className="text-zinc-500">TP در R:R</div><div dir="ltr" className="font-semibold tabular-nums text-sky-300">{formatNum(result.tpPrice, 4)}</div></div>
-            <div><div className="text-zinc-500">سود خالص (-Fee)</div><div dir="ltr" className="font-bold tabular-nums text-emerald-400">+{formatNum(result.estProfitNet, 2)} USDT</div></div>
-            <div><div className="text-zinc-500">ضرر کل (+Fee)</div><div dir="ltr" className="font-bold tabular-nums text-rose-400">-{formatNum(result.estLossNet, 2)} USDT</div></div>
-            <div><div className="text-zinc-500">Fee (E+TP / E+SL)</div><div dir="ltr" className="text-[11px] tabular-nums">{formatNum(result.feesEntryTp, 2)} / {formatNum(result.feesEntrySl, 2)}</div></div>
+            <div><div className="text-zinc-400">حجم (Qty)</div><div dir="ltr" className="font-bold tabular-nums">{formatNum(result.qty, 5)}</div></div>
+            <div><div className="text-zinc-400">مارجین لازم</div><div dir="ltr" className="font-bold tabular-nums text-indigo-300">{formatNum(result.marginUsd, 2)} USDT</div></div>
+            <div><div className="text-zinc-400">ارزش سفارش</div><div dir="ltr" className="font-semibold tabular-nums">{formatNum(result.orderValue, 2)} USDT</div></div>
+            <div><div className="text-zinc-400">مارجین از حساب</div><div dir="ltr" className="font-semibold tabular-nums">{formatNum(result.marginPctOfBalance, 1)}%</div></div>
+            <div><div className="text-zinc-400">ریسک دلاری</div><div dir="ltr" className="font-semibold tabular-nums text-rose-300">{formatNum(result.riskUsd, 2)} USDT</div></div>
+            <div><div className="text-zinc-400">فاصله SL</div><div dir="ltr" className="font-semibold tabular-nums">{formatNum(result.slToEntryPct, 2)}%</div></div>
+            <div><div className="text-zinc-400">TP در R:R</div><div dir="ltr" className="font-semibold tabular-nums text-sky-300">{formatNum(result.tpPrice, 4)}</div></div>
+            <div><div className="text-zinc-400">سود خالص (-Fee)</div><div dir="ltr" className="font-bold tabular-nums text-emerald-400">+{formatNum(result.estProfitNet, 2)} USDT</div></div>
+            <div><div className="text-zinc-400">ضرر کل (+Fee)</div><div dir="ltr" className="font-bold tabular-nums text-rose-400">-{formatNum(result.estLossNet, 2)} USDT</div></div>
+            <div><div className="text-zinc-400">Fee (E+TP / E+SL)</div><div dir="ltr" className="text-[11px] tabular-nums">{formatNum(result.feesEntryTp, 2)} / {formatNum(result.feesEntrySl, 2)}</div></div>
           </div>
           {onApply && (
             <button
@@ -217,7 +228,7 @@ export function PositionCalculator({
           )}
         </>
       ) : (
-        <p className="text-xs text-zinc-500 text-center py-2">برای محاسبه، قیمت ورود و استاپ را وارد کنید.</p>
+        <p className="text-xs text-zinc-400 text-center py-2">برای محاسبه، قیمت ورود و استاپ را وارد کنید.</p>
       )}
     </div>
   );

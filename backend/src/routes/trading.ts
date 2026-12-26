@@ -11,11 +11,12 @@ import {
   parseBody,
   parsePositiveIntId,
   psychologyCheckinSchema,
+  slTpDirectionError,
   updateTradeSchema,
   updateTradingAccountSchema,
   updateTransferSchema,
 } from "../lib/validation.ts";
-import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
 
 
 // D1/SQLite bind-parameter limits: never put more than 50 ids in one IN (...).
@@ -211,8 +212,12 @@ function computeTradeAggregates(
 function aggregateUpdateStatement(
   env: Env,
   tradeId: number,
-  v: TradeAggregateValues
+  v: TradeAggregateValues,
+  expectedClosedPct?: number
 ): D1PreparedStatement {
+  // Optimistic lock (addTradeExit): only apply if closed_pct is still the
+  // value the aggregates were computed from.
+  const lockSql = expectedClosedPct === undefined ? "" : " AND closed_pct = ?";
   return env.DB.prepare(
     `UPDATE trades
      SET status = ?, closed_pct = ?, last_exit_at = ?, avg_exit_price = ?,
@@ -220,7 +225,7 @@ function aggregateUpdateStatement(
          actual_rr = ?, trade_gain_pct = ?, account_change_pct = ?,
          balance_after_usdt = ?, duration_minutes = ?, outcome = ?, primary_tracking = ?,
          updated_at = ?
-     WHERE id = ?`
+     WHERE id = ?${lockSql}`
   ).bind(
     v.status,
     v.closed_pct,
@@ -237,7 +242,8 @@ function aggregateUpdateStatement(
     v.outcome,
     v.primary_tracking,
     nowIso(),
-    tradeId
+    tradeId,
+    ...(expectedClosedPct === undefined ? [] : [expectedClosedPct])
   );
 }
 
@@ -470,12 +476,13 @@ export async function listTransfers(request: Request, env: Env) {
      WHERE account_id = 1 AND deleted_at IS NULL${cursor.sql}
      ORDER BY timestamp DESC, id DESC LIMIT ?`
   )
-    .bind(...cursor.binds, limit)
+    .bind(...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
+  const { items: pageRows, ...meta } = pageSlice(res.results, limit);
   return {
     ok: true,
-    items: res.results.map((r) => ({ ...r, amount_usdt: round(Number(r.amount_cents) / 100, 2) })),
-    ...pageMeta(res.results, limit),
+    items: pageRows.map((r) => ({ ...r, amount_usdt: round(Number(r.amount_cents) / 100, 2) })),
+    ...meta,
   };
 }
 
@@ -573,10 +580,10 @@ export async function listTrades(request: Request, env: Env) {
   const tradesRes = await env.DB.prepare(
     `SELECT * FROM trades WHERE ${where.join(" AND ")}${cursor.sql} ORDER BY entry_at DESC, id DESC LIMIT ?`
   )
-    .bind(...binds, ...cursor.binds, limit)
+    .bind(...binds, ...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
 
-  const trades = tradesRes.results;
+  const { items: trades, ...meta } = pageSlice(tradesRes.results, limit);
   if (trades.length === 0) return { ok: true, items: [], next_before_id: null, has_more: false };
 
   const ids = trades.map((t) => Number(t.id));
@@ -604,7 +611,7 @@ export async function listTrades(request: Request, env: Env) {
     items: trades.map((t) =>
       mapTradeRow(t, exitsByTrade.get(Number(t.id)) ?? [], checkinsByTrade.get(Number(t.id)) ?? [])
     ),
-    ...pageMeta(trades, limit),
+    ...meta,
   };
 }
 
@@ -744,6 +751,16 @@ export async function updateTrade(
   const nextChecklist =
     body.checklist ?? parseJsonSafe<Record<string, boolean>>(existing.checklist_json as string, {});
 
+  // Direction validation on the merged values, but only when the patch
+  // touches side/entry/SL/TP (a legacy invalid row stays editable otherwise).
+  if (
+    body.side !== undefined || body.entry_price !== undefined ||
+    body.stop_loss_price !== undefined || body.take_profit_price !== undefined
+  ) {
+    const dirErr = slTpDirectionError(nextSide, nextEntry, nextSl, nextTp);
+    if (dirErr) throw new AppError(dirErr, 400, "INVALID_SL_TP_DIRECTION");
+  }
+
   const metrics = computePlannedTradeMetrics({
     side: nextSide,
     entryPrice: nextEntry,
@@ -763,6 +780,13 @@ export async function updateTrade(
   )
     .bind(id)
     .all<Record<string, unknown>>();
+
+  if (body.entry_at !== undefined) {
+    const firstExitAt = exitsRes.results[0]?.exit_at as string | undefined;
+    if (firstExitAt && nextEntryAt > firstExitAt) {
+      throw new AppError("زمان ورود نمی‌تواند بعد از اولین خروج باشد", 400, "EXIT_BEFORE_ENTRY");
+    }
+  }
 
   const stmts: D1PreparedStatement[] = [
     env.DB.prepare(
@@ -890,6 +914,9 @@ export async function addTradeExit(
 
   const now = nowIso();
   const exitAt = body.exit_at ?? now;
+  if (exitAt < String(trade.entry_at)) {
+    throw new AppError("زمان خروج نمی‌تواند قبل از زمان ورود باشد", 400, "EXIT_BEFORE_ENTRY");
+  }
   const exitLocalDate = toLocalDate(exitAt, tz);
 
   const calc = computeTradeExit({
@@ -922,12 +949,16 @@ export async function addTradeExit(
     actual_rr: calc.actualRr,
   };
 
+  // Optimistic lock: the exit insert itself is conditional on closed_pct
+  // still equalling the value read above, so a concurrent exit makes this
+  // whole batch a no-op (0 changes) instead of over-closing the position.
   const stmts: D1PreparedStatement[] = [
     env.DB.prepare(
       `INSERT INTO trade_exits (
         trade_id, exit_at, exit_local_date, exit_price, pct_of_margin_closed, exit_type,
         exit_fee_rate_pct, tracking, exit_screenshot_url, gross_pnl_usdt, fees_usdt, net_pnl_usdt, actual_rr, note, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM trades WHERE id = ? AND closed_pct = ? AND deleted_at IS NULL)`
     ).bind(
       tradeId,
       exitAt,
@@ -943,7 +974,9 @@ export async function addTradeExit(
       calc.netPnlUsdt,
       calc.actualRr,
       body.note,
-      now
+      now,
+      tradeId,
+      currentClosed
     ),
   ];
 
@@ -958,7 +991,8 @@ export async function addTradeExit(
         {
           mistake_tags_json: String(trade.mistake_tags_json ?? "[]"),
           lesson: String(trade.lesson ?? ""),
-        }
+        },
+        currentClosed
       )
     );
   }
@@ -967,11 +1001,19 @@ export async function addTradeExit(
     aggregateUpdateStatement(
       env,
       tradeId,
-      computeTradeAggregates(trade, [...existingExits.results, newExitRow])
+      computeTradeAggregates(trade, [...existingExits.results, newExitRow]),
+      currentClosed
     )
   );
 
   const results = await env.DB.batch(stmts);
+  if (!results[0]!.meta.changes) {
+    throw new AppError(
+      "پوزیشن هم‌زمان تغییر کرده است؛ صفحه را تازه کن و دوباره تلاش کن",
+      409,
+      "CONCURRENT_UPDATE"
+    );
+  }
   return { ok: true, id: results[0]!.meta.last_row_id, calc };
 }
 
@@ -1022,7 +1064,9 @@ function checkinStatements(
   tradeIdBind: unknown,
   body: CheckinBody,
   tz: string,
-  mirrorBase?: { mistake_tags_json: string; lesson: string }
+  mirrorBase?: { mistake_tags_json: string; lesson: string },
+  /** Optimistic-lock guard: only insert while trades.closed_pct = this. */
+  guardClosedPct?: number
 ): D1PreparedStatement[] {
   const now = nowIso();
   const ts = body.timestamp ?? now;
@@ -1035,7 +1079,10 @@ function checkinStatements(
         energy_level, stress_level, confidence_level, focus_level, fomo_urge, rule_adherence,
         followed_checklist, followed_plan, body_state_note, trigger_note, self_talk,
         mistake_tags_json, lesson_learned, created_at, updated_at
-      ) VALUES (${tradeIdExpr}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) ${guardClosedPct === undefined
+        ? `VALUES (${tradeIdExpr}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        : `SELECT ${tradeIdExpr}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM trades WHERE id = ${tradeIdExpr} AND closed_pct = ?)`}`
     ).bind(
       tradeIdBind,
       body.phase,
@@ -1065,7 +1112,8 @@ function checkinStatements(
       JSON.stringify(body.mistake_tags),
       body.lesson_learned,
       now,
-      now
+      now,
+      ...(guardClosedPct === undefined ? [] : [tradeIdBind, guardClosedPct])
     ),
   ];
 
@@ -1082,8 +1130,11 @@ function checkinStatements(
     stmts.push(
       env.DB.prepare(
         `UPDATE trades SET mistake_tags_json = ?, lesson = ?, updated_at = ?
-         WHERE id = ${tradeIdExpr}`
-      ).bind(JSON.stringify(mergedMistakes), nextLesson, now, tradeIdBind)
+         WHERE id = ${tradeIdExpr}${guardClosedPct === undefined ? "" : " AND closed_pct = ?"}`
+      ).bind(
+        JSON.stringify(mergedMistakes), nextLesson, now, tradeIdBind,
+        ...(guardClosedPct === undefined ? [] : [guardClosedPct])
+      )
     );
   }
 
@@ -1211,7 +1262,7 @@ export async function generateTradesCsv(
       const ph = ids.map(() => "?").join(",");
 
       const exRes = await env.DB.prepare(
-        `SELECT trade_id, exit_type, exit_screenshot_url FROM trade_exits WHERE trade_id IN (${ph}) ORDER BY exit_at ASC`
+        `SELECT trade_id, exit_type, exit_screenshot_url FROM trade_exits WHERE trade_id IN (${ph}) ORDER BY exit_at ASC, id ASC`
       )
         .bind(...ids)
         .all<{ trade_id: number; exit_type: string; exit_screenshot_url: string }>();
@@ -1225,7 +1276,7 @@ export async function generateTradesCsv(
 
       if (mode === "personal") {
         const chRes = await env.DB.prepare(
-          `SELECT * FROM trade_checkins WHERE trade_id IN (${ph}) ORDER BY timestamp ASC`
+          `SELECT * FROM trade_checkins WHERE trade_id IN (${ph}) ORDER BY timestamp ASC, id ASC`
         )
           .bind(...ids)
           .all<Record<string, unknown>>();
@@ -1234,7 +1285,10 @@ export async function generateTradesCsv(
           const tid = Number(ch.trade_id);
           if (!checkinMap.has(tid)) checkinMap.set(tid, {});
           const bucket = checkinMap.get(tid)!;
-          if (ch.phase === "pre_trade") bucket.pre = ch;
+          // Deterministic duplicate handling (rows are timestamp,id ASC):
+          // pre_trade keeps the FIRST check-in; in_trade/post_trade keep the
+          // LATEST, which reflects the final state of the position.
+          if (ch.phase === "pre_trade") bucket.pre ??= ch;
           else if (ch.phase === "in_trade") bucket.in_trade = ch;
           else if (ch.phase === "post_trade") bucket.post = ch;
         }

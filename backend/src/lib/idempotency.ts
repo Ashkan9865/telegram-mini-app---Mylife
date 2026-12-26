@@ -1,5 +1,6 @@
 import type { Env } from "../types.ts";
 import { AppError } from "./errors.ts";
+import { logEvent } from "./log.ts";
 import { nowIso } from "./time.ts";
 
 /**
@@ -41,22 +42,39 @@ export async function idempotent<T>(
     throw new AppError("درخواست مشابه در حال پردازش است؛ کمی بعد دوباره تلاش کن", 409, "IDEMPOTENCY_IN_PROGRESS");
   }
 
+  let result: T;
   try {
-    const result = await handler();
-    await env.DB.prepare(
-      "UPDATE idempotency_keys SET response_json = ? WHERE route = ? AND idempotency_key = ?"
-    )
-      .bind(JSON.stringify(result), route, key)
-      .run();
-    return result;
+    result = await handler();
   } catch (err) {
-    // Handler failed: release the claim so a genuine retry can proceed.
+    // Handler failed before committing: release the claim so a genuine
+    // retry can proceed.
     await env.DB.prepare("DELETE FROM idempotency_keys WHERE route = ? AND idempotency_key = ?")
       .bind(route, key)
       .run()
       .catch(() => undefined);
     throw err;
   }
+
+  // Handler SUCCEEDED and its writes are committed. Persisting the replay
+  // response must never release the claim on failure: deleting it would let
+  // a retry re-run the handler and insert a duplicate. Retry the UPDATE a
+  // few times; if it still fails, keep the (NULL-response) claim — a retry
+  // then gets 409 IDEMPOTENCY_IN_PROGRESS instead of duplicating data, and
+  // the weekly cleanup eventually drops the stale claim.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await env.DB.prepare(
+        "UPDATE idempotency_keys SET response_json = ? WHERE route = ? AND idempotency_key = ?"
+      )
+        .bind(JSON.stringify(result), route, key)
+        .run();
+      return result;
+    } catch {
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+    }
+  }
+  logEvent("error", "idempotency_response_persist_failed", { route });
+  return result;
 }
 
 /**

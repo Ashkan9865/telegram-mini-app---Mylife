@@ -1,11 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { CalendarCheck2, MoonStar, Dumbbell, CandlestickChart, Wallet, BarChart3, Settings, CloudUpload, X } from "lucide-react";
 import { initTelegramApp, haptic, setBackButtonHandler } from "./lib/telegram";
-import { api, flushOfflineQueue, subscribeQueue } from "./lib/api";
+import { api, discardNeedsReview, flushOfflineQueue, retryNeedsReview, subscribeQueueState, type QueueState } from "./lib/api";
 import { formatDateFull, getAppTimezone, setAppTimezone, subscribeTimezone, timezoneLabel } from "./lib/format";
 import type { TabId } from "./types";
 import { TodayTab } from "./tabs/TodayTab";
-import { Skeleton } from "./components/ui";
+import { LiveClock, Skeleton } from "./components/ui";
 import { TabErrorBoundary } from "./components/SectionSettings";
 
 // Lazy-load non-Today tabs: smaller first paint inside the Mini App.
@@ -38,9 +38,8 @@ interface ToastState {
 export default function App() {
   const [tab, setTab] = useState<TabId>("today");
   const [toast, setToast] = useState<ToastState | null>(null);
-  const [queueCount, setQueueCount] = useState(0);
+  const [queue, setQueue] = useState<QueueState>({ pending: 0, needsReview: 0, needsReviewMessage: "" });
   const [tz, setTz] = useState(getAppTimezone());
-  const [, setMinuteTick] = useState(0);
   const toastTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -51,13 +50,11 @@ export default function App() {
       .then((r) => setAppTimezone(r.defaults?.timezone))
       .catch(() => {}); // offline: keep stored/default timezone
     void flushOfflineQueue();
-    const unsubQueue = subscribeQueue(setQueueCount);
+    const unsubQueue = subscribeQueueState(setQueue);
     const unsubTz = subscribeTimezone(setTz);
-    const tick = window.setInterval(() => setMinuteTick((n) => n + 1), 60_000);
     return () => {
       unsubQueue();
       unsubTz();
-      window.clearInterval(tick);
     };
   }, []);
 
@@ -94,10 +91,10 @@ export default function App() {
         <div className="min-w-0">
           <h1 className="text-base font-bold tracking-tight">مرکز کنترل زندگی و ترید</h1>
           <p className="text-xs text-zinc-300 mt-1">
-            {formatDateFull()}
+            <LiveClock intervalMs={60_000}>{() => formatDateFull()}</LiveClock>
             <span className="text-zinc-400"> • {timezoneLabel(tz)}</span>
           </p>
-          {queueCount > 0 && (
+          {queue.pending > 0 && (
             <button
               type="button"
               onClick={() => void flushOfflineQueue()}
@@ -105,8 +102,26 @@ export default function App() {
               aria-label="تلاش دوباره برای ارسال موارد در انتظار"
             >
               <CloudUpload className="w-4 h-4" />
-              در انتظار ارسال: {queueCount} — برای تلاش دوباره بزن
+              در انتظار ارسال: {queue.pending} — برای تلاش دوباره بزن
             </button>
+          )}
+          {queue.needsReview > 0 && (
+            <div role="alert" className="mt-1.5 rounded-xl bg-rose-600/15 border border-rose-500/50 text-rose-100 text-xs leading-6 p-3 space-y-2">
+              <p>
+                {queue.needsReview} ثبت آفلاین را سرور نپذیرفت و برای بررسی نگه داشته شده (حذف نشده):
+                {queue.needsReviewMessage ? ` «${queue.needsReviewMessage}»` : ""}
+              </p>
+              <div className="flex gap-1.5">
+                <button type="button" onClick={retryNeedsReview}
+                  className="flex-1 min-h-11 px-3 rounded-lg bg-rose-600/30 border border-rose-400/60 font-bold">
+                  تلاش دوباره
+                </button>
+                <button type="button" onClick={discardNeedsReview}
+                  className="flex-1 min-h-11 px-3 rounded-lg bg-zinc-800 border border-zinc-600 font-bold">
+                  حذف دستی این ثبت‌ها
+                </button>
+              </div>
+            </div>
           )}
         </div>
         <div className="flex gap-2 shrink-0">

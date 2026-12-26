@@ -10,7 +10,7 @@ import {
   updateExerciseSchema,
   updateWorkoutSchema,
 } from "../lib/validation.ts";
-import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
 
 export async function getActiveWorkout(env: Env) {
   const session = await env.DB.prepare(
@@ -43,10 +43,11 @@ export async function listWorkouts(request: Request, env: Env) {
      ORDER BY s.check_in_time DESC, s.id DESC
      LIMIT ?`
   )
-    .bind(...cursor.binds, limit)
+    .bind(...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
 
-  return { ok: true, items: sessions.results, ...pageMeta(sessions.results, limit) };
+  const { items, ...meta } = pageSlice(sessions.results, limit);
+  return { ok: true, items, ...meta };
 }
 
 export async function startWorkout(request: Request, env: Env, tz: string) {

@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
-/* Phase 7 — burgundy (زرشکی) theme: the indigo palette is remapped to a
-   wine/burgundy scale so every existing indigo-* utility becomes burgundy
-   without touching components. Rose stays for danger/gym accents. */
+/* Burgundy (زرشکی) brand: indigo utilities are remapped to wine/burgundy.
+   Danger (rose utilities) is remapped to a distinctly red-orange scale so
+   «اکشن اصلی» (burgundy) never looks like «حذف/خطر» (red-orange). */
 @theme {
   --color-indigo-50: #fdf2f4;
   --color-indigo-100: #fbe5ea;
@@ -15,6 +15,17 @@
   --color-indigo-800: #6d0f2b;
   --color-indigo-900: #4d0a1f;
   --color-indigo-950: #2b0512;
+  --color-rose-50: #fff7ed;
+  --color-rose-100: #ffedd5;
+  --color-rose-200: #fed7aa;
+  --color-rose-300: #fdba74;
+  --color-rose-400: #fb923c;
+  --color-rose-500: #f97316;
+  --color-rose-600: #ea580c;
+  --color-rose-700: #c2410c;
+  --color-rose-800: #9a3412;
+  --color-rose-900: #7c2d12;
+  --color-rose-950: #431407;
 }
 
 :root {
@@ -26,14 +37,12 @@
   --muted: #c4c4ce;
   --accent: #a4133c;
   --accent-text: #ffffff;
+  --danger: #ea580c;
 }
 
-* {
-  -webkit-tap-highlight-color: transparent;
-}
+* { -webkit-tap-highlight-color: transparent; }
 
-html,
-body {
+html, body {
   background-color: var(--bg);
   color: var(--text);
   font-family: "Vazirmatn", "Segoe UI", Tahoma, system-ui, -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -44,9 +53,22 @@ body {
   overscroll-behavior-y: none;
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+/* Fixed gradient layer instead of background-attachment: fixed (iOS lag). */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  transform: translateZ(0);
+  background:
+    radial-gradient(1000px 560px at 90% -10%, rgba(164,19,60,.30), transparent 60%),
+    radial-gradient(760px 460px at -10% 10%, rgba(109,15,43,.22), transparent 55%),
+    radial-gradient(700px 500px at 50% 110%, rgba(219,90,120,.10), transparent 60%),
+    var(--bg);
 }
+
+.tabular-nums { font-variant-numeric: tabular-nums; }
 
 .safe-bottom {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
@@ -54,9 +76,6 @@ body {
   padding-right: env(safe-area-inset-right);
 }
 
-/* Phase 2: notch / Dynamic Island / home-indicator safe areas + dynamic
-   viewport height (Telegram sets --tg-viewport-height on viewportChanged;
-   dvh is the browser fallback so the iOS keyboard does not cover the nav). */
 .app-shell {
   min-height: var(--tg-viewport-height, 100dvh);
   padding-top: max(0.875rem, env(safe-area-inset-top));
@@ -65,17 +84,32 @@ body {
   padding-bottom: calc(6rem + env(safe-area-inset-bottom));
 }
 
-.card {
-  background-color: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 1rem;
+/* Glass cards: gradient/border only, no backdrop-blur on scroll lists. */
+.card, .glass {
+  background: linear-gradient(155deg, rgba(255,255,255,.075), rgba(255,255,255,.018) 55%, rgba(164,19,60,.06));
+  border: 1px solid rgba(255,255,255,.11);
+  border-radius: 1.4rem;
+  box-shadow: 0 14px 34px rgba(0,0,0,.34), inset 0 1px 0 rgba(255,255,255,.09), inset 0 -1px 0 rgba(255,255,255,.03);
+  color: #f4f4f5;
+}
+.glass-row {
+  background: linear-gradient(150deg, rgba(255,255,255,.06), rgba(255,255,255,.015));
+  border: 1px solid rgba(255,255,255,.09);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.07);
+}
+.glass-btn {
+  background: linear-gradient(150deg, rgba(164,19,60,.38), rgba(109,15,43,.16));
+  border: 1px solid rgba(219,90,120,.45);
+  box-shadow: 0 8px 20px rgba(77,10,31,.45), inset 0 1px 0 rgba(255,255,255,.14);
+  backdrop-filter: blur(10px);
 }
 
 .input-base {
-  background-color: var(--bg);
-  border: 1px solid var(--border);
+  background: rgba(0,0,0,.36);
+  border: 1px solid rgba(255,255,255,.11);
+  box-shadow: inset 0 2px 6px rgba(0,0,0,.35);
   color: var(--text);
-  border-radius: 0.75rem;
+  border-radius: .9rem;
   padding: 0.625rem 0.75rem;
   min-height: 44px;
   font-size: 0.9375rem;
@@ -83,45 +117,33 @@ body {
   width: 100%;
   transition: border-color 0.15s ease;
 }
+.input-base:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(164,19,60,.30); }
+.input-base::placeholder { color: #9c9ca8; }
+input, select, textarea { font-family: inherit; }
+select.input-base { appearance: auto; }
 
-.input-base:focus {
-  border-color: var(--accent);
+/* Press feedback only on actually-clickable elements, never whole cards/forms. */
+button, a, [role="button"], .clickable {
+  transition: transform .14s ease, background-color .18s ease, border-color .18s ease, opacity .18s ease;
 }
+button:active, a:active, [role="button"]:active, .clickable:active { transform: scale(.97); }
+button:disabled:active { transform: none; }
 
-.input-base::placeholder {
-  color: #9c9ca8;
+main { animation: rise .28s ease both; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+.progress { height: .5rem; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; }
+.progress > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg,#8a1032,#db5a78,#e8a87c); transition: width .5s ease; }
+.ring { --p: 0; width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; background: conic-gradient(#c23352 calc(var(--p)*1%), rgba(255,255,255,.09) 0); position: relative; }
+.ring:before { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: #111116; }
+.ring > * { position: relative; z-index: 1; }
+
+.skeleton { background: linear-gradient(100deg, rgba(255,255,255,.05) 40%, rgba(255,255,255,.11) 50%, rgba(255,255,255,.05) 60%); background-size: 200% 100%; animation: shimmer 1.2s infinite; }
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+nav { backdrop-filter: blur(16px) saturate(1.4); }
+:focus-visible { outline: 2px solid #db5a78; outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, .skeleton { animation: none !important; transition: none !important; }
 }
-
-/* UI polish 2026-12-25: fast, no libs, transform/opacity only */
-body{background:radial-gradient(900px 500px at 85% -10%,rgba(164,19,60,.22),transparent 60%),radial-gradient(700px 420px at 0% 0%,rgba(146,64,14,.10),transparent 55%),var(--bg)}
-.card{background:linear-gradient(160deg,rgba(255,255,255,.045),rgba(255,255,255,.012)),var(--surface);border-color:rgba(255,255,255,.09);border-radius:1.25rem;box-shadow:0 10px 28px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.05);transition:transform .18s ease,border-color .18s ease}
-.card:active{transform:scale(.995)}
-button{transition:transform .14s ease,background-color .18s ease,border-color .18s ease,opacity .18s ease}
-button:active{transform:scale(.96)}
-.input-base{border-radius:.9rem;background:rgba(0,0,0,.32)}
-.input-base:focus{box-shadow:0 0 0 3px rgba(164,19,60,.30)}
-main{animation:rise .28s ease both}
-@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-.progress{height:.5rem;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden}
-.progress>i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#8a1032,#db5a78,#e8a87c);transition:width .5s ease}
-.ring{--p:0;width:64px;height:64px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#c23352 calc(var(--p)*1%),rgba(255,255,255,.09) 0);position:relative}
-.ring:before{content:"";position:absolute;inset:7px;border-radius:50%;background:#111116}
-.ring>*{position:relative;z-index:1}
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-
-/* Phase 5 glassmorphism — transform/opacity only, no heavy blur on scroll lists */
-body{background:radial-gradient(1000px 560px at 90% -10%,rgba(164,19,60,.30),transparent 60%),radial-gradient(760px 460px at -10% 10%,rgba(109,15,43,.22),transparent 55%),radial-gradient(700px 500px at 50% 110%,rgba(219,90,120,.10),transparent 60%),var(--bg);background-attachment:fixed}
-.card,.glass{background:linear-gradient(155deg,rgba(255,255,255,.075),rgba(255,255,255,.018) 55%,rgba(164,19,60,.06));border:1px solid rgba(255,255,255,.11);border-radius:1.4rem;box-shadow:0 14px 34px rgba(0,0,0,.34),inset 0 1px 0 rgba(255,255,255,.09),inset 0 -1px 0 rgba(255,255,255,.03)}
-.glass-row{background:linear-gradient(150deg,rgba(255,255,255,.06),rgba(255,255,255,.015));border:1px solid rgba(255,255,255,.09);box-shadow:inset 0 1px 0 rgba(255,255,255,.07)}
-.glass-btn{background:linear-gradient(150deg,rgba(164,19,60,.38),rgba(109,15,43,.16));border:1px solid rgba(219,90,120,.45);box-shadow:0 8px 20px rgba(77,10,31,.45),inset 0 1px 0 rgba(255,255,255,.14);backdrop-filter:blur(10px)}
-.input-base{background:rgba(0,0,0,.36);border-color:rgba(255,255,255,.11);box-shadow:inset 0 2px 6px rgba(0,0,0,.35)}
-.skeleton{background:linear-gradient(100deg,rgba(255,255,255,.05) 40%,rgba(255,255,255,.11) 50%,rgba(255,255,255,.05) 60%);background-size:200% 100%;animation:shimmer 1.2s infinite}
-@keyframes shimmer{to{background-position:-200% 0}}
-nav{backdrop-filter:blur(16px) saturate(1.4)}
-
-/* Phase D polish: readable contrast on glass, visible focus, no tiny text */
-:focus-visible{outline:2px solid #db5a78;outline-offset:2px}
-.card,.glass{color:#f4f4f5}
-input,select,textarea{font-family:inherit}
-select.input-base{appearance:auto}
-@media (prefers-reduced-motion:reduce){.skeleton{animation:none}}

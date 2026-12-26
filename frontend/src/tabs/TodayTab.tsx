@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Circle, Plus, Trash2, Clock, Repeat, Pencil, X } from "lucide-react";
 import { api, wasQueued } from "../lib/api";
-import { datetimeLocalValue, formatDateFull, formatDateShort, formatDuration, formatMoney, formatTime, fromDatetimeLocal, getAppTimezone, timezoneLabel, toLocalDateString } from "../lib/format";
+import { datetimeLocalValue, formatDateShort, formatDuration, formatMoney, formatTime, fromDatetimeLocal, toLocalDateString } from "../lib/format";
 import { haptic } from "../lib/telegram";
 import { useFormDraft } from "../lib/draft";
 import type { DailyTask, TaskCategory, TaskPriority, TaskRecurrence, TodaySummary } from "../types";
@@ -56,6 +56,7 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
   const [category, setCategory] = useState<TaskCategory>("trading");
   const [recurrence, setRecurrence] = useState<TaskRecurrence>("none");
   const [dueTime, setDueTime] = useState("");
+  const [editingTask, setEditingTask] = useState<DailyTask | null>(null);
 
   const [actTitle, setActTitle] = useState("");
   const [actMins, setActMins] = useState("25");
@@ -73,7 +74,8 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
       if (typeof d.category === "string") setCategory(d.category as TaskCategory);
       if (typeof d.recurrence === "string") setRecurrence(d.recurrence as TaskRecurrence);
       if (typeof d.dueTime === "string") setDueTime(d.dueTime);
-    }
+    },
+    { paused: editingTask !== null }
   );
 
   const activityDraft = useFormDraft(
@@ -138,18 +140,28 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
     if (!title.trim()) return;
     setSubmitting(true);
     try {
-      const res = await api.post("/api/tasks", {
+      const payload = {
         title: title.trim(),
         priority,
         category,
         recurrence,
         due_time: dueTime || null,
-      });
-      haptic("success");
-      taskDraft();
-      setTitle("");
-      setDueTime("");
-      onToast(wasQueued(res) ? "آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند" : "تسک ثبت شد");
+      };
+      if (editingTask) {
+        await api.patch(`/api/tasks/${editingTask.id}`, payload);
+        haptic("success");
+        setEditingTask(null);
+        setTitle("");
+        setDueTime("");
+        onToast("تسک ویرایش شد");
+      } else {
+        const res = await api.post("/api/tasks", payload);
+        haptic("success");
+        taskDraft();
+        setTitle("");
+        setDueTime("");
+        onToast(wasQueued(res) ? "آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند" : "تسک ثبت شد");
+      }
       await Promise.allSettled([loadTasks(), loadSummary()]);
     } catch (err) {
       haptic("error");
@@ -157,6 +169,16 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function startEditTask(task: DailyTask) {
+    setEditingTask(task);
+    setTitle(task.title);
+    setPriority(task.priority);
+    setCategory(task.category);
+    setRecurrence(task.recurrence);
+    setDueTime(task.due_time ?? "");
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   async function toggleTask(task: DailyTask) {
@@ -247,13 +269,10 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-base font-extrabold">☀️ امروز</h2>
         <SectionSettings title="امروز" onToast={onToast}
+          onChanged={() => { void Promise.allSettled([loadActivity(), loadSummary()]); }}
           groups={[{ title: "پیش‌تنظیم فعالیت روز", source: "app", kind: "activity_preset" }, { title: "قرص‌ها", source: "app", kind: "pill" }]}
           defaults={[{ key: "timezone", label: "منطقه زمانی", type: "timezone" }]} />
       </div>
-      <p className="text-sm text-zinc-200 -mt-2">
-        {formatDateFull()}
-        <span className="text-zinc-400 text-xs"> • {timezoneLabel(getAppTimezone())}</span>
-      </p>
 
       {/* KPI strip */}
       {summaryState.loading && !summary ? <Skeleton rows={1} />
@@ -351,7 +370,7 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
           : (
             <div className="space-y-2">
               {activities.map((a) => (
-                <div key={a.id} className="glass-row rounded-2xl px-3 py-2 flex items-center justify-between gap-2">
+                <div key={a.id} className="glass-row rounded-2xl px-3 py-2 space-y-2">
                   <div className="min-w-0">
                     <div className="text-sm font-medium truncate">{a.title}</div>
                     <div className="text-[11px] text-zinc-400 tabular-nums">
@@ -360,13 +379,13 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
                       {a.note ? ` • ${a.note}` : ""}
                     </div>
                   </div>
-                  <div className="flex shrink-0 gap-1.5">
+                  <div className="flex gap-1.5">
                     <button type="button" onClick={() => editActivity(a)} aria-label={`ویرایش ${a.title}`}
-                      className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-100 inline-flex items-center gap-1 text-xs font-semibold">
+                      className="flex-1 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-100 inline-flex items-center justify-center gap-1 text-xs font-semibold">
                       <Pencil className="w-4 h-4" /> ویرایش
                     </button>
                     <button type="button" onClick={() => deleteActivity(a)} aria-label={`حذف ${a.title}`}
-                      className="min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-200 inline-flex items-center gap-1 text-xs font-semibold">
+                      className="flex-1 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-200 inline-flex items-center justify-center gap-1 text-xs font-semibold">
                       <Trash2 className="w-4 h-4" /> حذف
                     </button>
                   </div>
@@ -379,7 +398,7 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
 
       {/* Add Task */}
       <form onSubmit={addTask} className="card p-3.5 space-y-2.5">
-        <SectionTitle>تسک جدید با اولویت</SectionTitle>
+        <SectionTitle>{editingTask ? "ویرایش تسک" : "تسک جدید با اولویت"}</SectionTitle>
         <Field label="عنوان کار امروز">
           <input className="input-base" placeholder="مثلاً مرور آناتومی" value={title} onChange={(e) => setTitle(e.target.value)} />
         </Field>
@@ -411,12 +430,18 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
         <Field label="ساعت سررسید (اختیاری)">
           <input type="time" dir="ltr" className="input-base w-36" value={dueTime} onChange={(e) => setDueTime(e.target.value)} />
         </Field>
-        <DraftIndicator dirty={taskDraft.dirty} restored={taskDraft.restored} />
+        {!editingTask && <DraftIndicator dirty={taskDraft.dirty} restored={taskDraft.restored} />}
         <SubmitButton type="submit" loading={submitting} disabled={!title.trim()}>
           <span className="inline-flex items-center justify-center gap-1">
-            <Plus className="w-4 h-4" /> افزودن تسک
+            {editingTask ? <><Pencil className="w-4 h-4" /> ذخیره ویرایش تسک</> : <><Plus className="w-4 h-4" /> افزودن تسک</>}
           </span>
         </SubmitButton>
+        {editingTask && (
+          <button type="button" onClick={() => { setEditingTask(null); setTitle(""); setDueTime(""); }}
+            className="w-full min-h-11 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center justify-center gap-1">
+            <X className="w-4 h-4" /> لغو ویرایش تسک
+          </button>
+        )}
       </form>
 
       {/* Task List */}
@@ -453,6 +478,10 @@ export function TodayTab({ onToast }: { onToast: Toast }) {
                       )}
                     </div>
                   </div>
+                  <button type="button" onClick={() => startEditTask(task)} aria-label={`ویرایش ${task.title}`}
+                    className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-100 inline-flex items-center gap-1 text-xs font-semibold">
+                    <Pencil className="w-4 h-4" /> ویرایش
+                  </button>
                   <button type="button" onClick={() => removeTask(task.id)} aria-label={`حذف ${task.title}`}
                     className="min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-200 inline-flex items-center gap-1 text-xs font-semibold">
                     <Trash2 className="w-4 h-4" /> حذف

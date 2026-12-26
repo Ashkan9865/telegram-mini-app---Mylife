@@ -91,30 +91,27 @@ export async function updateTask(request: Request, env: Env, idRaw: string | und
       id
     );
 
-  // If a recurring task was just marked done, auto-create the next occurrence if missing
+  // If a recurring task was just marked done, auto-create the next occurrence.
+  // Overdue ticks still advance: the next occurrence is the first scheduled
+  // date >= today strictly after the task's date (one catch-up occurrence,
+  // never a backlog flood, never silently stopping the series).
   if (body.is_done === true && Number(existing.is_done) === 0) {
     const recurrence = String(body.recurrence ?? existing.recurrence);
-    let nextDate: string | null = null;
     const baseDate = nextLocalDate;
-    if (recurrence === "daily") {
-      nextDate = addDaysToLocalDate(baseDate, 1);
-    } else if (recurrence === "weekly") {
-      nextDate = addDaysToLocalDate(baseDate, 7);
-    } else if (recurrence === "weekdays") {
-      const dt = new Date(`${baseDate}T12:00:00Z`);
-      let offset = 1;
-      while (offset <= 4) {
-        const cand = new Date(dt.getTime() + offset * 86400000);
-        const day = cand.getUTCDay(); // Iran workweek: Sat(6) - Wed(3) or Thu(4); skip Fri(5)
-        if (day !== 5) {
-          nextDate = cand.toISOString().slice(0, 10);
-          break;
-        }
-        offset++;
+    const today = toLocalDate(now, tz);
+    let nextDate: string | null = null;
+    if (recurrence === "daily" || recurrence === "weekly" || recurrence === "weekdays") {
+      const step = recurrence === "weekly" ? 7 : 1;
+      let cand = addDaysToLocalDate(baseDate, step);
+      for (let guard = 0; guard < 3660; guard++) {
+        const isFriday = new Date(`${cand}T12:00:00Z`).getUTCDay() === 5;
+        if (cand >= today && !(recurrence === "weekdays" && isFriday)) break;
+        cand = addDaysToLocalDate(cand, step);
       }
+      nextDate = cand;
     }
 
-    if (nextDate && nextDate >= toLocalDate(now, tz)) {
+    if (nextDate) {
       const title = String(body.title ?? existing.title);
       const dup = await env.DB.prepare(
         "SELECT id FROM daily_tasks WHERE local_date = ? AND title = ? AND deleted_at IS NULL LIMIT 1"
@@ -139,7 +136,7 @@ export async function updateTask(request: Request, env: Env, idRaw: string | und
             now,
             now
           )]);
-        return { ok: true, id, local_date: nextLocalDate };
+        return { ok: true, id, local_date: nextLocalDate, next_occurrence_date: nextDate };
       }
     }
   }

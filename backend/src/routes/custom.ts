@@ -1,8 +1,14 @@
 import { z } from "zod";
 import type { Env } from "../types.ts";
 import { AppError, parseJsonSafe } from "../lib/errors.ts";
-import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
-import { DEFAULT_UI_DEFAULTS, readUiDefaults, type UiDefaults } from "../lib/settings.ts";
+import { cursorClause, pageSlice, parsePageParams } from "../lib/pagination.ts";
+import {
+  DEFAULT_UI_DEFAULTS,
+  TRADING_FIELD_ORDER_VALUES,
+  invalidateTimezoneCache,
+  readUiDefaults,
+  type UiDefaults,
+} from "../lib/settings.ts";
 import { isValidIsoDateString, nowIso, toLocalDate } from "../lib/time.ts";
 import { isoDateTimeSchema, parseBody, parsePositiveIntId, timezoneSchema } from "../lib/validation.ts";
 
@@ -24,6 +30,36 @@ const listKindSchema = z.enum([
   "supplement",
 ]);
 
+/**
+ * Per-item metadata (phase 9), e.g. a pill/supplement's daily target count
+ * and dose amount. Merged into the stored meta_json on create/update, so
+ * unrelated stored keys survive; a `null` value clears that key.
+ */
+const listMetaSchema = z
+  .object({
+    daily_target: z.number().finite().nonnegative().max(100_000).nullable().optional(),
+    dose: z.number().finite().nonnegative().max(100_000).nullable().optional(),
+  })
+  .strict();
+
+type ListMetaPatch = z.infer<typeof listMetaSchema>;
+
+function mergeListMeta(
+  storedRaw: string | null | undefined,
+  patch: ListMetaPatch | undefined
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {
+    ...parseJsonSafe<Record<string, unknown>>(storedRaw, {}),
+  };
+  if (patch) {
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null) delete merged[key];
+      else if (value !== undefined) merged[key] = value;
+    }
+  }
+  return merged;
+}
+
 const createListSchema = z
   .object({
     kind: listKindSchema,
@@ -31,6 +67,7 @@ const createListSchema = z
     label: z.string().trim().max(100).default(""),
     sort_order: z.number().int().min(0).max(999).default(50),
     is_active: z.boolean().default(true),
+    meta: listMetaSchema.optional(),
   })
   .strict();
 
@@ -40,6 +77,7 @@ const updateListSchema = z
     label: z.string().trim().max(100).optional(),
     sort_order: z.number().int().min(0).max(999).optional(),
     is_active: z.boolean().optional(),
+    meta: listMetaSchema.optional(),
   })
   .strict();
 
@@ -58,27 +96,38 @@ export async function listAppLists(request: Request, env: Env) {
      ORDER BY kind, sort_order, id`
   ).all<AppListRow>();
   const grouped: Record<string, unknown[]> = {};
-  for (const row of res.results) {
-    (grouped[row.kind] ??= []).push({ ...row, meta: parseJsonSafe(row.meta_json, {}) });
+  const items = res.results.map((row) => ({ ...row, meta: parseJsonSafe(row.meta_json, {}) }));
+  for (const item of items) {
+    (grouped[item.kind] ??= []).push(item);
   }
-  return { ok: true, lists: grouped, items: res.results };
+  return { ok: true, lists: grouped, items };
 }
 
 export async function createAppList(request: Request, env: Env) {
   const body = await parseBody(request, createListSchema);
   const now = nowIso();
+  // Meta merges over any stored meta (reactivating a soft-deleted value
+  // must not wipe its daily_target/dose unless the patch says so).
+  const existing = await env.DB.prepare(
+    "SELECT meta_json FROM app_lists WHERE kind = ? AND value = ?"
+  )
+    .bind(body.kind, body.value)
+    .first<{ meta_json: string }>();
+  const meta = mergeListMeta(existing?.meta_json, body.meta);
   // Re-adding a previously soft-deleted value reactivates it instead of 409.
   const res = await env.DB.prepare(
-    `INSERT INTO app_lists (kind, value, label, sort_order, is_active, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO app_lists (kind, value, label, meta_json, sort_order, is_active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(kind, value) DO UPDATE SET
-       label = excluded.label, sort_order = excluded.sort_order,
+       label = excluded.label, meta_json = excluded.meta_json,
+       sort_order = excluded.sort_order,
        is_active = excluded.is_active, updated_at = excluded.updated_at`
   )
     .bind(
       body.kind,
       body.value,
       body.label || body.value,
+      JSON.stringify(meta),
       body.sort_order,
       body.is_active ? 1 : 0,
       now,
@@ -88,7 +137,7 @@ export async function createAppList(request: Request, env: Env) {
   const row = await env.DB.prepare("SELECT id FROM app_lists WHERE kind = ? AND value = ?")
     .bind(body.kind, body.value)
     .first<{ id: number }>();
-  return { ok: true, id: row?.id ?? res.meta.last_row_id };
+  return { ok: true, id: row?.id ?? res.meta.last_row_id, meta };
 }
 
 export async function updateAppList(request: Request, env: Env, idRaw: string) {
@@ -98,13 +147,15 @@ export async function updateAppList(request: Request, env: Env, idRaw: string) {
     .bind(id)
     .first<Record<string, unknown>>();
   if (!old) throw new AppError("مورد پیدا نشد", 404, "NOT_FOUND");
+  const meta = mergeListMeta(old.meta_json as string, body.meta);
   try {
     await env.DB.prepare(
-      "UPDATE app_lists SET value = ?, label = ?, sort_order = ?, is_active = ?, updated_at = ? WHERE id = ?"
+      "UPDATE app_lists SET value = ?, label = ?, meta_json = ?, sort_order = ?, is_active = ?, updated_at = ? WHERE id = ?"
     )
       .bind(
         body.value ?? old.value,
         body.label ?? old.label,
+        JSON.stringify(meta),
         body.sort_order ?? old.sort_order,
         body.is_active === undefined ? old.is_active : body.is_active ? 1 : 0,
         nowIso(),
@@ -114,7 +165,61 @@ export async function updateAppList(request: Request, env: Env, idRaw: string) {
   } catch {
     throw new AppError("این مورد در لیست هست", 409, "DUPLICATE");
   }
-  return { ok: true, id };
+  return { ok: true, id, meta };
+}
+
+const reorderListsSchema = z
+  .object({
+    items: z
+      .array(
+        z
+          .object({
+            id: z.number().int().positive(),
+            sort_order: z.number().int().min(0).max(999),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(200)
+      .refine((arr) => new Set(arr.map((i) => i.id)).size === arr.length, {
+        message: "شناسه‌ها نباید تکراری باشند",
+      }),
+  })
+  .strict();
+
+/**
+ * PUT /api/lists/reorder { items: [{ id, sort_order }] }
+ * One batch instead of N sequential PATCHes. Single-user app (no user_id
+ * column): ownership = every id must exist, validated BEFORE any write so
+ * a bad id rejects the whole reorder unchanged.
+ */
+export async function reorderAppLists(request: Request, env: Env) {
+  const body = await parseBody(request, reorderListsSchema);
+  const ids = body.items.map((i) => i.id);
+  const found = new Set<number>();
+  for (let i = 0; i < ids.length; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    const ph = chunk.map(() => "?").join(",");
+    const res = await env.DB.prepare(`SELECT id FROM app_lists WHERE id IN (${ph})`)
+      .bind(...chunk)
+      .all<{ id: number }>();
+    for (const r of res.results) found.add(Number(r.id));
+  }
+  const missing = ids.filter((id) => !found.has(id));
+  if (missing.length > 0) {
+    throw new AppError(`مورد پیدا نشد: ${missing.join(", ")}`, 404, "NOT_FOUND");
+  }
+  const now = nowIso();
+  await env.DB.batch(
+    body.items.map((item) =>
+      env.DB.prepare("UPDATE app_lists SET sort_order = ?, updated_at = ? WHERE id = ?").bind(
+        item.sort_order,
+        now,
+        item.id
+      )
+    )
+  );
+  return { ok: true, updated: body.items.length, items: body.items };
 }
 
 /** Soft delete: historical records keep their text; restore via PATCH is_active=true. */
@@ -180,9 +285,10 @@ export async function listActivity(request: Request, env: Env, tz: string) {
      WHERE deleted_at IS NULL${scope.sql}${cursor.sql}
      ORDER BY timestamp DESC, id DESC LIMIT ?`
   )
-    .bind(...scope.binds, ...cursor.binds, limit)
+    .bind(...scope.binds, ...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
-  return { ok: true, items: res.results, ...pageMeta(res.results, limit) };
+  const { items, ...meta } = pageSlice(res.results, limit);
+  return { ok: true, items, ...meta };
 }
 
 export async function createActivity(request: Request, env: Env, tz: string) {
@@ -271,9 +377,10 @@ export async function listWellness(request: Request, env: Env, tz: string) {
      WHERE deleted_at IS NULL${scope.sql}${cursor.sql}
      ORDER BY timestamp DESC, id DESC LIMIT ?`
   )
-    .bind(...scope.binds, ...cursor.binds, limit)
+    .bind(...scope.binds, ...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
-  return { ok: true, items: res.results, ...pageMeta(res.results, limit) };
+  const { items, ...meta } = pageSlice(res.results, limit);
+  return { ok: true, items, ...meta };
 }
 
 export async function createWellness(request: Request, env: Env, tz: string) {
@@ -364,9 +471,10 @@ export async function listJournal(request: Request, env: Env) {
      WHERE deleted_at IS NULL${cursor.sql}
      ORDER BY timestamp DESC, id DESC LIMIT ?`
   )
-    .bind(...cursor.binds, limit)
+    .bind(...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
-  return { ok: true, items: res.results, ...pageMeta(res.results, limit) };
+  const { items, ...meta } = pageSlice(res.results, limit);
+  return { ok: true, items, ...meta };
 }
 
 export async function createJournal(request: Request, env: Env, tz: string) {
@@ -425,14 +533,26 @@ export async function deleteJournal(env: Env, idRaw: string) {
 }
 
 // --- UI defaults (incl. user timezone, default Asia/Tehran) ---
+const gymNameSchema = z.string().trim().min(1).max(40);
+
 const defaultsPatchSchema = z
   .object({
     default_leverage: z.number().positive().max(500).optional(),
+    // Kept for backward compatibility; the frontend no longer sends it.
     water_goal: z.number().int().positive().max(30).optional(),
     default_sets: z.number().int().positive().max(20).optional(),
     default_reps: z.number().int().positive().max(100).optional(),
     default_rr: z.number().positive().max(20).optional(),
     timezone: timezoneSchema.optional(),
+    trading_field_order: z
+      .array(z.enum(TRADING_FIELD_ORDER_VALUES))
+      .min(1)
+      .max(6)
+      .refine((arr) => new Set(arr).size === arr.length, "ترتیب فیلدها نباید تکراری باشد")
+      .optional(),
+    gym_push_name: gymNameSchema.optional(),
+    gym_pull_name: gymNameSchema.optional(),
+    gym_legs_name: gymNameSchema.optional(),
   })
   .strict();
 
@@ -454,5 +574,6 @@ export async function setDefaults(request: Request, env: Env) {
   )
     .bind(JSON.stringify(next), nowIso())
     .run();
+  invalidateTimezoneCache(env);
   return { ok: true, defaults: next };
 }

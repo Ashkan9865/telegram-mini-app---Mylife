@@ -55,6 +55,27 @@ export function cursorClause(
   };
 }
 
+/**
+ * limit+1 paging: callers fetch `limit + 1` rows and pass them here. The
+ * extra row only proves another page exists, so an exactly-full final page
+ * reports has_more=false instead of forcing one empty extra request.
+ * Response shape is unchanged: items (<= limit), next_before_id, has_more.
+ */
+export function pageSlice<T extends { id?: unknown }>(
+  rows: T[],
+  limit: number
+): { items: T[]; next_before_id: number | null; has_more: boolean } {
+  const hasMore = rows.length > limit;
+  const items = hasMore ? rows.slice(0, limit) : rows;
+  const last = items[items.length - 1];
+  return {
+    items,
+    next_before_id: hasMore && last ? Number(last.id) : null,
+    has_more: hasMore,
+  };
+}
+
+/** @deprecated fetch limit+1 and use pageSlice; kept for shape compat. */
 export function pageMeta<T extends { id?: unknown }>(
   items: T[],
   limit: number

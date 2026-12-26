@@ -3,7 +3,7 @@ import { isAllowedTelegramUser, verifyWebhookSecret } from "../lib/auth.ts";
 import { escapeHtml, sendTelegramDocument, sendTelegramMessage } from "../lib/telegram.ts";
 import { toLocalDate } from "../lib/time.ts";
 import { resolveTimezone } from "../lib/settings.ts";
-import { logEvent } from "../lib/log.ts";
+import { errorFields, logEvent } from "../lib/log.ts";
 import { getTodaySummary } from "../routes/analytics.ts";
 import { generateTradesCsv } from "../routes/trading.ts";
 import { runAiAnalysis } from "../services/ai.ts";
@@ -20,14 +20,14 @@ interface TelegramUpdate {
 export async function handleBotWebhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   // Verify Telegram webhook secret token
   if (!verifyWebhookSecret(request, env)) {
-    return new Response("Forbidden", { status: 403 });
+    return Response.json({ ok: false, error: "Forbidden", code: "FORBIDDEN" }, { status: 403 });
   }
 
   let update: TelegramUpdate;
   try {
     update = (await request.json()) as TelegramUpdate;
   } catch {
-    return new Response("Bad Request", { status: 400 });
+    return Response.json({ ok: false, error: "Bad Request", code: "INVALID_JSON" }, { status: 400 });
   }
 
   const msg = update.message;
@@ -60,6 +60,7 @@ export async function handleBotWebhook(request: Request, env: Env, ctx: Executio
     return new Response("ok");
   }
 
+  try {
   if (command === "/start" || command === "/help") {
     await sendTelegramMessage(
       env.BOT_TOKEN,
@@ -110,7 +111,16 @@ export async function handleBotWebhook(request: Request, env: Env, ctx: Executio
     );
   } else if (command === "/backup") {
     await sendTelegramMessage(env.BOT_TOKEN, chatId, "⏳ در حال تهیه بکاپ CSV و ارسال...");
-    ctx.waitUntil(runFullBackup(env, "bot", true));
+    ctx.waitUntil(
+      runFullBackup(env, "bot", true).catch(async (err) => {
+        logEvent("error", "bot_backup_failed", errorFields(err));
+        await sendTelegramMessage(
+          env.BOT_TOKEN,
+          chatId,
+          `❌ خطا در بکاپ: ${escapeHtml(err instanceof Error ? err.message : String(err))}`
+        );
+      })
+    );
   } else if (command === "/export_personal") {
     const csv = await generateTradesCsv(env, "personal");
     const date = toLocalDate(new Date(), tz);
@@ -133,6 +143,16 @@ export async function handleBotWebhook(request: Request, env: Env, ctx: Executio
       "text/csv;charset=utf-8",
       "خروجی تمیز عملکرد تریدها (بدون داده‌های شخصی/احساسی)"
     );
+  }
+  } catch (err) {
+    // A failed command (CSV export, status, ...) must answer the user and
+    // never surface as an unhandled webhook 500.
+    logEvent("error", "bot_command_failed", { command, ...errorFields(err) });
+    await sendTelegramMessage(
+      env.BOT_TOKEN,
+      chatId,
+      `❌ خطا در اجرای دستور: ${escapeHtml(err instanceof Error ? err.message : String(err))}`
+    ).catch(() => undefined);
   }
 
   return new Response("ok");

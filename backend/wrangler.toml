@@ -10,6 +10,9 @@ head_sampling_rate = 1
 [observability.logs]
 enabled = true
 
+[observability.traces]
+enabled = true
+
 [[d1_databases]]
 binding = "DB"
 database_name = "life_tracker_db"
@@ -40,3 +43,4 @@ GEMINI_MODEL = "gemini-3.8-flash"
 # - GDRIVE_WEBHOOK_URL
 # - GDRIVE_BACKUP_SECRET
 # - GEMINI_API_KEY (optional, reserved for future AI analysis phase)
+# - MUSE_API_TOKEN (optional, >=32 chars; enables /api/muse/*, see MUSE-API.md)

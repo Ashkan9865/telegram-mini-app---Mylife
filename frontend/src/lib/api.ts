@@ -12,7 +12,7 @@ export class ApiError extends Error {
   }
 }
 
-const REQUEST_TIMEOUT_MS = 12_000;
+const REQUEST_TIMEOUT_MS = 8_000;
 
 async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!API_BASE) {
@@ -42,7 +42,7 @@ async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
     window.clearTimeout(timer);
   }
   const text = await res.text();
-  let data: { ok?: boolean; error?: string } & T;
+  let data: { ok?: boolean; error?: string; code?: string } & T;
   try {
     data = JSON.parse(text);
   } catch {
@@ -50,7 +50,11 @@ async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
   }
 
   if (!res.ok || data.ok === false) {
-    throw new ApiError(data.error || `خطای سرور (${res.status})`, res.status);
+    // Preserve the server error code; AUTH_EXPIRED gets an actionable message.
+    const message = data.code === "AUTH_EXPIRED"
+      ? "نشست تلگرام منقضی شده است؛ مینی‌اپ را ببند و دوباره باز کن تا ثبت‌ها ادامه پیدا کنند"
+      : data.error || `خطای سرور (${res.status})`;
+    throw new ApiError(message, res.status, data.code);
   }
   return data;
 }
@@ -66,7 +70,7 @@ async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
 
 const QUEUE_KEY = "mylife-offline-queue-v1";
 const QUEUE_MAX = 100;
-const QUEUEABLE = new Set(["POST", "PATCH", "DELETE"]);
+const QUEUEABLE = new Set(["POST", "PATCH", "PUT", "DELETE"]);
 
 export interface QueuedWrite {
   id: string;
@@ -76,6 +80,17 @@ export interface QueuedWrite {
   idempotencyKey: string;
   queuedAt: number;
   attempts: number;
+  /** needs_review: server rejected it with 4xx — kept (never silently
+   *  deleted) until the user retries or explicitly discards it. */
+  status?: "pending" | "needs_review";
+  error?: string;
+  errorCode?: string;
+}
+
+export interface QueueState {
+  pending: number;
+  needsReview: number;
+  needsReviewMessage: string;
 }
 
 export interface QueuedResult {
@@ -98,12 +113,25 @@ function readQueue(): QueuedWrite[] {
 }
 
 const queueListeners = new Set<(count: number) => void>();
+const queueStateListeners = new Set<(state: QueueState) => void>();
+
+export function getQueueState(): QueueState {
+  const queue = readQueue();
+  const review = queue.filter((q) => q.status === "needs_review");
+  return {
+    pending: queue.length - review.length,
+    needsReview: review.length,
+    needsReviewMessage: review[0]?.error ?? "",
+  };
+}
 
 function writeQueue(queue: QueuedWrite[]): void {
   try {
     localStorage.setItem(QUEUE_KEY, JSON.stringify(queue.slice(-QUEUE_MAX)));
   } catch {}
   queueListeners.forEach((cb) => cb(queue.length));
+  const state = getQueueState();
+  queueStateListeners.forEach((cb) => cb(state));
 }
 
 export function getQueueCount(): number {
@@ -116,39 +144,64 @@ export function subscribeQueue(cb: (count: number) => void): () => void {
   return () => queueListeners.delete(cb);
 }
 
+export function subscribeQueueState(cb: (state: QueueState) => void): () => void {
+  queueStateListeners.add(cb);
+  cb(getQueueState());
+  return () => queueStateListeners.delete(cb);
+}
+
+/** User explicitly discards needs-review entries (the only way they leave). */
+export function discardNeedsReview(): void {
+  writeQueue(readQueue().filter((q) => q.status !== "needs_review"));
+}
+
+/** User asks to retry needs-review entries: back to pending, then flush. */
+export function retryNeedsReview(): void {
+  writeQueue(readQueue().map((q) =>
+    q.status === "needs_review" ? { ...q, status: "pending" as const, error: undefined, errorCode: undefined } : q));
+  void flushOfflineQueue();
+}
+
 function enqueue(item: QueuedWrite): void {
   const queue = readQueue();
   // Same write already waiting (double-tap while offline): keep one copy.
-  if (queue.some((q) => q.method === item.method && q.path === item.path && q.body === item.body)) return;
+  if (queue.some((q) => q.status !== "needs_review" && q.method === item.method && q.path === item.path && q.body === item.body)) return;
   queue.push(item);
   writeQueue(queue);
 }
 
 let flushing = false;
 
-/** Replay queued writes oldest-first. Stops at the first network/5xx
- *  failure (keeps order, e.g. delete then its undo-restore); a 4xx
- *  poison entry is dropped so it cannot block the queue forever. */
+/** Replay queued writes oldest-first. Stops at the first transient
+ *  (network/5xx/429/auth) failure to keep order. A 4xx-rejected entry is
+ *  kept as needs_review with its server message — never silently deleted —
+ *  and later entries still get their chance. */
 export async function flushOfflineQueue(): Promise<number> {
   if (flushing || !API_BASE) return getQueueCount();
   flushing = true;
   try {
     let queue = readQueue();
-    while (queue.length > 0) {
-      const item = queue[0]!;
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i]!;
+      if (item.status === "needs_review") continue;
       try {
         await requestOnce(item.path, {
           method: item.method,
           body: item.body ?? undefined,
           headers: { "Idempotency-Key": item.idempotencyKey },
         });
-        queue = queue.slice(1);
+        queue = queue.filter((q) => q.id !== item.id);
+        i--;
         writeQueue(queue);
-        invalidateApiCache();
+        invalidateForPath(item.path);
       } catch (err) {
         const status = err instanceof ApiError ? err.status : 0;
-        if (status >= 400 && status < 500 && status !== 429) {
-          queue = queue.slice(1); // server rejected it for good; drop
+        const code = err instanceof ApiError ? err.code : undefined;
+        if (status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429) {
+          item.status = "needs_review";
+          item.error = err instanceof Error ? err.message : "سرور این ثبت را نپذیرفت";
+          item.errorCode = code;
+          item.attempts += 1;
           writeQueue(queue);
           continue;
         }
@@ -170,10 +223,10 @@ if (typeof window !== "undefined") {
 }
 
 /**
- * Resilience: 12s timeout; automatic retry (max 2, short backoff) ONLY
- * where safe — GETs and writes carrying an Idempotency-Key (server
- * replays the first response, never duplicates). Every write gets a
- * key here, so POST/PATCH/DELETE are all retryable and queueable.
+ * Resilience: 8s timeout, at most ONE retry (2 attempts total, ~0.5s
+ * backoff) and only on network/429/5xx — never on TIMEOUT (outcome
+ * unknown; a write goes to the offline queue with its Idempotency-Key
+ * instead of being blindly re-sent). Worst case ≈ 16s, not 36s.
  */
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
@@ -185,15 +238,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   const retryable = method === "GET" || headers.has("Idempotency-Key");
   let lastErr: unknown;
-  for (let attempt = 0; attempt < (retryable ? 3 : 1); attempt++) {
+  for (let attempt = 0; attempt < (retryable ? 2 : 1); attempt++) {
     try {
       return await requestOnce<T>(path, { ...init, headers });
     } catch (err) {
       lastErr = err;
       const status = err instanceof ApiError ? err.status : 0;
-      const transient = status === 0 || status === 429 || status >= 500;
-      if (!retryable || !transient || attempt === 2) break;
-      await new Promise((r) => window.setTimeout(r, 600 * (attempt + 1)));
+      const code = err instanceof ApiError ? err.code : undefined;
+      const transient = code === "NETWORK" || status === 429 || status >= 500;
+      if (!retryable || !transient || attempt === 1) break;
+      await new Promise((r) => window.setTimeout(r, 500));
     }
   }
   // Network failure on a write: queue it instead of losing the entry.
@@ -230,44 +284,74 @@ function postIdempotent<T>(path: string, body?: unknown): Promise<T> {
     method: "POST",
     body: bodyJson,
     headers: { "Idempotency-Key": key },
-  }).finally(() => {
-    setTimeout(() => inflightPosts.delete(fingerprint), 3000);
-  });
+  }).then(
+    (r) => {
+      // Brief success dedupe for double-taps; errors are never cached.
+      setTimeout(() => inflightPosts.delete(fingerprint), 3000);
+      return r;
+    },
+    (err) => {
+      inflightPosts.delete(fingerprint);
+      throw err;
+    }
+  );
   inflightPosts.set(fingerprint, { key, promise });
   return promise;
 }
 
 const getCache = new Map<string, { at: number; data: unknown }>();
+const inflightGets = new Map<string, Promise<unknown>>();
 export function invalidateApiCache(prefix = "") {
   for (const k of [...getCache.keys()]) if (k.startsWith(prefix)) getCache.delete(k);
+}
+/** Targeted invalidation after a write: only the touched resource family
+ *  (e.g. /api/trading/*) plus the today summary — not the whole cache. */
+export function invalidateForPath(path: string) {
+  const seg = path.split("?")[0]!.split("/").filter(Boolean); // ["api","trading",...]
+  const prefix = seg.length >= 2 ? `/${seg[0]}/${seg[1]}` : path;
+  invalidateApiCache(prefix);
+  invalidateApiCache("/api/summary");
+  invalidateApiCache("/api/analytics");
 }
 export const api = {
   get: <T>(path: string) => request<T>(path, { method: "GET" }),
   getCached: async <T>(path: string, ttlMs = 60000): Promise<T> => {
     const hit = getCache.get(path);
     if (hit && Date.now() - hit.at < ttlMs) return hit.data as T;
-    const data = await request<T>(path, { method: "GET" });
-    getCache.set(path, { at: Date.now(), data });
-    return data;
+    const inflight = inflightGets.get(path);
+    if (inflight) return inflight as Promise<T>;
+    const promise = request<T>(path, { method: "GET" }).then(
+      (data) => {
+        getCache.set(path, { at: Date.now(), data });
+        inflightGets.delete(path);
+        return data;
+      },
+      (err) => {
+        inflightGets.delete(path);
+        throw err;
+      }
+    );
+    inflightGets.set(path, promise);
+    return promise;
   },
   post: async <T>(path: string, body?: unknown) => {
     const r = await postIdempotent<T>(path, body);
-    invalidateApiCache();
+    invalidateForPath(path);
     return r;
   },
   patch: <T>(path: string, body: unknown) =>
     request<T>(path, { method: "PATCH", body: JSON.stringify(body) }).then((r) => {
-      invalidateApiCache();
+      invalidateForPath(path);
       return r;
     }),
   put: <T>(path: string, body: unknown) =>
     request<T>(path, { method: "PUT", body: JSON.stringify(body) }).then((r) => {
-      invalidateApiCache();
+      invalidateForPath(path);
       return r;
     }),
   del: <T>(path: string) =>
     request<T>(path, { method: "DELETE" }).then((r) => {
-      invalidateApiCache();
+      invalidateForPath(path);
       return r;
     }),
   downloadCsv: async (path: string, fallbackName: string): Promise<void> => {

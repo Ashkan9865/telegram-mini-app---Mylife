@@ -10,6 +10,10 @@ export interface Env {
   GDRIVE_BACKUP_SECRET: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+  /** Bearer token for the least-privilege /api/muse/* API (phase 9).
+   *  Secret only (`wrangler secret put MUSE_API_TOKEN`), >= 32 chars;
+   *  unset/short disables the Muse API with 503 MUSE_NOT_CONFIGURED. */
+  MUSE_API_TOKEN?: string;
 }
 
 export interface TelegramUser {

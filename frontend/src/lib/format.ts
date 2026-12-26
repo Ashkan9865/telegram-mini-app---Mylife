@@ -246,3 +246,20 @@ export function formatDuration(mins: number | null | undefined): string {
   if (m === 0) return `${h} ساعت`;
   return `${h}س ${m}د`;
 }
+
+/** Persian label for backup run / destination statuses (never raw English). */
+export function backupStatusFa(status?: string | null): string {
+  switch ((status || "").trim().toLowerCase()) {
+    case "ok": case "success": case "succeeded": return "موفق";
+    case "partial": return "نیمه‌موفق";
+    case "failed": case "error": return "ناموفق";
+    case "running": return "در حال اجرا";
+    case "not_configured": case "unconfigured": return "تنظیم نشده";
+    case "skipped": return "انجام نشد";
+    case "": return "نامشخص";
+    default: return status!.startsWith("ok") ? "موفق" : status!;
+  }
+}
+export function destinationFa(configured: boolean | undefined): string {
+  return configured ? "فعال" : "غیرفعال (تنظیم نشده)";
+}
