@@ -1,37 +1,57 @@
-import type { Env } from "../types";
-import { buildCsvFromObjects } from "../lib/csv";
-import { sendTelegramMessage } from "../lib/telegram";
-import { addDaysToLocalDate, formatTehranTimestamp, nowIso, toLocalDate } from "../lib/time";
-import { buildAiDailyDigest } from "../routes/analytics";
-import { generateTradesCsv } from "../routes/trading";
-
-const BACKUP_TABLES = [
-  "daily_tasks",
-  "sleep_logs",
-  "meal_logs",
-  "workout_sessions",
-  "workout_exercises",
-  "trading_accounts",
-  "trading_variables",
-  "trading_transfers",
-  "trades",
-  "trade_exits",
-  "trade_checkins",
-  "finance_logs",
-  "ai_reports",
-  "backup_runs",
-  "app_settings",
-] as const;
+import type { Env } from "../types.ts";
+import { buildCsvFromObjects } from "../lib/csv.ts";
+import { sendTelegramMessage } from "../lib/telegram.ts";
+import { addDaysToLocalDate, formatTehranTimestamp, nowIso, toLocalDate } from "../lib/time.ts";
+import { resolveTimezone } from "../lib/settings.ts";
+import { errorFields, logEvent } from "../lib/log.ts";
+import { AppError } from "../lib/errors.ts";
+import { buildAiDailyDigest } from "../routes/analytics.ts";
+import { generateTradesCsv } from "../routes/trading.ts";
 
 /**
- * Full paginated table dump — zero LIMIT truncation!
+ * Backup coverage (BE-04): EVERY user table discovered dynamically from
+ * sqlite_master, so new tables (app_lists, activity_logs, wellness_logs,
+ * trading_journal_entries, sleep_dreams, sleep_awakenings, app_settings,
+ * schema_migrations, backup_runs, ...) are included automatically.
+ * Excluded: idempotency_keys — transient request claims whose stored
+ * responses are reproducible and must not be replayed after a restore.
+ * Internal tables are also skipped: SQLite-internal (sqlite_sequence etc.)
+ * and Cloudflare D1-internal (_cf_KV etc.). Reading _cf_KV is prohibited
+ * (D1_ERROR: access to _cf_KV.key is prohibited: SQLITE_AUTH) and it holds
+ * no user data, so it must never enter the backup enumeration.
  */
+export const BACKUP_EXCLUDED_TABLES = ["idempotency_keys"] as const;
+
+/** Internal table prefixes that must never be backed up or restored. */
+export const BACKUP_INTERNAL_PREFIXES = ["sqlite_", "_cf_"] as const;
+
+export function isBackupTable(name: string): boolean {
+  if ((BACKUP_EXCLUDED_TABLES as readonly string[]).includes(name)) return false;
+  return !BACKUP_INTERNAL_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+export async function listBackupTables(env: Env): Promise<string[]> {
+  const res = await env.DB.prepare(
+    `SELECT name FROM sqlite_master
+     WHERE type = 'table'
+       AND name NOT LIKE 'sqlite_%'
+       AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'
+     ORDER BY name ASC`
+  ).all<{ name: string }>();
+  // Defense in depth: filter in code too, in case LIKE semantics differ.
+  return res.results.map((r) => r.name).filter(isBackupTable);
+}
+
+/** Full paginated table dump — zero LIMIT truncation. rowid order works
+ *  for tables without an id column too (app_settings, schema_migrations). */
 async function fetchAllRows(env: Env, tableName: string): Promise<Record<string, unknown>[]> {
   const rows: Record<string, unknown>[] = [];
   const pageSize = 500;
   let offset = 0;
   while (true) {
-    const res = await env.DB.prepare(`SELECT * FROM ${tableName} ORDER BY id ASC LIMIT ? OFFSET ?`)
+    const res = await env.DB.prepare(
+      `SELECT * FROM "${tableName}" ORDER BY rowid ASC LIMIT ? OFFSET ?`
+    )
       .bind(pageSize, offset)
       .all<Record<string, unknown>>();
     rows.push(...res.results);
@@ -39,6 +59,124 @@ async function fetchAllRows(env: Env, tableName: string): Promise<Record<string,
     offset += pageSize;
   }
   return rows;
+}
+
+export interface FullBackupDump {
+  version: 1;
+  exported_at: string;
+  tables: Record<string, Record<string, unknown>[]>;
+}
+
+/** Complete JSON dump of all backup tables; input for restoreFromBackupDump. */
+export async function buildFullBackupDump(env: Env): Promise<FullBackupDump> {
+  const tables: FullBackupDump["tables"] = {};
+  for (const table of await listBackupTables(env)) {
+    tables[table] = await fetchAllRows(env, table);
+  }
+  return { version: 1, exported_at: nowIso(), tables };
+}
+
+/**
+ * Restore a full backup dump into the CURRENT database: deletes existing
+ * rows of every table present in the dump and re-inserts the dumped rows,
+ * in FK-safe order, chunked into DB.batch transactions.
+ *
+ * Deliberately NOT exposed as an HTTP endpoint (destructive). Intended for
+ * a local/test database or a manual recovery script after a fresh backup.
+ * Tables in the dump that do not exist here (or are excluded) are skipped
+ * and reported; columns are intersected with the live schema.
+ */
+const RESTORE_INSERT_ORDER = [
+  "schema_migrations",
+  "app_settings",
+  "app_lists",
+  "trading_accounts",
+  "trading_variables",
+  "daily_tasks",
+  "sleep_logs",
+  "sleep_dreams",
+  "sleep_awakenings",
+  "meal_logs",
+  "workout_sessions",
+  "workout_exercises",
+  "trades",
+  "trade_exits",
+  "trade_checkins",
+  "trading_transfers",
+  "trading_journal_entries",
+  "finance_logs",
+  "activity_logs",
+  "wellness_logs",
+  "ai_reports",
+  "backup_runs",
+];
+
+export async function restoreFromBackupDump(
+  env: Env,
+  dump: FullBackupDump
+): Promise<{ restored: Record<string, number>; skipped: string[] }> {
+  if (!dump || dump.version !== 1 || typeof dump.tables !== "object" || dump.tables === null) {
+    throw new AppError("فایل بکاپ معتبر نیست", 400, "INVALID_BACKUP");
+  }
+  const existing = new Set(await listBackupTables(env));
+  const present = Object.keys(dump.tables);
+  const skipped = present.filter((t) => !existing.has(t));
+  const ordered = [
+    ...RESTORE_INSERT_ORDER.filter((t) => present.includes(t) && existing.has(t)),
+    ...present
+      .filter((t) => existing.has(t) && !RESTORE_INSERT_ORDER.includes(t))
+      .sort(),
+  ];
+
+  // Column lists from the live schema (dump may predate a column).
+  const columnsByTable = new Map<string, string[]>();
+  for (const table of ordered) {
+    try {
+      const info = await env.DB.prepare(`PRAGMA table_info("${table}")`).all<{ name: string }>();
+      columnsByTable.set(table, info.results.map((c) => c.name));
+    } catch {
+      // Fallback: union of keys present in the dumped rows.
+      const keys = new Set<string>();
+      for (const row of dump.tables[table] ?? []) {
+        for (const k of Object.keys(row)) keys.add(k);
+      }
+      columnsByTable.set(table, [...keys]);
+    }
+  }
+
+  const restored: Record<string, number> = {};
+  const chunk = async (stmts: D1PreparedStatement[]) => {
+    for (let i = 0; i < stmts.length; i += 50) {
+      await env.DB.batch(stmts.slice(i, i + 50));
+    }
+  };
+
+  // Delete children before parents, then insert parents before children.
+  await chunk([...ordered].reverse().map((t) => env.DB.prepare(`DELETE FROM "${t}"`)));
+  for (const table of ordered) {
+    const cols = columnsByTable.get(table) ?? [];
+    const rows = Array.isArray(dump.tables[table]) ? dump.tables[table]! : [];
+    const stmts: D1PreparedStatement[] = [];
+    for (const row of rows) {
+      const useCols = cols.filter((c) => c in row);
+      if (useCols.length === 0) continue;
+      const ph = useCols.map(() => "?").join(", ");
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO "${table}" (${useCols.map((c) => `"${c}"`).join(", ")}) VALUES (${ph})`
+        ).bind(...useCols.map((c) => row[c] ?? null))
+      );
+    }
+    await chunk(stmts);
+    restored[table] = stmts.length;
+  }
+
+  logEvent("info", "backup_restore_completed", {
+    tables: Object.keys(restored).length,
+    rows: Object.values(restored).reduce((a, b) => a + b, 0),
+    skipped,
+  });
+  return { restored, skipped };
 }
 
 export interface BackupResult {
@@ -56,7 +194,7 @@ export async function runFullBackup(
   triggerSource: "cron" | "bot" | "api",
   notifyTelegram = true
 ): Promise<BackupResult> {
-  const tz = env.TIMEZONE || "Asia/Tehran";
+  const tz = await resolveTimezone(env);
   const startedAt = nowIso();
   const localDate = toLocalDate(startedAt, tz);
   const stamp = formatTehranTimestamp(startedAt, tz).replace(/[ :]/g, "-");
@@ -75,9 +213,12 @@ export async function runFullBackup(
   const errors: string[] = [];
 
   try {
-    // 1. Export every raw table to UTF-8 BOM CSV
-    for (const table of BACKUP_TABLES) {
+    // 1. Export every table (dynamic discovery) to UTF-8 BOM CSV, plus a
+    //    single full JSON dump that restoreFromBackupDump can replay.
+    const dumpTables: FullBackupDump["tables"] = {};
+    for (const table of await listBackupTables(env)) {
       const rows = await fetchAllRows(env, table);
+      dumpTables[table] = rows;
       rowCounts[table] = rows.length;
       files.push({
         name: `${table}_${localDate}.csv`,
@@ -85,6 +226,13 @@ export async function runFullBackup(
         content: buildCsvFromObjects(rows, true),
       });
     }
+    files.push({
+      name: `full_backup_${localDate}.json`,
+      mimeType: "application/json;charset=utf-8",
+      content: JSON.stringify(
+        { version: 1, exported_at: startedAt, tables: dumpTables } satisfies FullBackupDump
+      ),
+    });
 
     // 2. Dual trading CSVs (personal with psychology + external clean)
     const [personalTradesCsv, externalTradesCsv] = await Promise.all([
@@ -108,7 +256,7 @@ export async function runFullBackup(
     });
 
     // 3. AI-ready daily digest (last 90 days)
-    const digest = await buildAiDailyDigest(env, addDaysToLocalDate(localDate, -89), localDate);
+    const digest = await buildAiDailyDigest(env, addDaysToLocalDate(localDate, -89), localDate, 2, tz);
     files.push({
       name: `ai_daily_digest_${localDate}.json`,
       mimeType: "application/json;charset=utf-8",
@@ -127,7 +275,7 @@ export async function runFullBackup(
           )
         );
       } catch (r2Err) {
-        console.error("R2 backup error:", r2Err);
+        logEvent("error", "backup_r2_failed", errorFields(r2Err));
         errors.push(`R2: ${r2Err instanceof Error ? r2Err.message : String(r2Err)}`);
       }
     }
@@ -163,7 +311,7 @@ export async function runFullBackup(
         }
         gdriveStatus = `ok (${parsed.saved ?? files.length} files)`;
       } catch (gdErr) {
-        console.error("GDrive backup error:", gdErr);
+        logEvent("error", "backup_gdrive_failed", errorFields(gdErr));
         gdriveStatus = "failed";
         errors.push(`GDrive: ${gdErr instanceof Error ? gdErr.message : String(gdErr)}`);
       }
@@ -204,7 +352,7 @@ export async function runFullBackup(
         `وضعیت: <code>${status}</code>\n` +
         `Google Drive: <code>${gdriveStatus}</code>\n` +
         (r2Prefix ? `R2: <code>${r2Prefix}</code>\n` : "") +
-        `تریدها: ${rowCounts.trades} | خواب: ${rowCounts.sleep_logs} | غذا: ${rowCounts.meal_logs} | تمرین: ${rowCounts.workout_sessions} | مالی: ${rowCounts.finance_logs}` +
+        `تریدها: ${rowCounts.trades ?? 0} | خواب: ${rowCounts.sleep_logs ?? 0} | غذا: ${rowCounts.meal_logs ?? 0} | تمرین: ${rowCounts.workout_sessions ?? 0} | مالی: ${rowCounts.finance_logs ?? 0}` +
         (errorMessage ? `\nخطا: ${errorMessage}` : "");
       await sendTelegramMessage(env.BOT_TOKEN, chatId, summary);
     }
@@ -243,4 +391,27 @@ export async function listBackupRuns(env: Env) {
     "SELECT * FROM backup_runs ORDER BY started_at DESC LIMIT 20"
   ).all();
   return { ok: true, items: res.results };
+}
+
+/** GET /api/backups/status — last run, last success, destinations, coverage. */
+export async function getBackupStatus(env: Env) {
+  const [last, lastOk, tables] = await Promise.all([
+    env.DB.prepare("SELECT * FROM backup_runs ORDER BY started_at DESC, id DESC LIMIT 1")
+      .first<Record<string, unknown>>(),
+    env.DB.prepare(
+      "SELECT * FROM backup_runs WHERE status IN ('ok', 'partial') ORDER BY started_at DESC, id DESC LIMIT 1"
+    ).first<Record<string, unknown>>(),
+    listBackupTables(env),
+  ]);
+  return {
+    ok: true,
+    last_run: last ?? null,
+    last_success: lastOk ?? null,
+    destinations: {
+      r2: Boolean(env.BACKUP_BUCKET),
+      gdrive: Boolean(env.GDRIVE_WEBHOOK_URL && env.GDRIVE_BACKUP_SECRET),
+    },
+    tables_included: tables,
+    tables_excluded: [...BACKUP_EXCLUDED_TABLES],
+  };
 }

@@ -1,8 +1,8 @@
-import type { Env, TradeExportMode, TradeSide } from "../types";
-import { buildCsv, type CsvColumn } from "../lib/csv";
-import { AppError, parseJsonSafe } from "../lib/errors";
-import { diffMinutes, nowIso, toLocalDate } from "../lib/time";
-import { classifyOutcome, computePlannedTradeMetrics, computeTradeExit, round } from "../lib/tradeMath";
+import type { Env, TradeExportMode, TradeSide } from "../types.ts";
+import { buildCsv, type CsvColumn } from "../lib/csv.ts";
+import { AppError, parseJsonSafe } from "../lib/errors.ts";
+import { diffMinutes, nowIso, toLocalDate } from "../lib/time.ts";
+import { classifyOutcome, computePlannedTradeMetrics, computeTradeExit, round } from "../lib/tradeMath.ts";
 import {
   createTradeExitSchema,
   createTradeSchema,
@@ -13,7 +13,9 @@ import {
   psychologyCheckinSchema,
   updateTradeSchema,
   updateTradingAccountSchema,
-} from "../lib/validation";
+  updateTransferSchema,
+} from "../lib/validation.ts";
+import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
 
 
 // D1/SQLite bind-parameter limits: never put more than 50 ids in one IN (...).
@@ -94,35 +96,57 @@ function calcChecklistScore(checklist: Record<string, boolean>): number {
   return round((checked / values.length) * 100, 1);
 }
 
-async function recomputeTradeAggregates(env: Env, tradeId: number) {
-  const trade = await env.DB.prepare("SELECT * FROM trades WHERE id = ? AND deleted_at IS NULL")
-    .bind(tradeId)
-    .first<Record<string, unknown>>();
-  if (!trade) return null;
+interface TradeAggregateValues {
+  status: string;
+  closed_pct: number;
+  last_exit_at: string | null;
+  avg_exit_price: number | null;
+  total_gross_pnl_usdt: number;
+  total_fees_usdt: number;
+  total_net_pnl_usdt: number;
+  actual_rr: number | null;
+  trade_gain_pct: number | null;
+  account_change_pct: number | null;
+  balance_after_usdt: number | null;
+  duration_minutes: number | null;
+  outcome: string;
+  primary_tracking: string;
+}
 
-  const exitsRes = await env.DB.prepare(
-    "SELECT * FROM trade_exits WHERE trade_id = ? ORDER BY exit_at ASC, id ASC"
-  )
-    .bind(tradeId)
-    .all<Record<string, unknown>>();
-
-  const exits = exitsRes.results;
+/**
+ * Pure aggregate computation from a trade row + its exit rows, so callers
+ * can include the aggregate UPDATE in the same DB.batch as the exit /
+ * check-in writes that caused it (BE-05).
+ */
+function computeTradeAggregates(
+  trade: Record<string, unknown>,
+  exits: Record<string, unknown>[]
+): TradeAggregateValues {
   const marginUsdt = Number(trade.margin_usdt);
   const entryAt = String(trade.entry_at);
-  const balanceBefore = trade.balance_before_usdt !== null ? Number(trade.balance_before_usdt) : null;
+  const balanceBefore =
+    trade.balance_before_usdt !== null && trade.balance_before_usdt !== undefined
+      ? Number(trade.balance_before_usdt)
+      : null;
+  const primaryTracking0 = String(trade.primary_tracking ?? "");
 
   if (exits.length === 0) {
-    await env.DB.prepare(
-      `UPDATE trades
-       SET status = 'open', closed_pct = 0, last_exit_at = NULL, avg_exit_price = NULL,
-           total_gross_pnl_usdt = 0, total_fees_usdt = 0, total_net_pnl_usdt = 0,
-           actual_rr = NULL, trade_gain_pct = NULL, account_change_pct = NULL,
-           balance_after_usdt = ?, duration_minutes = NULL, outcome = 'open', updated_at = ?
-       WHERE id = ?`
-    )
-      .bind(balanceBefore, nowIso(), tradeId)
-      .run();
-    return;
+    return {
+      status: "open",
+      closed_pct: 0,
+      last_exit_at: null,
+      avg_exit_price: null,
+      total_gross_pnl_usdt: 0,
+      total_fees_usdt: 0,
+      total_net_pnl_usdt: 0,
+      actual_rr: null,
+      trade_gain_pct: null,
+      account_change_pct: null,
+      balance_after_usdt: balanceBefore,
+      duration_minutes: null,
+      outcome: "open",
+      primary_tracking: primaryTracking0,
+    };
   }
 
   let closedPct = 0;
@@ -133,7 +157,7 @@ async function recomputeTradeAggregates(env: Env, tradeId: number) {
   let weightedRrSum = 0;
   let rrWeightSum = 0;
   let lastExitAt = "";
-  let primaryTracking = String(trade.primary_tracking ?? "");
+  let primaryTracking = primaryTracking0;
 
   for (const ex of exits) {
     const pct = Number(ex.pct_of_margin_closed);
@@ -166,7 +190,30 @@ async function recomputeTradeAggregates(env: Env, tradeId: number) {
   const durationMinutes = lastExitAt ? diffMinutes(entryAt, lastExitAt) : null;
   const outcome = classifyOutcome(closedPct, totalNet);
 
-  await env.DB.prepare(
+  return {
+    status,
+    closed_pct: closedPct,
+    last_exit_at: lastExitAt || null,
+    avg_exit_price: avgExitPrice,
+    total_gross_pnl_usdt: totalGross,
+    total_fees_usdt: totalFees,
+    total_net_pnl_usdt: totalNet,
+    actual_rr: actualRr,
+    trade_gain_pct: tradeGainPct,
+    account_change_pct: accountChangePct,
+    balance_after_usdt: balanceAfter,
+    duration_minutes: durationMinutes,
+    outcome,
+    primary_tracking: primaryTracking,
+  };
+}
+
+function aggregateUpdateStatement(
+  env: Env,
+  tradeId: number,
+  v: TradeAggregateValues
+): D1PreparedStatement {
+  return env.DB.prepare(
     `UPDATE trades
      SET status = ?, closed_pct = ?, last_exit_at = ?, avg_exit_price = ?,
          total_gross_pnl_usdt = ?, total_fees_usdt = ?, total_net_pnl_usdt = ?,
@@ -174,26 +221,44 @@ async function recomputeTradeAggregates(env: Env, tradeId: number) {
          balance_after_usdt = ?, duration_minutes = ?, outcome = ?, primary_tracking = ?,
          updated_at = ?
      WHERE id = ?`
+  ).bind(
+    v.status,
+    v.closed_pct,
+    v.last_exit_at,
+    v.avg_exit_price,
+    v.total_gross_pnl_usdt,
+    v.total_fees_usdt,
+    v.total_net_pnl_usdt,
+    v.actual_rr,
+    v.trade_gain_pct,
+    v.account_change_pct,
+    v.balance_after_usdt,
+    v.duration_minutes,
+    v.outcome,
+    v.primary_tracking,
+    nowIso(),
+    tradeId
+  );
+}
+
+/** Repair helper: recompute aggregates from stored exits. */
+export async function recomputeTradeAggregates(env: Env, tradeId: number) {
+  const trade = await env.DB.prepare("SELECT * FROM trades WHERE id = ? AND deleted_at IS NULL")
+    .bind(tradeId)
+    .first<Record<string, unknown>>();
+  if (!trade) return null;
+
+  const exitsRes = await env.DB.prepare(
+    "SELECT * FROM trade_exits WHERE trade_id = ? ORDER BY exit_at ASC, id ASC"
   )
-    .bind(
-      status,
-      closedPct,
-      lastExitAt || null,
-      avgExitPrice,
-      totalGross,
-      totalFees,
-      totalNet,
-      actualRr,
-      tradeGainPct,
-      accountChangePct,
-      balanceAfter,
-      durationMinutes,
-      outcome,
-      primaryTracking,
-      nowIso(),
-      tradeId
-    )
-    .run();
+    .bind(tradeId)
+    .all<Record<string, unknown>>();
+
+  await aggregateUpdateStatement(
+    env,
+    tradeId,
+    computeTradeAggregates(trade, exitsRes.results)
+  ).run();
 }
 
 function mapCheckinRow(row: Record<string, unknown>) {
@@ -242,12 +307,49 @@ export async function createVariable(request: Request, env: Env) {
   const body = await parseBody(request, createVariableSchema);
   await env.DB.prepare(
     `INSERT INTO trading_variables (kind, value, label, meta_json, sort_order, is_active)
-     VALUES (?, ?, ?, ?, ?, 1)
-     ON CONFLICT(kind, value) DO UPDATE SET label = excluded.label, meta_json = excluded.meta_json, is_active = 1`
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(kind, value) DO UPDATE SET label = excluded.label, meta_json = excluded.meta_json,
+       sort_order = excluded.sort_order, is_active = excluded.is_active`
   )
-    .bind(body.kind, body.value, body.label || body.value, JSON.stringify(body.meta), body.sort_order)
+    .bind(body.kind, body.value, body.label || body.value, JSON.stringify(body.meta), body.sort_order, body.is_active === false ? 0 : 1)
     .run();
   return { ok: true };
+}
+
+export async function updateVariable(request: Request, env: Env, idRaw: string) {
+  const id = parsePositiveIntId(idRaw);
+  const body = await parseBody(request, createVariableSchema.partial().omit({ kind: true }));
+  const old = await env.DB.prepare("SELECT * FROM trading_variables WHERE id = ?")
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!old) throw new AppError("مورد پیدا نشد", 404, "NOT_FOUND");
+  try {
+    await env.DB.prepare(
+      "UPDATE trading_variables SET value = ?, label = ?, meta_json = ?, sort_order = ?, is_active = ? WHERE id = ?"
+    )
+      .bind(
+        body.value ?? old.value,
+        body.label ?? old.label,
+        body.meta !== undefined ? JSON.stringify(body.meta) : old.meta_json,
+        body.sort_order ?? old.sort_order,
+        body.is_active === undefined ? old.is_active : body.is_active ? 1 : 0,
+        id
+      )
+      .run();
+  } catch {
+    throw new AppError("این مورد در لیست هست", 409, "DUPLICATE");
+  }
+  return { ok: true, id };
+}
+
+/** Soft delete (is_active=0); restore via PATCH { is_active: true }. */
+export async function deleteVariable(env: Env, idRaw: string) {
+  const id = parsePositiveIntId(idRaw);
+  const res = await env.DB.prepare("UPDATE trading_variables SET is_active = 0 WHERE id = ?")
+    .bind(id)
+    .run();
+  if (!res.meta.changes) throw new AppError("مورد پیدا نشد", 404, "NOT_FOUND");
+  return { ok: true, id };
 }
 
 // --- Account & Stats ---
@@ -360,14 +462,57 @@ export async function updateTradingAccount(request: Request, env: Env) {
 }
 
 // --- Transfers ---
-export async function listTransfers(env: Env) {
+export async function listTransfers(request: Request, env: Env) {
+  const { limit, beforeId } = parsePageParams(request, 100);
+  const cursor = cursorClause("trading_transfers", "timestamp", beforeId);
   const res = await env.DB.prepare(
-    `SELECT * FROM trading_transfers WHERE account_id = 1 AND deleted_at IS NULL ORDER BY timestamp DESC LIMIT 100`
-  ).all<Record<string, unknown>>();
+    `SELECT * FROM trading_transfers
+     WHERE account_id = 1 AND deleted_at IS NULL${cursor.sql}
+     ORDER BY timestamp DESC, id DESC LIMIT ?`
+  )
+    .bind(...cursor.binds, limit)
+    .all<Record<string, unknown>>();
   return {
     ok: true,
     items: res.results.map((r) => ({ ...r, amount_usdt: round(Number(r.amount_cents) / 100, 2) })),
+    ...pageMeta(res.results, limit),
   };
+}
+
+export async function updateTransfer(
+  request: Request,
+  env: Env,
+  idRaw: string | undefined,
+  tz: string
+) {
+  const id = parsePositiveIntId(idRaw);
+  const body = await parseBody(request, updateTransferSchema);
+  const existing = await env.DB.prepare(
+    "SELECT * FROM trading_transfers WHERE id = ? AND deleted_at IS NULL"
+  )
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!existing) throw new AppError("تراکنش انتقال پیدا نشد", 404, "NOT_FOUND");
+  const ts = body.timestamp ?? String(existing.timestamp);
+  const localDate = toLocalDate(ts, tz);
+  await env.DB.prepare(
+    `UPDATE trading_transfers
+     SET timestamp = ?, local_date = ?, direction = ?, amount_cents = ?, screenshot_url = ?, note = ?
+     WHERE id = ?`
+  )
+    .bind(
+      ts,
+      localDate,
+      body.direction ?? existing.direction,
+      body.amount_usdt !== undefined
+        ? Math.round(body.amount_usdt * 100)
+        : existing.amount_cents,
+      body.screenshot_url ?? existing.screenshot_url,
+      body.note ?? existing.note,
+      id
+    )
+    .run();
+  return { ok: true, id, local_date: localDate };
 }
 
 export async function createTransfer(request: Request, env: Env, tz: string) {
@@ -405,7 +550,8 @@ export async function listTrades(request: Request, env: Env) {
   const status = url.searchParams.get("status"); // open | partial | closed
   const marketType = url.searchParams.get("market_type");
   const symbol = url.searchParams.get("symbol");
-  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), 200);
+  const { limit, beforeId } = parsePageParams(request, 50);
+  const cursor = cursorClause("trades", "entry_at", beforeId);
 
   const where: string[] = ["deleted_at IS NULL"];
   const binds: unknown[] = [];
@@ -425,13 +571,13 @@ export async function listTrades(request: Request, env: Env) {
   }
 
   const tradesRes = await env.DB.prepare(
-    `SELECT * FROM trades WHERE ${where.join(" AND ")} ORDER BY entry_at DESC, id DESC LIMIT ?`
+    `SELECT * FROM trades WHERE ${where.join(" AND ")}${cursor.sql} ORDER BY entry_at DESC, id DESC LIMIT ?`
   )
-    .bind(...binds, limit)
+    .bind(...binds, ...cursor.binds, limit)
     .all<Record<string, unknown>>();
 
   const trades = tradesRes.results;
-  if (trades.length === 0) return { ok: true, items: [] };
+  if (trades.length === 0) return { ok: true, items: [], next_before_id: null, has_more: false };
 
   const ids = trades.map((t) => Number(t.id));
   const [exitRows, checkinRows] = await Promise.all([
@@ -458,6 +604,7 @@ export async function listTrades(request: Request, env: Env) {
     items: trades.map((t) =>
       mapTradeRow(t, exitsByTrade.get(Number(t.id)) ?? [], checkinsByTrade.get(Number(t.id)) ?? [])
     ),
+    ...pageMeta(trades, limit),
   };
 }
 
@@ -467,14 +614,7 @@ export async function createTrade(request: Request, env: Env, tz: string) {
   const entryAt = body.entry_at ?? now;
   const entryLocalDate = toLocalDate(entryAt, tz);
 
-  const [bal, numRow] = await Promise.all([
-    getCurrentAccountBalance(env, 1),
-    env.DB.prepare("SELECT COALESCE(MAX(trade_number), 0) AS max_num FROM trades").first<{
-      max_num: number;
-    }>(),
-  ]);
-
-  const tradeNumber = Number(numRow?.max_num ?? 0) + 1;
+  const bal = await getCurrentAccountBalance(env, 1);
   const metrics = computePlannedTradeMetrics({
     side: body.side,
     entryPrice: body.entry_price,
@@ -485,19 +625,29 @@ export async function createTrade(request: Request, env: Env, tz: string) {
     entryFeeRatePct: body.entry_fee_rate_pct,
     accountBalanceUsdt: bal.currentBalanceUsdt,
   });
-
   const checklistScore = calcChecklistScore(body.checklist);
 
-  const res = await env.DB.prepare(
-    `INSERT INTO trades (
-      account_id, trade_number, tag, ps_tag, exchange, market_type, symbol, strategy, side, order_type, timeframe,
-      entry_at, entry_local_date, entry_price, margin_usdt, leverage, order_value_usdt, qty, entry_fee_rate_pct,
-      stop_loss_price, take_profit_price, entry_screenshot_url, checklist_json, checklist_score,
-      position_to_acc_pct, planned_sl_pct, risk_amount_usdt, acc_risked_pct, planned_rr,
-      balance_before_usdt, balance_after_usdt, memo, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
+  // trade_number is MAX+1 guarded by the unique index (migration 0005):
+  // on a concurrent-create collision the whole batch rolls back and we
+  // retry with a fresh number. Trade + pre-trade check-in are one
+  // DB.batch transaction (BE-05); the check-in references the trade by
+  // its unique trade_number inside the batch.
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const numRow = await env.DB.prepare(
+      "SELECT COALESCE(MAX(trade_number), 0) AS max_num FROM trades"
+    ).first<{ max_num: number }>();
+    const tradeNumber = Number(numRow?.max_num ?? 0) + 1;
+
+    const insertTrade = env.DB.prepare(
+      `INSERT INTO trades (
+        account_id, trade_number, tag, ps_tag, exchange, market_type, symbol, strategy, side, order_type, timeframe,
+        entry_at, entry_local_date, entry_price, margin_usdt, leverage, order_value_usdt, qty, entry_fee_rate_pct,
+        stop_loss_price, take_profit_price, entry_screenshot_url, checklist_json, checklist_score,
+        position_to_acc_pct, planned_sl_pct, risk_amount_usdt, acc_risked_pct, planned_rr,
+        balance_before_usdt, balance_after_usdt, memo, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
       1,
       tradeNumber,
       body.tag,
@@ -532,19 +682,49 @@ export async function createTrade(request: Request, env: Env, tz: string) {
       body.memo,
       now,
       now
-    )
-    .run();
+    );
 
-  const tradeId = Number(res.meta.last_row_id);
+    const stmts: D1PreparedStatement[] = [insertTrade];
+    if (body.pre_checkin) {
+      stmts.push(
+        ...checkinStatements(
+          env,
+          "(SELECT id FROM trades WHERE trade_number = ?)",
+          tradeNumber,
+          { ...body.pre_checkin, phase: "pre_trade" },
+          tz
+        )
+      );
+    }
 
-  if (body.pre_checkin) {
-    await insertPsychologyCheckin(env, tradeId, { ...body.pre_checkin, phase: "pre_trade" }, tz);
+    try {
+      const results = await env.DB.batch(stmts);
+      return {
+        ok: true,
+        id: Number(results[0]!.meta.last_row_id),
+        trade_number: tradeNumber,
+        entry_at: entryAt,
+        entry_local_date: entryLocalDate,
+        metrics,
+      };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/trade_number|UNIQUE constraint/i.test(msg)) throw err;
+      // Collision with a concurrent create: recompute MAX+1 and retry.
+    }
   }
-
-  return { ok: true, id: tradeId, trade_number: tradeNumber, metrics };
+  throw lastError instanceof Error
+    ? lastError
+    : new AppError("ثبت پوزیشن ناموفق بود؛ دوباره تلاش کن", 409, "TRADE_NUMBER_CONFLICT");
 }
 
-export async function updateTrade(request: Request, env: Env, idRaw: string | undefined) {
+export async function updateTrade(
+  request: Request,
+  env: Env,
+  idRaw: string | undefined,
+  tz: string
+) {
   const id = parsePositiveIntId(idRaw);
   const body = await parseBody(request, updateTradeSchema);
   const existing = await env.DB.prepare("SELECT * FROM trades WHERE id = ? AND deleted_at IS NULL")
@@ -553,6 +733,8 @@ export async function updateTrade(request: Request, env: Env, idRaw: string | un
   if (!existing) throw new AppError("ترید پیدا نشد", 404, "NOT_FOUND");
 
   const nextSide = (body.side ?? existing.side) as TradeSide;
+  const nextEntryAt = body.entry_at ?? String(existing.entry_at);
+  const nextEntryLocalDate = toLocalDate(nextEntryAt, tz);
   const nextEntry = body.entry_price ?? Number(existing.entry_price);
   const nextMargin = body.margin_usdt ?? Number(existing.margin_usdt);
   const nextLev = body.leverage ?? Number(existing.leverage);
@@ -573,17 +755,27 @@ export async function updateTrade(request: Request, env: Env, idRaw: string | un
     accountBalanceUsdt: existing.balance_before_usdt !== null ? Number(existing.balance_before_usdt) : null,
   });
 
-  await env.DB.prepare(
-    `UPDATE trades
-     SET tag = ?, ps_tag = ?, exchange = ?, market_type = ?, symbol = ?, strategy = ?, side = ?,
-         order_type = ?, timeframe = ?, entry_price = ?, margin_usdt = ?, leverage = ?,
-         order_value_usdt = ?, qty = ?, entry_fee_rate_pct = ?, stop_loss_price = ?, take_profit_price = ?,
-         entry_screenshot_url = ?, checklist_json = ?, checklist_score = ?,
-         position_to_acc_pct = ?, planned_sl_pct = ?, risk_amount_usdt = ?, acc_risked_pct = ?, planned_rr = ?,
-         primary_tracking = ?, rating = ?, mistake_tags_json = ?, memo = ?, lesson = ?, updated_at = ?
-     WHERE id = ?`
+  // Entry/margin/leverage/fee edits invalidate stored exit PnL: recompute
+  // every exit from its own exit_price/pct/fee-rate against the new entry,
+  // then write trade + exits + aggregates in ONE batch (BE-05).
+  const exitsRes = await env.DB.prepare(
+    "SELECT * FROM trade_exits WHERE trade_id = ? ORDER BY exit_at ASC, id ASC"
   )
-    .bind(
+    .bind(id)
+    .all<Record<string, unknown>>();
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `UPDATE trades
+       SET tag = ?, ps_tag = ?, exchange = ?, market_type = ?, symbol = ?, strategy = ?, side = ?,
+           order_type = ?, timeframe = ?, entry_at = ?, entry_local_date = ?, entry_price = ?,
+           margin_usdt = ?, leverage = ?, order_value_usdt = ?, qty = ?, entry_fee_rate_pct = ?,
+           stop_loss_price = ?, take_profit_price = ?, entry_screenshot_url = ?, checklist_json = ?,
+           checklist_score = ?, position_to_acc_pct = ?, planned_sl_pct = ?, risk_amount_usdt = ?,
+           acc_risked_pct = ?, planned_rr = ?, primary_tracking = ?, rating = ?,
+           mistake_tags_json = ?, memo = ?, lesson = ?, updated_at = ?
+       WHERE id = ?`
+    ).bind(
       body.tag ?? existing.tag,
       body.ps_tag ?? existing.ps_tag,
       body.exchange ?? existing.exchange,
@@ -593,6 +785,8 @@ export async function updateTrade(request: Request, env: Env, idRaw: string | un
       nextSide,
       body.order_type ?? existing.order_type,
       body.timeframe ?? existing.timeframe,
+      nextEntryAt,
+      nextEntryLocalDate,
       nextEntry,
       nextMargin,
       nextLev,
@@ -616,15 +810,10 @@ export async function updateTrade(request: Request, env: Env, idRaw: string | un
       body.lesson ?? existing.lesson,
       nowIso(),
       id
-    )
-    .run();
+    ),
+  ];
 
-  // Entry/margin/leverage/fee edits invalidate stored exit PnL: recompute
-  // every exit from its own exit_price/pct/fee-rate against the new entry.
-  const exitsRes = await env.DB.prepare("SELECT * FROM trade_exits WHERE trade_id = ?")
-    .bind(id)
-    .all<Record<string, unknown>>();
-  for (const ex of exitsRes.results) {
+  const updatedExits = exitsRes.results.map((ex) => {
     const calc = computeTradeExit({
       side: nextSide,
       entryPrice: nextEntry,
@@ -636,15 +825,32 @@ export async function updateTrade(request: Request, env: Env, idRaw: string | un
       exitFeeRatePct: Number(ex.exit_fee_rate_pct),
       stopLossPrice: nextSl,
     });
-    await env.DB.prepare(
-      "UPDATE trade_exits SET gross_pnl_usdt = ?, fees_usdt = ?, net_pnl_usdt = ?, actual_rr = ? WHERE id = ?"
-    )
-      .bind(calc.grossPnlUsdt, calc.feesUsdt, calc.netPnlUsdt, calc.actualRr, ex.id)
-      .run();
-  }
+    stmts.push(
+      env.DB.prepare(
+        "UPDATE trade_exits SET gross_pnl_usdt = ?, fees_usdt = ?, net_pnl_usdt = ?, actual_rr = ? WHERE id = ?"
+      ).bind(calc.grossPnlUsdt, calc.feesUsdt, calc.netPnlUsdt, calc.actualRr, ex.id)
+    );
+    return {
+      ...ex,
+      gross_pnl_usdt: calc.grossPnlUsdt,
+      fees_usdt: calc.feesUsdt,
+      net_pnl_usdt: calc.netPnlUsdt,
+      actual_rr: calc.actualRr,
+    };
+  });
 
-  await recomputeTradeAggregates(env, id);
-  return { ok: true, id };
+  const nextTradeRow = {
+    ...existing,
+    entry_at: nextEntryAt,
+    margin_usdt: nextMargin,
+    primary_tracking: body.primary_tracking ?? existing.primary_tracking,
+  };
+  stmts.push(
+    aggregateUpdateStatement(env, id, computeTradeAggregates(nextTradeRow, updatedExits))
+  );
+
+  await env.DB.batch(stmts);
+  return { ok: true, id, entry_at: nextEntryAt, entry_local_date: nextEntryLocalDate };
 }
 
 export async function deleteTrade(env: Env, idRaw: string | undefined) {
@@ -698,13 +904,31 @@ export async function addTradeExit(
     stopLossPrice: trade.stop_loss_price as number | null,
   });
 
-  const res = await env.DB.prepare(
-    `INSERT INTO trade_exits (
-      trade_id, exit_at, exit_local_date, exit_price, pct_of_margin_closed, exit_type,
-      exit_fee_rate_pct, tracking, exit_screenshot_url, gross_pnl_usdt, fees_usdt, net_pnl_usdt, actual_rr, note, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  // Exit + post-trade check-in (+ mirror) + aggregate update: one batch.
+  const existingExits = await env.DB.prepare(
+    "SELECT * FROM trade_exits WHERE trade_id = ? ORDER BY exit_at ASC, id ASC"
   )
-    .bind(
+    .bind(tradeId)
+    .all<Record<string, unknown>>();
+
+  const newExitRow: Record<string, unknown> = {
+    exit_at: exitAt,
+    exit_price: body.exit_price,
+    pct_of_margin_closed: body.pct_of_margin_closed,
+    tracking: body.tracking,
+    gross_pnl_usdt: calc.grossPnlUsdt,
+    fees_usdt: calc.feesUsdt,
+    net_pnl_usdt: calc.netPnlUsdt,
+    actual_rr: calc.actualRr,
+  };
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `INSERT INTO trade_exits (
+        trade_id, exit_at, exit_local_date, exit_price, pct_of_margin_closed, exit_type,
+        exit_fee_rate_pct, tracking, exit_screenshot_url, gross_pnl_usdt, fees_usdt, net_pnl_usdt, actual_rr, note, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
       tradeId,
       exitAt,
       exitLocalDate,
@@ -720,16 +944,35 @@ export async function addTradeExit(
       calc.actualRr,
       body.note,
       now
-    )
-    .run();
+    ),
+  ];
 
   if (body.post_checkin) {
-    await insertPsychologyCheckin(env, tradeId, { ...body.post_checkin, phase: "post_trade" }, tz);
+    stmts.push(
+      ...checkinStatements(
+        env,
+        "?",
+        tradeId,
+        { ...body.post_checkin, phase: "post_trade" },
+        tz,
+        {
+          mistake_tags_json: String(trade.mistake_tags_json ?? "[]"),
+          lesson: String(trade.lesson ?? ""),
+        }
+      )
+    );
   }
 
-  await recomputeTradeAggregates(env, tradeId);
+  stmts.push(
+    aggregateUpdateStatement(
+      env,
+      tradeId,
+      computeTradeAggregates(trade, [...existingExits.results, newExitRow])
+    )
+  );
 
-  return { ok: true, id: res.meta.last_row_id, calc };
+  const results = await env.DB.batch(stmts);
+  return { ok: true, id: results[0]!.meta.last_row_id, calc };
 }
 
 export async function deleteTradeExit(env: Env, exitIdRaw: string | undefined) {
@@ -739,32 +982,62 @@ export async function deleteTradeExit(env: Env, exitIdRaw: string | undefined) {
     .first<{ trade_id: number }>();
   if (!existing) throw new AppError("خروج پیدا نشد", 404, "NOT_FOUND");
 
-  await env.DB.prepare("DELETE FROM trade_exits WHERE id = ?").bind(exitId).run();
-  await recomputeTradeAggregates(env, existing.trade_id);
+  const trade = await env.DB.prepare("SELECT * FROM trades WHERE id = ?")
+    .bind(existing.trade_id)
+    .first<Record<string, unknown>>();
+  const remaining = await env.DB.prepare(
+    "SELECT * FROM trade_exits WHERE trade_id = ? AND id != ? ORDER BY exit_at ASC, id ASC"
+  )
+    .bind(existing.trade_id, exitId)
+    .all<Record<string, unknown>>();
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare("DELETE FROM trade_exits WHERE id = ?").bind(exitId),
+  ];
+  if (trade) {
+    stmts.push(
+      aggregateUpdateStatement(
+        env,
+        existing.trade_id,
+        computeTradeAggregates(trade, remaining.results)
+      )
+    );
+  }
+  await env.DB.batch(stmts);
   return { ok: true, id: exitId };
 }
 
 // --- Psychology Check-ins (pre / in / post trade) ---
-async function insertPsychologyCheckin(
+type CheckinBody = ReturnType<typeof psychologyCheckinSchema.parse>;
+
+/**
+ * Statements for a check-in insert (+ post_trade mirror onto the trade row).
+ * `tradeIdExpr`/`tradeIdBind` allow referencing a trade inserted earlier in
+ * the same DB.batch via its unique trade_number. `mirrorBase` is the trade's
+ * current mistake_tags_json/lesson, read by the caller before the batch.
+ */
+function checkinStatements(
   env: Env,
-  tradeId: number,
-  body: ReturnType<typeof psychologyCheckinSchema.parse>,
-  tz: string
-) {
+  tradeIdExpr: string,
+  tradeIdBind: unknown,
+  body: CheckinBody,
+  tz: string,
+  mirrorBase?: { mistake_tags_json: string; lesson: string }
+): D1PreparedStatement[] {
   const now = nowIso();
   const ts = body.timestamp ?? now;
   const localDate = toLocalDate(ts, tz);
 
-  const res = await env.DB.prepare(
-    `INSERT INTO trade_checkins (
-      trade_id, phase, timestamp, local_date, primary_emotion, emotion_tags_json,
-      energy_level, stress_level, confidence_level, focus_level, fomo_urge, rule_adherence,
-      followed_checklist, followed_plan, body_state_note, trigger_note, self_talk,
-      mistake_tags_json, lesson_learned, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      tradeId,
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `INSERT INTO trade_checkins (
+        trade_id, phase, timestamp, local_date, primary_emotion, emotion_tags_json,
+        energy_level, stress_level, confidence_level, focus_level, fomo_urge, rule_adherence,
+        followed_checklist, followed_plan, body_state_note, trigger_note, self_talk,
+        mistake_tags_json, lesson_learned, created_at, updated_at
+      ) VALUES (${tradeIdExpr}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      tradeIdBind,
       body.phase,
       ts,
       localDate,
@@ -781,7 +1054,11 @@ async function insertPsychologyCheckin(
         : body.followed_checklist
           ? 1
           : 0,
-      body.followed_plan === undefined || body.followed_plan === null ? null : body.followed_plan ? 1 : 0,
+      body.followed_plan === undefined || body.followed_plan === null
+        ? null
+        : body.followed_plan
+          ? 1
+          : 0,
       body.body_state_note,
       body.trigger_note,
       body.self_talk,
@@ -789,26 +1066,28 @@ async function insertPsychologyCheckin(
       body.lesson_learned,
       now,
       now
-    )
-    .run();
+    ),
+  ];
 
-  // Mirror mistake tags & lesson onto trade row for fast queries
-  if (body.phase === "post_trade" && (body.mistake_tags.length > 0 || body.lesson_learned)) {
-    const trade = await env.DB.prepare("SELECT mistake_tags_json, lesson FROM trades WHERE id = ?")
-      .bind(tradeId)
-      .first<{ mistake_tags_json: string; lesson: string }>();
-    if (trade) {
-      const mergedMistakes = Array.from(
-        new Set([...parseJsonSafe<string[]>(trade.mistake_tags_json, []), ...body.mistake_tags])
-      );
-      const nextLesson = body.lesson_learned || trade.lesson;
-      await env.DB.prepare("UPDATE trades SET mistake_tags_json = ?, lesson = ?, updated_at = ? WHERE id = ?")
-        .bind(JSON.stringify(mergedMistakes), nextLesson, now, tradeId)
-        .run();
-    }
+  // Mirror mistake tags & lesson onto trade row for fast queries.
+  if (
+    body.phase === "post_trade" &&
+    mirrorBase &&
+    (body.mistake_tags.length > 0 || body.lesson_learned)
+  ) {
+    const mergedMistakes = Array.from(
+      new Set([...parseJsonSafe<string[]>(mirrorBase.mistake_tags_json, []), ...body.mistake_tags])
+    );
+    const nextLesson = body.lesson_learned || mirrorBase.lesson;
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE trades SET mistake_tags_json = ?, lesson = ?, updated_at = ?
+         WHERE id = ${tradeIdExpr}`
+      ).bind(JSON.stringify(mergedMistakes), nextLesson, now, tradeIdBind)
+    );
   }
 
-  return Number(res.meta.last_row_id);
+  return stmts;
 }
 
 export async function addTradeCheckin(
@@ -818,14 +1097,18 @@ export async function addTradeCheckin(
   tz: string
 ) {
   const tradeId = parsePositiveIntId(tradeIdRaw);
-  const trade = await env.DB.prepare("SELECT id FROM trades WHERE id = ? AND deleted_at IS NULL")
+  const trade = await env.DB.prepare(
+    "SELECT mistake_tags_json, lesson FROM trades WHERE id = ? AND deleted_at IS NULL"
+  )
     .bind(tradeId)
-    .first();
+    .first<{ mistake_tags_json: string; lesson: string }>();
   if (!trade) throw new AppError("ترید پیدا نشد", 404, "NOT_FOUND");
 
   const body = await parseBody(request, psychologyCheckinSchema);
-  const id = await insertPsychologyCheckin(env, tradeId, body, tz);
-  return { ok: true, id };
+  const results = await env.DB.batch(
+    checkinStatements(env, "?", tradeId, body, tz, trade)
+  );
+  return { ok: true, id: results[0]!.meta.last_row_id };
 }
 
 // --- Dual-Mode CSV Export (`personal` vs `external`) ---

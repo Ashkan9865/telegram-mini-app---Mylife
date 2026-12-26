@@ -28,7 +28,9 @@ crons = ["30 19 * * *"]
 
 [vars]
 # Replace with your deployed Cloudflare Pages origin after deploy (no trailing slash)
-ALLOWED_ORIGIN = "https://YOUR_PAGES_PROJECT.pages.dev"
+ALLOWED_ORIGIN = "https://mylife-c76.pages.dev"
+# Fallback only: the user timezone in app_settings.ui_defaults.timezone
+# (default Asia/Tehran, settable in the app) wins per request.
 TIMEZONE = "Asia/Tehran"
 GEMINI_MODEL = "gemini-3.8-flash"
 # Secrets (DO NOT commit values here — set via `wrangler secret put`):

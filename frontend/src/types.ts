@@ -1,4 +1,4 @@
-export type TabId = "today" | "checkin" | "gym" | "trading" | "finance" | "analytics";
+export type TabId = "today" | "checkin" | "gym" | "trading" | "finance" | "analytics" | "settings";
 
 export type TaskPriority = "low" | "medium" | "high" | "critical";
 export type TaskCategory = "trading" | "health" | "work" | "finance" | "learning" | "personal";
@@ -32,6 +32,7 @@ export interface SleepLog {
   caffeine_before: boolean;
   screen_before: boolean;
   mood_tags: string[];
+  dream_text?: string; dream_mood?: string; awakenings_note?: string;
   note: string;
 }
 
@@ -50,6 +51,7 @@ export interface MealLog {
   protein_g: number | null;
   carbs_g: number | null;
   fats_g: number | null;
+  attention_level?: number|null; distraction_level?: number|null; satisfaction_level?: number|null; intention?: string; eating_speed?: number|null;
   note: string;
 }
 
@@ -206,3 +208,5 @@ export interface TodaySummary {
     error_message: string;
   } | null;
 }
+
+export interface AppListItem{id:number;kind:string;value:string;label:string;sort_order:number}

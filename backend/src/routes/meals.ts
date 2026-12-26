@@ -1,25 +1,33 @@
-import type { Env } from "../types";
-import { AppError } from "../lib/errors";
-import { diffMinutes, nowIso, toLocalDate } from "../lib/time";
-import { createMealSchema, parseBody, parsePositiveIntId, updateMealSchema } from "../lib/validation";
+import type { Env } from "../types.ts";
+import { AppError } from "../lib/errors.ts";
+import { diffMinutes, nowIso, toLocalDate } from "../lib/time.ts";
+import {
+  createMealSchema,
+  normalizeMealFields,
+  parseBody,
+  parsePositiveIntId,
+  updateMealSchema,
+} from "../lib/validation.ts";
+import { cursorClause, pageMeta, parsePageParams } from "../lib/pagination.ts";
 
 export async function listMeals(request: Request, env: Env) {
-  const url = new URL(request.url);
-  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 30, 1), 200);
+  const { limit, beforeId } = parsePageParams(request, 30);
+  const cursor = cursorClause("meal_logs", "timestamp", beforeId);
   const res = await env.DB.prepare(
     `SELECT * FROM meal_logs
-     WHERE deleted_at IS NULL
+     WHERE deleted_at IS NULL${cursor.sql}
      ORDER BY timestamp DESC, id DESC
      LIMIT ?`
   )
-    .bind(limit)
-    .all();
+    .bind(...cursor.binds, limit)
+    .all<Record<string, unknown>>();
 
-  return { ok: true, items: res.results };
+  return { ok: true, items: res.results, ...pageMeta(res.results, limit) };
 }
 
 export async function createMeal(request: Request, env: Env, tz: string) {
   const body = await parseBody(request, createMealSchema);
+  const fields = normalizeMealFields(body);
   const now = nowIso();
   const ts = body.timestamp ?? now;
   const localDate = toLocalDate(ts, tz);
@@ -67,8 +75,8 @@ export async function createMeal(request: Request, env: Env, tz: string) {
   const res = await env.DB.prepare(
     `INSERT INTO meal_logs
       (pair_id, type, timestamp, local_date, meal_slot, meal_name, hunger_level, fullness_level,
-       energy_level, quality_score, protein_g, carbs_g, fats_g, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       energy_level, quality_score, protein_g, carbs_g, fats_g, attention_level, distraction_level, satisfaction_level, intention, eating_speed, note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       pairId,
@@ -77,14 +85,19 @@ export async function createMeal(request: Request, env: Env, tz: string) {
       localDate,
       mealSlot,
       mealName,
-      body.hunger_level ?? null,
-      body.fullness_level ?? null,
-      body.energy_level ?? null,
-      body.quality_score ?? null,
-      body.protein_g ?? null,
-      body.carbs_g ?? null,
-      body.fats_g ?? null,
-      body.note,
+      fields.hunger_level,
+      fields.fullness_level,
+      fields.energy_level,
+      fields.quality_score,
+      fields.protein_g,
+      fields.carbs_g,
+      fields.fats_g,
+      fields.attention_level,
+      fields.distraction_level,
+      fields.satisfaction_level,
+      fields.intention,
+      fields.eating_speed,
+      fields.note,
       now,
       now
     )
@@ -93,7 +106,12 @@ export async function createMeal(request: Request, env: Env, tz: string) {
   return { ok: true, id: res.meta.last_row_id, pair_id: pairId, local_date: localDate };
 }
 
-export async function updateMeal(request: Request, env: Env, idRaw: string | undefined) {
+export async function updateMeal(
+  request: Request,
+  env: Env,
+  idRaw: string | undefined,
+  tz: string
+) {
   const id = parsePositiveIntId(idRaw);
   const body = await parseBody(request, updateMealSchema);
   const existing = await env.DB.prepare(
@@ -103,29 +121,47 @@ export async function updateMeal(request: Request, env: Env, idRaw: string | und
     .first<Record<string, unknown>>();
   if (!existing) throw new AppError("لاگ غذا پیدا نشد", 404, "NOT_FOUND");
 
+  const isPost = existing.type === "post_meal";
+  const ts = body.timestamp ?? String(existing.timestamp);
+  const localDate = toLocalDate(ts, tz);
+  const pick = <T,>(next: T | undefined, current: unknown): unknown =>
+    next !== undefined ? next : current;
+  // Irrelevant questionnaire fields are forced null/'' (BE-03), including
+  // cleaning values stored before the pre/post split.
+  const postOnly = (next: unknown, current: unknown) => (isPost ? pick(next, current) : null);
+
   await env.DB.prepare(
     `UPDATE meal_logs
-     SET meal_slot = ?, meal_name = ?, hunger_level = ?, fullness_level = ?,
-         energy_level = ?, quality_score = ?, protein_g = ?, carbs_g = ?, fats_g = ?, note = ?, updated_at = ?
+     SET timestamp = ?, local_date = ?, meal_slot = ?, meal_name = ?, hunger_level = ?,
+         fullness_level = ?, energy_level = ?, quality_score = ?, protein_g = ?, carbs_g = ?,
+         fats_g = ?, attention_level = ?, distraction_level = ?, satisfaction_level = ?,
+         intention = ?, eating_speed = ?, note = ?, updated_at = ?
      WHERE id = ?`
   )
     .bind(
+      ts,
+      localDate,
       body.meal_slot ?? existing.meal_slot,
       body.meal_name ?? existing.meal_name,
-      body.hunger_level !== undefined ? body.hunger_level : existing.hunger_level,
-      body.fullness_level !== undefined ? body.fullness_level : existing.fullness_level,
-      body.energy_level !== undefined ? body.energy_level : existing.energy_level,
-      body.quality_score !== undefined ? body.quality_score : existing.quality_score,
-      body.protein_g !== undefined ? body.protein_g : existing.protein_g,
-      body.carbs_g !== undefined ? body.carbs_g : existing.carbs_g,
-      body.fats_g !== undefined ? body.fats_g : existing.fats_g,
+      isPost ? null : pick(body.hunger_level, existing.hunger_level),
+      postOnly(body.fullness_level, existing.fullness_level),
+      pick(body.energy_level, existing.energy_level),
+      postOnly(body.quality_score, existing.quality_score),
+      postOnly(body.protein_g, existing.protein_g),
+      postOnly(body.carbs_g, existing.carbs_g),
+      postOnly(body.fats_g, existing.fats_g),
+      postOnly(body.attention_level, existing.attention_level),
+      postOnly(body.distraction_level, existing.distraction_level),
+      postOnly(body.satisfaction_level, existing.satisfaction_level),
+      isPost ? "" : (body.intention ?? existing.intention),
+      postOnly(body.eating_speed, existing.eating_speed),
       body.note ?? existing.note,
       nowIso(),
       id
     )
     .run();
 
-  return { ok: true, id };
+  return { ok: true, id, local_date: localDate };
 }
 
 export async function deleteMeal(env: Env, idRaw: string | undefined) {

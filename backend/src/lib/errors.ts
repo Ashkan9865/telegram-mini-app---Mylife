@@ -1,3 +1,5 @@
+import { errorFields, logEvent } from "./log.ts";
+
 export class AppError extends Error {
   public readonly status: number;
   public readonly code: string;
@@ -18,7 +20,7 @@ export function safeErrorPayload(err: unknown): { status: number; body: { ok: fa
     };
   }
   // Never leak stack traces or internal SQLite details to the client
-  console.error("Unhandled Worker Error:", err);
+  logEvent("error", "unhandled_error", errorFields(err));
   return {
     status: 500,
     body: { ok: false, error: "خطای داخلی سرور", code: "INTERNAL_ERROR" },

@@ -1,11 +1,13 @@
-import type { Env } from "../types";
-import { isAllowedTelegramUser, verifyWebhookSecret } from "../lib/auth";
-import { escapeHtml, sendTelegramDocument, sendTelegramMessage } from "../lib/telegram";
-import { toLocalDate } from "../lib/time";
-import { getTodaySummary } from "../routes/analytics";
-import { generateTradesCsv } from "../routes/trading";
-import { runAiAnalysis } from "../services/ai";
-import { runFullBackup } from "../services/backup";
+import type { Env } from "../types.ts";
+import { isAllowedTelegramUser, verifyWebhookSecret } from "../lib/auth.ts";
+import { escapeHtml, sendTelegramDocument, sendTelegramMessage } from "../lib/telegram.ts";
+import { toLocalDate } from "../lib/time.ts";
+import { resolveTimezone } from "../lib/settings.ts";
+import { logEvent } from "../lib/log.ts";
+import { getTodaySummary } from "../routes/analytics.ts";
+import { generateTradesCsv } from "../routes/trading.ts";
+import { runAiAnalysis } from "../services/ai.ts";
+import { runFullBackup } from "../services/backup.ts";
 
 interface TelegramUpdate {
   message?: {
@@ -39,11 +41,11 @@ export async function handleBotWebhook(request: Request, env: Env, ctx: Executio
 
   // Strictly single-user allowlist
   if (!isAllowedTelegramUser(fromId, env)) {
-    console.warn("Unauthorized bot access attempt from user:", fromId);
+    logEvent("warn", "bot_unauthorized_access", { from_id: fromId ?? null });
     return new Response("ok");
   }
 
-  const tz = env.TIMEZONE || "Asia/Tehran";
+  const tz = await resolveTimezone(env);
   const command = (text.split(/\s+/)[0]?.toLowerCase() ?? "").split("@")[0] ?? "";
 
   // Personal data must never be sent to a group/channel: private chats only.

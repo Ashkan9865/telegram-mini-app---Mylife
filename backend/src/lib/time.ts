@@ -1,20 +1,42 @@
+/**
+ * Time handling.
+ *
+ * Storage is always UTC ISO-8601. `local_date` columns are derived from the
+ * UTC timestamp in the user's timezone. The timezone source of truth is
+ * `app_settings.ui_defaults.timezone` (user-settable, default Asia/Tehran);
+ * see lib/settings.ts `resolveTimezone`. `DEFAULT_TIMEZONE` here is only the
+ * final fallback when neither the setting nor env.TIMEZONE is valid.
+ */
 export const DEFAULT_TIMEZONE = "Asia/Tehran";
 
 export function nowIso(): string {
   return new Date().toISOString();
 }
 
+/** True iff `tz` is a valid IANA timezone name accepted by Intl. */
+export function isValidTimeZone(tz: unknown): tz is string {
+  if (typeof tz !== "string" || tz.length === 0 || tz.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Converts a UTC Date (or ISO string) into YYYY-MM-DD in Asia/Tehran (or given IANA tz).
- * Prevents the 00:00–03:30 IRST midnight UTC drift bug.
+ * Converts a UTC Date (or ISO string) into YYYY-MM-DD in the given IANA tz
+ * (default Asia/Tehran). Prevents the midnight-UTC drift bug where a late
+ * local evening lands on the wrong local day.
  */
 export function toLocalDate(input: Date | string = new Date(), timeZone = DEFAULT_TIMEZONE): string {
   const date = typeof input === "string" ? new Date(input) : input;
   if (Number.isNaN(date.getTime())) {
     throw new Error("Invalid date");
   }
+  const tz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
   const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
+    timeZone: tz,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -31,8 +53,9 @@ export function addDaysToLocalDate(localDate: string, deltaDays: number): string
 
 export function formatTehranTimestamp(input: Date | string = new Date(), timeZone = DEFAULT_TIMEZONE): string {
   const date = typeof input === "string" ? new Date(input) : input;
+  const tz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
   return new Intl.DateTimeFormat("en-CA", {
-    timeZone,
+    timeZone: tz,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -51,6 +74,14 @@ export function diffMinutes(startIso: string, endIso: string): number | null {
   return Math.round((e - s) / 60000);
 }
 
+/** Format check plus real-calendar check (rejects e.g. 2026-02-30). */
 export function isValidIsoDateString(value: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }

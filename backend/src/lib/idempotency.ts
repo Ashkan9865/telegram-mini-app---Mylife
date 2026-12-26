@@ -58,3 +58,18 @@ export async function idempotent<T>(
     throw err;
   }
 }
+
+/**
+ * Weekly-cron cleanup (BE-07): drop claims older than `maxAgeDays`.
+ * A retry after that window is a new submit by definition.
+ */
+export async function cleanupIdempotencyKeys(
+  env: Env,
+  maxAgeDays = 7
+): Promise<number> {
+  const cutoff = new Date(Date.now() - maxAgeDays * 24 * 60 * 60 * 1000).toISOString();
+  const res = await env.DB.prepare("DELETE FROM idempotency_keys WHERE created_at < ?")
+    .bind(cutoff)
+    .run();
+  return res.meta.changes ?? 0;
+}

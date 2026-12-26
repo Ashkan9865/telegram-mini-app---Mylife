@@ -1,11 +1,23 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { Moon, Utensils, Trash2 } from "lucide-react";
-import { api } from "../lib/api";
-import { formatDuration, formatTimeTehran } from "../lib/format";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Moon, Utensils, Trash2, Pencil, Plus, X } from "lucide-react";
+import { api, wasQueued } from "../lib/api";
+import { datetimeLocalValue, formatDateShort, formatDuration, formatTime, fromDatetimeLocal } from "../lib/format";
 import { haptic } from "../lib/telegram";
 import { useFormDraft } from "../lib/draft";
 import type { MealLog, SleepLog } from "../types";
-import { ChipMultiSelect, ScorePicker, SectionTitle, SubmitButton } from "../components/ui";
+import { ChipMultiSelect, DraftIndicator, EmptyState, ErrorCard, Field, ScorePicker, SectionTitle, Segmented, Skeleton, SubmitButton } from "../components/ui";
+import { SectionSettings } from "../components/SectionSettings";
+
+type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
+type SleepMode = "pre_sleep" | "post_sleep";
+type MealMode = "pre_meal" | "post_meal";
+
+interface DreamRow { text: string; mood: string }
+interface AwakeningRow { time: string; duration_minutes: string; note: string }
+type SleepRecord = SleepLog & {
+  dreams?: { text?: string; mood?: string }[];
+  awakenings?: { time?: string; duration_minutes?: number | null; note?: string }[];
+};
 
 const SLEEP_MOODS = [
   { value: "calm", label: "آرام" },
@@ -24,334 +36,585 @@ const MEAL_SLOTS = [
   { value: "pre_workout", label: "قبل تمرین" },
   { value: "post_workout", label: "بعد تمرین" },
 ] as const;
+type MealSlot = (typeof MEAL_SLOTS)[number]["value"];
+const slotLabel = (v: string) => MEAL_SLOTS.find((s) => s.value === v)?.label ?? v;
 
-export function CheckInTab({ onToast }: { onToast: (msg: string, err?: boolean) => void }) {
+const PAGE = 10;
+const scoreOrNull = (v: unknown): number | null => (typeof v === "number" && v >= 1 && v <= 5 ? v : null);
+const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/** «زمان دیگر» — default is automatic now; expand only for past entries. */
+function CustomTime({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [open, setOpen] = useState(value !== "");
+  useEffect(() => { if (value) setOpen(true); }, [value]);
+  if (!open) {
+    return (
+      <button type="button" onClick={() => { setOpen(true); onChange(datetimeLocalValue()); }}
+        className="min-h-11 px-3.5 rounded-xl border border-zinc-700 text-zinc-200 text-xs font-semibold">
+        زمان دیگر (ثبت گذشته)
+      </button>
+    );
+  }
+  return (
+    <Field label="زمان ثبت" hint="پیش‌فرض «الان» است؛ فقط برای ثبت دیرهنگام عوضش کن.">
+      <div className="flex gap-2">
+        <input type="datetime-local" dir="ltr" className="input-base flex-1" value={value}
+          onChange={(e) => onChange(e.target.value)} aria-label="زمان ثبت" />
+        <button type="button" onClick={() => { onChange(""); setOpen(false); }}
+          className="shrink-0 min-h-11 px-3.5 rounded-xl border border-zinc-700 text-zinc-200 text-xs font-semibold">
+          الان
+        </button>
+      </div>
+    </Field>
+  );
+}
+
+const tsPayload = (custom: string) => (custom ? { timestamp: fromDatetimeLocal(custom) ?? undefined } : {});
+
+export function CheckInTab({ onToast }: { onToast: Toast }) {
   const [section, setSection] = useState<"sleep" | "meal">("sleep");
+  const [sleepMode, setSleepMode] = useState<SleepMode>("pre_sleep");
+  const [mealMode, setMealMode] = useState<MealMode>("pre_meal");
 
-  // Completely isolated Sleep state
-  const [sleepEnergy, setSleepEnergy] = useState<number>(3);
-  const [sleepStress, setSleepStress] = useState<number>(2);
-  const [sleepQuality, setSleepQuality] = useState<number>(3);
-  const [wakeCount, setWakeCount] = useState("");
+  /* ---- قبل خواب ---- */
+  const [preEnergy, setPreEnergy] = useState<number | null>(null);
+  const [preStress, setPreStress] = useState<number | null>(null);
   const [caffeine, setCaffeine] = useState(false);
   const [screen, setScreen] = useState(false);
-  const [sleepMoods, setSleepMoods] = useState<string[]>([]);
-  const [sleepNote, setSleepNote] = useState("");
-  const [sleepSaving, setSleepSaving] = useState(false);
-  const [sleepLogs, setSleepLogs] = useState<SleepLog[]>([]);
+  const [preMoods, setPreMoods] = useState<string[]>([]);
+  const [preNote, setPreNote] = useState("");
+  const [preTime, setPreTime] = useState("");
 
-  // Completely isolated Meal state
-  const [mealSlot, setMealSlot] = useState<MealLog["meal_slot"]>("lunch");
-  const [mealName, setMealName] = useState("");
-  const [hungerLevel, setHungerLevel] = useState<number>(3);
-  const [fullnessLevel, setFullnessLevel] = useState<number>(4);
-  const [mealEnergy, setMealEnergy] = useState<number>(3);
-  const [mealQuality, setMealQuality] = useState<number>(3);
-  const [mealNote, setMealNote] = useState("");
-  const [mealSaving, setMealSaving] = useState(false);
+  /* ---- بعد خواب (بیداری) ---- */
+  const [postQuality, setPostQuality] = useState<number | null>(null);
+  const [postEnergy, setPostEnergy] = useState<number | null>(null);
+  const [postStress, setPostStress] = useState<number | null>(null);
+  const [postMoods, setPostMoods] = useState<string[]>([]);
+  const [dreams, setDreams] = useState<DreamRow[]>([]);
+  const [awakenings, setAwakenings] = useState<AwakeningRow[]>([]);
+  const [postNote, setPostNote] = useState("");
+  const [postTime, setPostTime] = useState("");
+
+  /* ---- قبل غذا ---- */
+  const [preSlot, setPreSlot] = useState<MealSlot>("lunch");
+  const [preMealName, setPreMealName] = useState("");
+  const [hunger, setHunger] = useState<number | null>(null);
+  const [preMealEnergy, setPreMealEnergy] = useState<number | null>(null);
+  const [intention, setIntention] = useState("");
+  const [preMealNote, setPreMealNote] = useState("");
+  const [preMealTime, setPreMealTime] = useState("");
+
+  /* ---- بعد غذا ---- */
+  const [postSlot, setPostSlot] = useState<MealSlot>("lunch");
+  const [postMealName, setPostMealName] = useState("");
+  const [fullness, setFullness] = useState<number | null>(null);
+  const [attention, setAttention] = useState<number | null>(null);
+  const [distraction, setDistraction] = useState<number | null>(null);
+  const [speed, setSpeed] = useState<number | null>(null);
+  const [satisfaction, setSatisfaction] = useState<number | null>(null);
+  const [mealQuality, setMealQuality] = useState<number | null>(null);
+  const [postMealEnergy, setPostMealEnergy] = useState<number | null>(null);
+  const [postMealNote, setPostMealNote] = useState("");
+  const [postMealTime, setPostMealTime] = useState("");
+
+  const [saving, setSaving] = useState(false);
+  const [editingSleep, setEditingSleep] = useState<SleepRecord | null>(null);
+  const [editingMeal, setEditingMeal] = useState<MealLog | null>(null);
+
+  /* ---- تاریخچه: هر کارت مستقل (allSettled + اسکلتون + تلاش دوباره) ---- */
+  const [sleepLogs, setSleepLogs] = useState<SleepRecord[]>([]);
   const [mealLogs, setMealLogs] = useState<MealLog[]>([]);
+  const [sleepState, setSleepState] = useState<{ loading: boolean; error: string; hasMore: boolean }>({ loading: true, error: "", hasMore: false });
+  const [mealState, setMealState] = useState<{ loading: boolean; error: string; hasMore: boolean }>({ loading: true, error: "", hasMore: false });
 
-  // Phase 2 drafts: survive tab switch / app close; cleared after save.
-  const sleepDirty = sleepNote.trim() !== "" || sleepMoods.length > 0 || wakeCount !== "" || caffeine || screen;
-  const clearSleepDraft = useFormDraft(
-    "checkin-sleep",
-    { sleepEnergy, sleepStress, sleepQuality, wakeCount, caffeine, screen, sleepMoods, sleepNote },
-    sleepDirty,
-    (d) => {
-      if (typeof d.sleepEnergy === "number") setSleepEnergy(d.sleepEnergy);
-      if (typeof d.sleepStress === "number") setSleepStress(d.sleepStress);
-      if (typeof d.sleepQuality === "number") setSleepQuality(d.sleepQuality);
-      if (typeof d.wakeCount === "string") setWakeCount(d.wakeCount);
-      if (typeof d.caffeine === "boolean") setCaffeine(d.caffeine);
-      if (typeof d.screen === "boolean") setScreen(d.screen);
-      if (Array.isArray(d.sleepMoods)) setSleepMoods(d.sleepMoods as string[]);
-      if (typeof d.sleepNote === "string") setSleepNote(d.sleepNote);
-    }
-  );
-  const mealDirty = mealName.trim() !== "" || mealNote.trim() !== "";
-  const clearMealDraft = useFormDraft(
-    "checkin-meal",
-    { mealSlot, mealName, hungerLevel, fullnessLevel, mealEnergy, mealQuality, mealNote },
-    mealDirty,
-    (d) => {
-      if (typeof d.mealSlot === "string") setMealSlot(d.mealSlot as MealLog["meal_slot"]);
-      if (typeof d.mealName === "string") setMealName(d.mealName);
-      if (typeof d.hungerLevel === "number") setHungerLevel(d.hungerLevel);
-      if (typeof d.fullnessLevel === "number") setFullnessLevel(d.fullnessLevel);
-      if (typeof d.mealEnergy === "number") setMealEnergy(d.mealEnergy);
-      if (typeof d.mealQuality === "number") setMealQuality(d.mealQuality);
-      if (typeof d.mealNote === "string") setMealNote(d.mealNote);
-    }
-  );
-
-  const loadHistory = useCallback(async () => {
+  const loadSleep = useCallback(async (beforeId?: number) => {
+    setSleepState((s) => ({ ...s, loading: true, error: "" }));
     try {
-      const [s, m] = await Promise.all([
-        api.get<{ ok: true; items: SleepLog[] }>("/api/sleep?limit=10"),
-        api.get<{ ok: true; items: MealLog[] }>("/api/meals?limit=10"),
-      ]);
-      setSleepLogs(s.items);
-      setMealLogs(m.items);
+      const q = beforeId ? `/api/sleep?limit=${PAGE}&before_id=${beforeId}` : `/api/sleep?limit=${PAGE}`;
+      const r = await api.get<{ ok: true; items: SleepRecord[] }>(q);
+      setSleepLogs((prev) => {
+        const merged = beforeId ? [...prev, ...r.items.filter((x) => !prev.some((p) => p.id === x.id))] : r.items;
+        setSleepState({ loading: false, error: "", hasMore: r.items.length === PAGE && merged.length > (beforeId ? prev.length : 0) });
+        return merged;
+      });
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "خطا در بارگذاری چک‌این‌ها", true);
+      setSleepState((s) => ({ ...s, loading: false, error: err instanceof Error ? err.message : "خطا در بارگذاری خواب" }));
     }
-  }, [onToast]);
+  }, []);
+
+  const loadMeals = useCallback(async (beforeId?: number) => {
+    setMealState((s) => ({ ...s, loading: true, error: "" }));
+    try {
+      const q = beforeId ? `/api/meals?limit=${PAGE}&before_id=${beforeId}` : `/api/meals?limit=${PAGE}`;
+      const r = await api.get<{ ok: true; items: MealLog[] }>(q);
+      setMealLogs((prev) => {
+        const merged = beforeId ? [...prev, ...r.items.filter((x) => !prev.some((p) => p.id === x.id))] : r.items;
+        setMealState({ loading: false, error: "", hasMore: r.items.length === PAGE && merged.length > (beforeId ? prev.length : 0) });
+        return merged;
+      });
+    } catch (err) {
+      setMealState((s) => ({ ...s, loading: false, error: err instanceof Error ? err.message : "خطا در بارگذاری غذا" }));
+    }
+  }, []);
 
   useEffect(() => {
-    loadHistory();
-  }, [loadHistory]);
+    void Promise.allSettled([loadSleep(), loadMeals()]);
+  }, [loadSleep, loadMeals]);
 
-  async function submitSleep(type: "pre_sleep" | "post_sleep") {
-    setSleepSaving(true);
+  /* ---- پیش‌نویس کامل هر پرسشنامه (در حالت ویرایش متوقف) ---- */
+  const preSleepDraft = useFormDraft("checkin-pre-sleep",
+    { preEnergy, preStress, caffeine, screen, preMoods, preNote, preTime },
+    preEnergy !== null || preStress !== null || caffeine || screen || preMoods.length > 0 || preNote.trim() !== "" || preTime !== "",
+    (d) => { setPreEnergy(scoreOrNull(d.preEnergy)); setPreStress(scoreOrNull(d.preStress)); setCaffeine(d.caffeine === true); setScreen(d.screen === true); setPreMoods(strArr(d.preMoods)); if (typeof d.preNote === "string") setPreNote(d.preNote); if (typeof d.preTime === "string") setPreTime(d.preTime); },
+    { paused: editingSleep?.type === "pre_sleep" });
+
+  const postSleepDraft = useFormDraft("checkin-post-sleep",
+    { postQuality, postEnergy, postStress, postMoods, dreams, awakenings, postNote, postTime },
+    postQuality !== null || postEnergy !== null || postStress !== null || postMoods.length > 0 || dreams.length > 0 || awakenings.length > 0 || postNote.trim() !== "" || postTime !== "",
+    (d) => { setPostQuality(scoreOrNull(d.postQuality)); setPostEnergy(scoreOrNull(d.postEnergy)); setPostStress(scoreOrNull(d.postStress)); setPostMoods(strArr(d.postMoods)); if (Array.isArray(d.dreams)) setDreams(d.dreams as DreamRow[]); if (Array.isArray(d.awakenings)) setAwakenings(d.awakenings as AwakeningRow[]); if (typeof d.postNote === "string") setPostNote(d.postNote); if (typeof d.postTime === "string") setPostTime(d.postTime); },
+    { paused: editingSleep?.type === "post_sleep" });
+
+  const preMealDraft = useFormDraft("checkin-pre-meal",
+    { preSlot, preMealName, hunger, preMealEnergy, intention, preMealNote, preMealTime },
+    preMealName.trim() !== "" || hunger !== null || preMealEnergy !== null || intention.trim() !== "" || preMealNote.trim() !== "" || preMealTime !== "",
+    (d) => { if (typeof d.preSlot === "string") setPreSlot(d.preSlot as MealSlot); if (typeof d.preMealName === "string") setPreMealName(d.preMealName); setHunger(scoreOrNull(d.hunger)); setPreMealEnergy(scoreOrNull(d.preMealEnergy)); if (typeof d.intention === "string") setIntention(d.intention); if (typeof d.preMealNote === "string") setPreMealNote(d.preMealNote); if (typeof d.preMealTime === "string") setPreMealTime(d.preMealTime); },
+    { paused: editingMeal?.type === "pre_meal" });
+
+  const postMealDraft = useFormDraft("checkin-post-meal",
+    { postSlot, postMealName, fullness, attention, distraction, speed, satisfaction, mealQuality, postMealEnergy, postMealNote, postMealTime },
+    postMealName.trim() !== "" || fullness !== null || attention !== null || distraction !== null || speed !== null || satisfaction !== null || mealQuality !== null || postMealEnergy !== null || postMealNote.trim() !== "" || postMealTime !== "",
+    (d) => { if (typeof d.postSlot === "string") setPostSlot(d.postSlot as MealSlot); if (typeof d.postMealName === "string") setPostMealName(d.postMealName); setFullness(scoreOrNull(d.fullness)); setAttention(scoreOrNull(d.attention)); setDistraction(scoreOrNull(d.distraction)); setSpeed(scoreOrNull(d.speed)); setSatisfaction(scoreOrNull(d.satisfaction)); setMealQuality(scoreOrNull(d.mealQuality)); setPostMealEnergy(scoreOrNull(d.postMealEnergy)); if (typeof d.postMealNote === "string") setPostMealNote(d.postMealNote); if (typeof d.postMealTime === "string") setPostMealTime(d.postMealTime); },
+    { paused: editingMeal?.type === "post_meal" });
+
+  /* ---- جفت‌های باز برای راهنمای بعد خواب / بعد غذا ---- */
+  const openPreSleep = useMemo(() => sleepLogs.find((s) => s.type === "pre_sleep" && !sleepLogs.some((p) => p.type === "post_sleep" && p.pair_id === s.pair_id)), [sleepLogs]);
+  const openPreMeal = useMemo(() => mealLogs.find((m) => m.type === "pre_meal" && !mealLogs.some((p) => p.type === "post_meal" && p.pair_id === m.pair_id)), [mealLogs]);
+
+  function switchMealMode(mode: MealMode) {
+    setMealMode(mode);
+    if (mode === "post_meal" && openPreMeal && !editingMeal) {
+      if (!postMealName) setPostMealName(openPreMeal.meal_name || "");
+      setPostSlot((openPreMeal.meal_slot === "other" ? "lunch" : openPreMeal.meal_slot) as MealSlot);
+    }
+  }
+
+  /* ---- ارسال ---- */
+  async function submitSleep(skipScores = false) {
+    if (!skipScores) {
+      if (sleepMode === "pre_sleep" && preEnergy === null) return onToast("امتیاز انرژی را انتخاب کن، یا «بدون امتیاز» را بزن", true);
+      if (sleepMode === "post_sleep" && (postQuality === null || postEnergy === null)) return onToast("کیفیت خواب و انرژی بیداری را انتخاب کن، یا «بدون امتیاز» را بزن", true);
+    }
+    const cleanDreams = dreams.filter((d) => d.text.trim() !== "" || d.mood.trim() !== "")
+      .map((d) => ({ text: d.text.trim(), mood: d.mood.trim() }));
+    const cleanAwakenings = awakenings.filter((a) => a.time !== "" || a.duration_minutes !== "" || a.note.trim() !== "")
+      .map((a) => ({ time: a.time || null, duration_minutes: a.duration_minutes === "" ? null : Number(a.duration_minutes), note: a.note.trim() }));
+    // فقط فیلدهای همان لحظه؛ رویا/بیداری هرگز روی قبل خواب نمی‌نشینند.
+    const payload: Record<string, unknown> = sleepMode === "pre_sleep"
+      ? { energy_level: preEnergy, stress_level: preStress, caffeine_before: caffeine, screen_before: screen, mood_tags: preMoods, note: preNote.trim(), ...tsPayload(preTime) }
+      : { quality_score: postQuality, energy_level: postEnergy, stress_level: postStress, mood_tags: postMoods,
+          wake_count: cleanAwakenings.length > 0 ? cleanAwakenings.length : null,
+          dreams: cleanDreams, awakenings: cleanAwakenings, note: postNote.trim(), ...tsPayload(postTime) };
+    setSaving(true);
     try {
-      const res = await api.post<{ duration_minutes: number | null }>("/api/sleep", {
-        type,
-        energy_level: sleepEnergy,
-        stress_level: sleepStress,
-        quality_score: type === "post_sleep" ? sleepQuality : null,
-        wake_count: type === "post_sleep" && wakeCount !== "" ? Number(wakeCount) : null,
-        caffeine_before: type === "pre_sleep" ? caffeine : false,
-        screen_before: type === "pre_sleep" ? screen : false,
-        mood_tags: sleepMoods,
-        note: sleepNote.trim(),
-      });
+      const res = editingSleep
+        ? await api.patch<{ ok: true; duration_minutes?: number | null }>(`/api/sleep/${editingSleep.id}`, payload)
+        : await api.post<{ ok: true; duration_minutes?: number | null }>("/api/sleep", { type: sleepMode, ...payload });
       haptic("success");
-      clearSleepDraft();
-      setSleepNote("");
-      setSleepMoods([]);
-      setWakeCount("");
-      const durMsg = res.duration_minutes ? ` (${formatDuration(res.duration_minutes)})` : "";
-      onToast(type === "pre_sleep" ? "چک‌این قبل خواب ثبت شد" : `چک‌این بیداری ثبت شد${durMsg}`);
-      await loadHistory();
+      if (sleepMode === "pre_sleep") { preSleepDraft(); setPreEnergy(null); setPreStress(null); setCaffeine(false); setScreen(false); setPreMoods([]); setPreNote(""); setPreTime(""); }
+      else { postSleepDraft(); setPostQuality(null); setPostEnergy(null); setPostStress(null); setPostMoods([]); setDreams([]); setAwakenings([]); setPostNote(""); setPostTime(""); }
+      const wasEditing = editingSleep !== null;
+      setEditingSleep(null);
+      if (wasQueued(res)) onToast("آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند");
+      else onToast(wasEditing ? "ویرایش خواب ذخیره شد" : sleepMode === "pre_sleep" ? "چک‌این قبل خواب ثبت شد" : `چک‌این بیداری ثبت شد${res.duration_minutes ? ` (${formatDuration(res.duration_minutes)})` : ""}`);
+      await loadSleep();
     } catch (err) {
       haptic("error");
       onToast(err instanceof Error ? err.message : "خطا در ثبت خواب", true);
-    } finally {
-      setSleepSaving(false);
-    }
+    } finally { setSaving(false); }
   }
 
-  async function submitMeal(type: "pre_meal" | "post_meal") {
-    setMealSaving(true);
+  async function submitMeal(skipScores = false) {
+    if (!skipScores) {
+      if (mealMode === "pre_meal" && hunger === null) return onToast("میزان گرسنگی را انتخاب کن، یا «بدون امتیاز» را بزن", true);
+      if (mealMode === "post_meal" && fullness === null) return onToast("میزان سیری را انتخاب کن، یا «بدون امتیاز» را بزن", true);
+    }
+    const payload: Record<string, unknown> = mealMode === "pre_meal"
+      ? { meal_slot: preSlot, meal_name: preMealName.trim(), hunger_level: hunger, energy_level: preMealEnergy, intention: intention.trim(), note: preMealNote.trim(), ...tsPayload(preMealTime) }
+      : { meal_slot: postSlot, meal_name: postMealName.trim(), fullness_level: fullness, attention_level: attention, distraction_level: distraction, eating_speed: speed, satisfaction_level: satisfaction, quality_score: mealQuality, energy_level: postMealEnergy, note: postMealNote.trim(), ...tsPayload(postMealTime) };
+    setSaving(true);
     try {
-      await api.post("/api/meals", {
-        type,
-        meal_slot: mealSlot,
-        meal_name: mealName.trim(),
-        hunger_level: type === "pre_meal" ? hungerLevel : null,
-        fullness_level: type === "post_meal" ? fullnessLevel : null,
-        energy_level: mealEnergy,
-        quality_score: type === "post_meal" ? mealQuality : null,
-        note: mealNote.trim(),
-      });
+      const res = editingMeal
+        ? await api.patch("/api/meals/" + editingMeal.id, payload)
+        : await api.post("/api/meals", { type: mealMode, ...payload });
       haptic("success");
-      clearMealDraft();
-      setMealNote("");
-      if (type === "post_meal") setMealName("");
-      onToast(type === "pre_meal" ? "چک‌این قبل غذا ثبت شد" : "چک‌این بعد غذا ثبت شد");
-      await loadHistory();
+      if (mealMode === "pre_meal") { preMealDraft(); setPreMealName(""); setHunger(null); setPreMealEnergy(null); setIntention(""); setPreMealNote(""); setPreMealTime(""); }
+      else { postMealDraft(); setPostMealName(""); setFullness(null); setAttention(null); setDistraction(null); setSpeed(null); setSatisfaction(null); setMealQuality(null); setPostMealEnergy(null); setPostMealNote(""); setPostMealTime(""); }
+      const wasEditing = editingMeal !== null;
+      setEditingMeal(null);
+      onToast(wasQueued(res) ? "آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند" : wasEditing ? "ویرایش غذا ذخیره شد" : mealMode === "pre_meal" ? "چک‌این قبل غذا ثبت شد" : "چک‌این بعد غذا ثبت شد");
+      await loadMeals();
     } catch (err) {
       haptic("error");
       onToast(err instanceof Error ? err.message : "خطا در ثبت غذا", true);
-    } finally {
-      setMealSaving(false);
-    }
+    } finally { setSaving(false); }
   }
 
-  async function deleteSleep(id: number) {
+  /* ---- ویرایش / حذف با بازگردانی ---- */
+  function editSleep(s: SleepRecord) {
+    setSection("sleep"); setSleepMode(s.type); setEditingSleep(s);
+    if (s.type === "pre_sleep") {
+      setPreEnergy(s.energy_level); setPreStress(s.stress_level); setCaffeine(!!s.caffeine_before);
+      setScreen(!!s.screen_before); setPreMoods(s.mood_tags ?? []); setPreNote(s.note ?? ""); setPreTime(datetimeLocalValue(s.timestamp));
+    } else {
+      setPostQuality(s.quality_score); setPostEnergy(s.energy_level); setPostStress(s.stress_level);
+      setPostMoods(s.mood_tags ?? []); setPostNote(s.note ?? ""); setPostTime(datetimeLocalValue(s.timestamp));
+      setDreams(s.dreams?.length ? s.dreams.map((d) => ({ text: d.text ?? "", mood: d.mood ?? "" }))
+        : s.dream_text || s.dream_mood ? [{ text: s.dream_text ?? "", mood: s.dream_mood ?? "" }] : []);
+      setAwakenings(s.awakenings?.length ? s.awakenings.map((a) => ({ time: a.time ?? "", duration_minutes: a.duration_minutes == null ? "" : String(a.duration_minutes), note: a.note ?? "" }))
+        : s.awakenings_note ? [{ time: "", duration_minutes: "", note: s.awakenings_note }] : []);
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function editMeal(m: MealLog) {
+    setSection("meal"); setMealMode(m.type); setEditingMeal(m);
+    const slot = (m.meal_slot === "other" ? "lunch" : m.meal_slot) as MealSlot;
+    if (m.type === "pre_meal") {
+      setPreSlot(slot); setPreMealName(m.meal_name ?? ""); setHunger(m.hunger_level);
+      setPreMealEnergy(m.energy_level); setIntention(m.intention ?? ""); setPreMealNote(m.note ?? ""); setPreMealTime(datetimeLocalValue(m.timestamp));
+    } else {
+      setPostSlot(slot); setPostMealName(m.meal_name ?? ""); setFullness(m.fullness_level);
+      setAttention(m.attention_level ?? null); setDistraction(m.distraction_level ?? null); setSpeed(m.eating_speed ?? null);
+      setSatisfaction(m.satisfaction_level ?? null); setMealQuality(m.quality_score); setPostMealEnergy(m.energy_level);
+      setPostMealNote(m.note ?? ""); setPostMealTime(datetimeLocalValue(m.timestamp));
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  async function deleteSleep(s: SleepRecord) {
+    setSleepLogs((prev) => prev.filter((x) => x.id !== s.id));
     try {
-      await api.del(`/api/sleep/${id}`);
-      setSleepLogs((prev) => prev.filter((x) => x.id !== id));
+      await api.del(`/api/sleep/${s.id}`);
+      haptic("light");
+      onToast("رکورد خواب حذف شد", false, () => {
+        void api.post(`/api/restore/sleep/${s.id}`).then(() => loadSleep())
+          .catch((e) => onToast(e instanceof Error ? e.message : "بازگردانی نشد", true));
+      });
     } catch (err) {
+      setSleepLogs((prev) => [s, ...prev]);
       onToast(err instanceof Error ? err.message : "خطا در حذف", true);
     }
   }
 
-  async function deleteMeal(id: number) {
+  async function deleteMeal(m: MealLog) {
+    setMealLogs((prev) => prev.filter((x) => x.id !== m.id));
     try {
-      await api.del(`/api/meals/${id}`);
-      setMealLogs((prev) => prev.filter((x) => x.id !== id));
+      await api.del(`/api/meals/${m.id}`);
+      haptic("light");
+      onToast("رکورد غذا حذف شد", false, () => {
+        void api.post(`/api/restore/meals/${m.id}`).then(() => loadMeals())
+          .catch((e) => onToast(e instanceof Error ? e.message : "بازگردانی نشد", true));
+      });
     } catch (err) {
+      setMealLogs((prev) => [m, ...prev]);
       onToast(err instanceof Error ? err.message : "خطا در حذف", true);
     }
   }
+
+  const toggleMood = (setter: React.Dispatch<React.SetStateAction<string[]>>) =>
+    (v: string) => setter((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]));
+
+  const slotPicker = (value: MealSlot, set: (s: MealSlot) => void) => (
+    <div className="space-y-1.5">
+      <div className="text-xs font-medium text-zinc-300">وعده</div>
+      <div className="grid grid-cols-3 gap-1.5">
+        {MEAL_SLOTS.map((slot) => (
+          <button key={slot.value} type="button" aria-pressed={value === slot.value} onClick={() => set(slot.value)}
+            className={`min-h-11 rounded-xl text-xs font-semibold border ${value === slot.value ? "bg-amber-600/25 border-amber-400 text-amber-100" : "bg-zinc-950/60 border-zinc-700/80 text-zinc-300"}`}>
+            {slot.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
+  const submitRow = (label: string, variant: "primary" | "sky" | "warning" | "success", submit: (skip: boolean) => void, editing: boolean, cancel: () => void) => (
+    <div className="space-y-2">
+      <SubmitButton variant={variant} loading={saving} onClick={() => submit(false)}>
+        {editing ? "ذخیره ویرایش" : label}
+      </SubmitButton>
+      <div className="flex gap-2">
+        <button type="button" onClick={() => submit(true)} disabled={saving}
+          className="flex-1 min-h-11 rounded-xl border border-zinc-700 text-zinc-200 text-xs font-semibold disabled:opacity-50">
+          بدون امتیاز ثبت کن
+        </button>
+        {editing && (
+          <button type="button" onClick={cancel}
+            className="flex-1 min-h-11 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold">
+            لغو ویرایش
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  const recordActions = (onEdit: () => void, onDelete: () => void) => (
+    <div className="flex shrink-0 gap-1.5">
+      <button type="button" onClick={onEdit} aria-label="ویرایش رکورد"
+        className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-100 inline-flex items-center gap-1 text-xs font-semibold">
+        <Pencil className="w-4 h-4" /> ویرایش
+      </button>
+      <button type="button" onClick={onDelete} aria-label="حذف رکورد"
+        className="min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-200 inline-flex items-center gap-1 text-xs font-semibold">
+        <Trash2 className="w-4 h-4" /> حذف
+      </button>
+    </div>
+  );
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-2 card p-1.5">
-        <button
-          type="button"
-          onClick={() => setSection("sleep")}
-          className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-            section === "sleep" ? "bg-indigo-600 text-white" : "text-zinc-400"
-          }`}
-        >
-          <Moon className="w-4 h-4" /> خواب
-        </button>
-        <button
-          type="button"
-          onClick={() => setSection("meal")}
-          className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-            section === "meal" ? "bg-amber-600 text-white" : "text-zinc-400"
-          }`}
-        >
-          <Utensils className="w-4 h-4" /> تغذیه
-        </button>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-base font-extrabold">🌙 خواب و غذا</h2>
+        <SectionSettings title="خواب و غذا" onToast={onToast}
+          groups={[{ title: "قرص‌ها", source: "app", kind: "pill" }, { title: "مکمل‌ها", source: "app", kind: "supplement" }]}
+          defaults={[{ key: "water_goal", label: "هدف لیوان آب روزانه" }, { key: "timezone", label: "منطقه زمانی", type: "timezone" }]} />
       </div>
+
+      <Segmented label="بخش" value={section} onChange={setSection}
+        options={[{ value: "sleep", label: "🌙 خواب" }, { value: "meal", label: "🍽 تغذیه" }]} />
 
       {section === "sleep" ? (
         <>
-          <div className="card p-4 space-y-3.5">
-            <SectionTitle>چک‌این خواب (قبل / بعد جفت‌شده)</SectionTitle>
-            <ScorePicker label="سطح انرژی / سرحالی" value={sleepEnergy} onChange={setSleepEnergy} color="indigo" />
-            <ScorePicker label="سطح استرس" value={sleepStress} onChange={setSleepStress} color="rose" />
-            <ScorePicker label="کیفیت خواب (برای بیداری)" value={sleepQuality} onChange={setSleepQuality} color="sky" />
+          <Segmented label="پرسشنامه خواب" value={sleepMode} color="sky"
+            onChange={(m) => { setSleepMode(m); setEditingSleep(null); }}
+            options={[{ value: "pre_sleep", label: "قبل خواب" }, { value: "post_sleep", label: "بعد خواب (بیداری)" }]} />
 
-            <div className="flex flex-wrap gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => setCaffeine(!caffeine)}
-                className={`px-3 py-1.5 rounded-lg border ${
-                  caffeine ? "bg-amber-600/20 border-amber-500 text-amber-200" : "bg-zinc-950 border-zinc-800 text-zinc-400"
-                }`}
-              >
-                کافئین قبل خواب
-              </button>
-              <button
-                type="button"
-                onClick={() => setScreen(!screen)}
-                className={`px-3 py-1.5 rounded-lg border ${
-                  screen ? "bg-rose-600/20 border-rose-500 text-rose-200" : "bg-zinc-950 border-zinc-800 text-zinc-400"
-                }`}
-              >
-                صفحه‌نمایش قبل خواب
-              </button>
-              <input
-                dir="ltr"
-                inputMode="numeric"
-                placeholder="تعداد بیداری"
-                value={wakeCount}
-                onChange={(e) => setWakeCount(e.target.value)}
-                className="input-base w-28 py-1.5 text-xs text-center"
-              />
+          {sleepMode === "pre_sleep" ? (
+            <div className="card p-4 space-y-3.5">
+              <SectionTitle>{editingSleep ? "ویرایش قبل خواب" : "قبل خواب"}</SectionTitle>
+              <ScorePicker label="سطح انرژی / خستگی" required value={preEnergy} onChange={setPreEnergy} onClear={() => setPreEnergy(null)} color="indigo" />
+              <ScorePicker label="سطح استرس" value={preStress} onChange={setPreStress} onClear={() => setPreStress(null)} color="rose" />
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-zinc-300">قبل خواب</div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button type="button" aria-pressed={caffeine} onClick={() => setCaffeine(!caffeine)}
+                    className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${caffeine ? "bg-amber-600/25 border-amber-400 text-amber-100" : "bg-zinc-950/60 border-zinc-700/80 text-zinc-300"}`}>
+                    کافئین خوردم
+                  </button>
+                  <button type="button" aria-pressed={screen} onClick={() => setScreen(!screen)}
+                    className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${screen ? "bg-rose-600/25 border-rose-400 text-rose-100" : "bg-zinc-950/60 border-zinc-700/80 text-zinc-300"}`}>
+                    صفحه‌نمایش داشتم
+                  </button>
+                </div>
+              </div>
+              <ChipMultiSelect label="حال‌وهوا" options={SLEEP_MOODS} selected={preMoods} onToggle={toggleMood(setPreMoods)} />
+              <Field label="نیت / یادداشت کوتاه">
+                <input className="input-base" placeholder="مثلاً فردا ۷ بیدار می‌شم" value={preNote} onChange={(e) => setPreNote(e.target.value)} />
+              </Field>
+              <CustomTime value={preTime} onChange={setPreTime} />
+              <DraftIndicator dirty={preSleepDraft.dirty} restored={preSleepDraft.restored} />
+              {submitRow("ثبت قبل خواب", "primary", submitSleep, editingSleep?.type === "pre_sleep", () => setEditingSleep(null))}
             </div>
+          ) : (
+            <div className="card p-4 space-y-3.5">
+              <SectionTitle>{editingSleep ? "ویرایش بیداری" : "بعد خواب (بیداری)"}</SectionTitle>
+              {openPreSleep && !editingSleep && (
+                <p className="text-xs text-zinc-300">قبل خواب: {formatDateShort(openPreSleep.timestamp)}، {formatTime(openPreSleep.timestamp)}
+                  {" "}• تا الان حدود {formatDuration(Math.max(0, Math.round((Date.now() - new Date(openPreSleep.timestamp).getTime()) / 60000)))}</p>
+              )}
+              <ScorePicker label="کیفیت خواب" required value={postQuality} onChange={setPostQuality} onClear={() => setPostQuality(null)} color="sky" />
+              <ScorePicker label="انرژی هنگام بیداری" required value={postEnergy} onChange={setPostEnergy} onClear={() => setPostEnergy(null)} color="indigo" />
+              <ScorePicker label="سطح استرس" value={postStress} onChange={setPostStress} onClear={() => setPostStress(null)} color="rose" />
+              <ChipMultiSelect label="حال‌وهوا" options={SLEEP_MOODS} selected={postMoods} onToggle={toggleMood(setPostMoods)} />
 
-            <ChipMultiSelect
-              options={SLEEP_MOODS}
-              selected={sleepMoods}
-              onToggle={(v) => setSleepMoods((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]))}
-            />
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-zinc-300">رویا (اختیاری)</div>
+                {dreams.map((d, i) => (
+                  <div key={i} className="glass-row rounded-2xl p-3 space-y-2">
+                    <Field label={`رویای ${i + 1}`}>
+                      <textarea className="input-base" rows={2} placeholder="رویا چه بود؟" value={d.text}
+                        onChange={(e) => setDreams(dreams.map((x, j) => (j === i ? { ...x, text: e.target.value } : x)))} />
+                    </Field>
+                    <Field label="حس رویا">
+                      <input className="input-base" placeholder="مثلاً آرام، عجیب، ترسناک" value={d.mood}
+                        onChange={(e) => setDreams(dreams.map((x, j) => (j === i ? { ...x, mood: e.target.value } : x)))} />
+                    </Field>
+                    <button type="button" onClick={() => setDreams(dreams.filter((_, j) => j !== i))}
+                      className="min-h-11 px-3 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center gap-1">
+                      <X className="w-4 h-4" /> حذف این رویا
+                    </button>
+                  </div>
+                ))}
+                <button type="button" onClick={() => setDreams([...dreams, { text: "", mood: "" }])}
+                  className="w-full min-h-11 rounded-xl border border-dashed border-zinc-600 text-zinc-200 text-sm font-semibold inline-flex items-center justify-center gap-1.5">
+                  <Plus className="w-4 h-4" /> افزودن رویا
+                </button>
+              </div>
 
-            <input
-              placeholder="یادداشت خواب..."
-              value={sleepNote}
-              onChange={(e) => setSleepNote(e.target.value)}
-              className="input-base"
-            />
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-zinc-300">بیداری وسط خواب (اختیاری)</div>
+                {awakenings.map((a, i) => (
+                  <div key={i} className="glass-row rounded-2xl p-3 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Field label="ساعت تقریبی">
+                        <input type="time" dir="ltr" className="input-base" value={a.time} aria-label="ساعت تقریبی بیداری"
+                          onChange={(e) => setAwakenings(awakenings.map((x, j) => (j === i ? { ...x, time: e.target.value } : x)))} />
+                      </Field>
+                      <Field label="مدت بیدار ماندن (دقیقه)">
+                        <input dir="ltr" inputMode="numeric" className="input-base" placeholder="مثلاً ۱۵" value={a.duration_minutes}
+                          onChange={(e) => setAwakenings(awakenings.map((x, j) => (j === i ? { ...x, duration_minutes: e.target.value } : x)))} />
+                      </Field>
+                    </div>
+                    <Field label="یادداشت بیداری">
+                      <input className="input-base" placeholder="اختیاری" value={a.note}
+                        onChange={(e) => setAwakenings(awakenings.map((x, j) => (j === i ? { ...x, note: e.target.value } : x)))} />
+                    </Field>
+                    <button type="button" onClick={() => setAwakenings(awakenings.filter((_, j) => j !== i))}
+                      className="min-h-11 px-3 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center gap-1">
+                      <X className="w-4 h-4" /> حذف این بیداری
+                    </button>
+                  </div>
+                ))}
+                <button type="button" onClick={() => setAwakenings([...awakenings, { time: "", duration_minutes: "", note: "" }])}
+                  className="w-full min-h-11 rounded-xl border border-dashed border-zinc-600 text-zinc-200 text-sm font-semibold inline-flex items-center justify-center gap-1.5">
+                  <Plus className="w-4 h-4" /> افزودن بیداری
+                </button>
+              </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <SubmitButton variant="primary" loading={sleepSaving} onClick={() => submitSleep("pre_sleep")}>
-                ثبت قبل از خواب
-              </SubmitButton>
-              <SubmitButton variant="sky" loading={sleepSaving} onClick={() => submitSleep("post_sleep")}>
-                ثبت بیداری
-              </SubmitButton>
+              <Field label="یادداشت بیداری">
+                <input className="input-base" placeholder="اختیاری" value={postNote} onChange={(e) => setPostNote(e.target.value)} />
+              </Field>
+              <CustomTime value={postTime} onChange={setPostTime} />
+              <DraftIndicator dirty={postSleepDraft.dirty} restored={postSleepDraft.restored} />
+              {submitRow("ثبت بیداری", "sky", submitSleep, editingSleep?.type === "post_sleep", () => setEditingSleep(null))}
             </div>
-          </div>
+          )}
 
           <div className="space-y-2">
             <SectionTitle>آخرین لاگ‌های خواب</SectionTitle>
-            {sleepLogs.map((s) => (
-              <div key={s.id} className="card p-3 flex items-center justify-between text-xs">
-                <div>
-                  <div className="font-semibold flex items-center gap-2">
-                    <span className={s.type === "pre_sleep" ? "text-indigo-300" : "text-sky-300"}>
-                      {s.type === "pre_sleep" ? "قبل خواب" : "بیداری"}
-                    </span>
-                    <span className="text-zinc-500">{s.local_date} • {formatTimeTehran(s.timestamp)}</span>
+            {sleepState.loading && sleepLogs.length === 0 ? <Skeleton rows={3} />
+              : sleepState.error && sleepLogs.length === 0 ? <ErrorCard message={sleepState.error} onRetry={() => loadSleep()} />
+              : sleepLogs.length === 0 ? <EmptyState title="هنوز لاگ خوابی نیست" hint="اولین چک‌این قبل خواب یا بیداری را همین بالا ثبت کن." />
+              : sleepLogs.map((s) => (
+                <div key={s.id} className="card p-3.5 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                      <span className={s.type === "pre_sleep" ? "text-indigo-300" : "text-sky-300"}>
+                        {s.type === "pre_sleep" ? "قبل خواب" : "بیداری"}
+                      </span>
+                      <span className="text-zinc-300 text-xs">{formatDateShort(s.timestamp)}، {formatTime(s.timestamp)}</span>
+                    </div>
+                    <div className="text-xs text-zinc-300 mt-1 tabular-nums leading-6">
+                      انرژی: {s.energy_level ?? "—"}/5 • استرس: {s.stress_level ?? "—"}/5
+                      {s.quality_score ? ` • کیفیت: ${s.quality_score}/5` : ""}
+                      {s.duration_minutes ? ` • مدت: ${formatDuration(s.duration_minutes)}` : ""}
+                      {s.wake_count ? ` • بیداری: ${s.wake_count}` : ""}
+                    </div>
+                    {(s.dreams?.length ? s.dreams.map((d) => d.text).filter(Boolean).join("؛ ") : s.dream_text) && (
+                      <div className="text-xs text-zinc-400 mt-0.5 leading-6">رویا: {s.dreams?.length ? s.dreams.map((d) => d.text).filter(Boolean).join("؛ ") : s.dream_text}</div>
+                    )}
+                    {s.note && <div className="text-xs text-zinc-400 mt-0.5 leading-6">{s.note}</div>}
                   </div>
-                  <div className="text-zinc-400 mt-1 tabular-nums">
-                    انرژی: {s.energy_level ?? "—"}/5 • استرس: {s.stress_level ?? "—"}/5
-                    {s.duration_minutes ? ` • مدت: ${formatDuration(s.duration_minutes)}` : ""}
-                  </div>
-                  {s.note && <div className="text-zinc-500 mt-0.5">{s.note}</div>}
+                  {recordActions(() => editSleep(s), () => deleteSleep(s))}
                 </div>
-                <button type="button" onClick={() => deleteSleep(s.id)} className="p-1.5 text-zinc-500 hover:text-rose-400">
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
+              ))}
+            {sleepState.error && sleepLogs.length > 0 && <ErrorCard message={sleepState.error} onRetry={() => loadSleep()} />}
+            {sleepState.hasMore && (
+              <button type="button" disabled={sleepState.loading}
+                onClick={() => loadSleep(sleepLogs[sleepLogs.length - 1]?.id)}
+                className="w-full min-h-11 rounded-xl border border-zinc-700 text-zinc-100 text-sm font-semibold disabled:opacity-50">
+                {sleepState.loading ? "در حال بارگذاری..." : "نمایش بیشتر"}
+              </button>
+            )}
           </div>
         </>
       ) : (
         <>
-          <div className="card p-4 space-y-3.5">
-            <SectionTitle>چک‌این تغذیه (قبل / بعد جفت‌شده)</SectionTitle>
-            <div className="grid grid-cols-3 gap-1.5">
-              {MEAL_SLOTS.map((slot) => (
-                <button
-                  key={slot.value}
-                  type="button"
-                  onClick={() => setMealSlot(slot.value)}
-                  className={`py-1.5 rounded-lg text-[11px] font-medium border ${
-                    mealSlot === slot.value
-                      ? "bg-amber-600/20 border-amber-500 text-amber-200"
-                      : "bg-zinc-950 border-zinc-800 text-zinc-400"
-                  }`}
-                >
-                  {slot.label}
-                </button>
-              ))}
+          <Segmented label="پرسشنامه غذا" value={mealMode} color="amber"
+            onChange={(m) => { switchMealMode(m); setEditingMeal(null); }}
+            options={[{ value: "pre_meal", label: "قبل غذا" }, { value: "post_meal", label: "بعد غذا" }]} />
+
+          {mealMode === "pre_meal" ? (
+            <div className="card p-4 space-y-3.5">
+              <SectionTitle>{editingMeal ? "ویرایش قبل غذا" : "قبل غذا"}</SectionTitle>
+              {slotPicker(preSlot, setPreSlot)}
+              <Field label="نام غذا">
+                <input className="input-base" placeholder="مثلاً مرغ و برنج" value={preMealName} onChange={(e) => setPreMealName(e.target.value)} />
+              </Field>
+              <ScorePicker label="میزان گرسنگی" required value={hunger} onChange={setHunger} onClear={() => setHunger(null)} color="amber" />
+              <ScorePicker label="سطح انرژی فعلی" value={preMealEnergy} onChange={setPreMealEnergy} onClear={() => setPreMealEnergy(null)} color="indigo" />
+              <Field label="نیت قبل غذا">
+                <input className="input-base" placeholder="چرا و چقدر می‌خواهم بخورم؟" value={intention} onChange={(e) => setIntention(e.target.value)} />
+              </Field>
+              <Field label="یادداشت">
+                <input className="input-base" placeholder="اختیاری" value={preMealNote} onChange={(e) => setPreMealNote(e.target.value)} />
+              </Field>
+              <CustomTime value={preMealTime} onChange={setPreMealTime} />
+              <DraftIndicator dirty={preMealDraft.dirty} restored={preMealDraft.restored} />
+              {submitRow("ثبت قبل غذا", "warning", submitMeal, editingMeal?.type === "pre_meal", () => setEditingMeal(null))}
             </div>
-            <input
-              placeholder="نام وعده (مثلاً مرغ و برنج)"
-              value={mealName}
-              onChange={(e) => setMealName(e.target.value)}
-              className="input-base"
-            />
-            <ScorePicker label="میزان گرسنگی (قبل غذا)" value={hungerLevel} onChange={setHungerLevel} color="amber" />
-            <ScorePicker label="میزان سیری (بعد غذا)" value={fullnessLevel} onChange={setFullnessLevel} color="emerald" />
-            <ScorePicker label="سطح انرژی فعلی" value={mealEnergy} onChange={setMealEnergy} color="indigo" />
-            <ScorePicker label="کیفیت / سلامت وعده" value={mealQuality} onChange={setMealQuality} color="sky" />
-            <input
-              placeholder="یادداشت تغذیه..."
-              value={mealNote}
-              onChange={(e) => setMealNote(e.target.value)}
-              className="input-base"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <SubmitButton variant="warning" loading={mealSaving} onClick={() => submitMeal("pre_meal")}>
-                قبل از غذا
-              </SubmitButton>
-              <SubmitButton variant="success" loading={mealSaving} onClick={() => submitMeal("post_meal")}>
-                بعد از غذا
-              </SubmitButton>
+          ) : (
+            <div className="card p-4 space-y-3.5">
+              <SectionTitle>{editingMeal ? "ویرایش بعد غذا" : "بعد غذا"}</SectionTitle>
+              {openPreMeal && !editingMeal && (
+                <p className="text-xs text-zinc-300">وعده قبل: {slotLabel(openPreMeal.meal_slot)}
+                  {openPreMeal.meal_name ? ` — ${openPreMeal.meal_name}` : ""}، {formatTime(openPreMeal.timestamp)}</p>
+              )}
+              {slotPicker(postSlot, setPostSlot)}
+              <Field label="نام غذا">
+                <input className="input-base" placeholder="مثلاً مرغ و برنج" value={postMealName} onChange={(e) => setPostMealName(e.target.value)} />
+              </Field>
+              <ScorePicker label="میزان سیری" required value={fullness} onChange={setFullness} onClear={() => setFullness(null)} color="emerald" />
+              <ScorePicker label="توجه به طعم و بدن هنگام غذا" value={attention} onChange={setAttention} onClear={() => setAttention(null)} color="emerald" />
+              <ScorePicker label="حواس‌پرتی (گوشی، فکر، عجله)" value={distraction} onChange={setDistraction} onClear={() => setDistraction(null)} color="rose" />
+              <ScorePicker label="سرعت خوردن (۵ = خیلی سریع)" value={speed} onChange={setSpeed} onClear={() => setSpeed(null)} color="amber" />
+              <ScorePicker label="رضایت بعد غذا" value={satisfaction} onChange={setSatisfaction} onClear={() => setSatisfaction(null)} color="sky" />
+              <ScorePicker label="کیفیت / سلامت وعده" value={mealQuality} onChange={setMealQuality} onClear={() => setMealQuality(null)} color="sky" />
+              <ScorePicker label="انرژی بعد غذا" value={postMealEnergy} onChange={setPostMealEnergy} onClear={() => setPostMealEnergy(null)} color="indigo" />
+              <Field label="یادداشت">
+                <input className="input-base" placeholder="اختیاری" value={postMealNote} onChange={(e) => setPostMealNote(e.target.value)} />
+              </Field>
+              <CustomTime value={postMealTime} onChange={setPostMealTime} />
+              <DraftIndicator dirty={postMealDraft.dirty} restored={postMealDraft.restored} />
+              {submitRow("ثبت بعد غذا", "success", submitMeal, editingMeal?.type === "post_meal", () => setEditingMeal(null))}
             </div>
-          </div>
+          )}
 
           <div className="space-y-2">
             <SectionTitle>آخرین لاگ‌های تغذیه</SectionTitle>
-            {mealLogs.map((m) => (
-              <div key={m.id} className="card p-3 flex items-center justify-between text-xs">
-                <div>
-                  <div className="font-semibold flex items-center gap-2">
-                    <span className={m.type === "pre_meal" ? "text-amber-300" : "text-emerald-300"}>
-                      {m.type === "pre_meal" ? "قبل غذا" : "بعد غذا"}
-                    </span>
-                    <span className="text-zinc-200">{m.meal_name || m.meal_slot}</span>
-                    <span className="text-zinc-500">{formatTimeTehran(m.timestamp)}</span>
+            {mealState.loading && mealLogs.length === 0 ? <Skeleton rows={3} />
+              : mealState.error && mealLogs.length === 0 ? <ErrorCard message={mealState.error} onRetry={() => loadMeals()} />
+              : mealLogs.length === 0 ? <EmptyState title="هنوز لاگ غذایی نیست" hint="اولین چک‌این قبل یا بعد غذا را همین بالا ثبت کن." />
+              : mealLogs.map((m) => (
+                <div key={m.id} className="card p-3.5 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                      <span className={m.type === "pre_meal" ? "text-amber-300" : "text-emerald-300"}>
+                        {m.type === "pre_meal" ? "قبل غذا" : "بعد غذا"}
+                      </span>
+                      <span className="text-zinc-100">{m.meal_name || slotLabel(m.meal_slot)}</span>
+                      <span className="text-zinc-300 text-xs">{formatDateShort(m.timestamp)}، {formatTime(m.timestamp)}</span>
+                    </div>
+                    <div className="text-xs text-zinc-300 mt-1 tabular-nums leading-6">
+                      انرژی: {m.energy_level ?? "—"}/5
+                      {m.hunger_level ? ` • گرسنگی: ${m.hunger_level}/5` : ""}
+                      {m.fullness_level ? ` • سیری: ${m.fullness_level}/5` : ""}
+                      {m.attention_level ? ` • توجه: ${m.attention_level}/5` : ""}
+                      {m.satisfaction_level ? ` • رضایت: ${m.satisfaction_level}/5` : ""}
+                    </div>
+                    {m.note && <div className="text-xs text-zinc-400 mt-0.5 leading-6">{m.note}</div>}
                   </div>
-                  <div className="text-zinc-400 mt-1 tabular-nums">
-                    انرژی: {m.energy_level ?? "—"}/5
-                    {m.hunger_level ? ` • گرسنگی: ${m.hunger_level}/5` : ""}
-                    {m.fullness_level ? ` • سیری: ${m.fullness_level}/5` : ""}
-                  </div>
+                  {recordActions(() => editMeal(m), () => deleteMeal(m))}
                 </div>
-                <button type="button" onClick={() => deleteMeal(m.id)} className="p-1.5 text-zinc-500 hover:text-rose-400">
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
+              ))}
+            {mealState.error && mealLogs.length > 0 && <ErrorCard message={mealState.error} onRetry={() => loadMeals()} />}
+            {mealState.hasMore && (
+              <button type="button" disabled={mealState.loading}
+                onClick={() => loadMeals(mealLogs[mealLogs.length - 1]?.id)}
+                className="w-full min-h-11 rounded-xl border border-zinc-700 text-zinc-100 text-sm font-semibold disabled:opacity-50">
+                {mealState.loading ? "در حال بارگذاری..." : "نمایش بیشتر"}
+              </button>
+            )}
           </div>
         </>
       )}

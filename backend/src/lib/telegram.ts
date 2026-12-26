@@ -1,3 +1,5 @@
+import { errorFields, logEvent } from "./log.ts";
+
 export function escapeHtml(input: string): string {
   return input
     .replace(/&/g, "&amp;")
@@ -24,12 +26,12 @@ export async function sendTelegramMessage(
       }),
     });
     if (!res.ok) {
-      console.error("Telegram sendMessage failed:", res.status, await res.text());
+      logEvent("error", "telegram_send_message_failed", { status: res.status });
       return false;
     }
     return true;
   } catch (err) {
-    console.error("Telegram sendMessage exception:", err);
+    logEvent("error", "telegram_send_message_exception", errorFields(err));
     return false;
   }
 }
@@ -54,12 +56,12 @@ export async function sendTelegramDocument(
       body: form,
     });
     if (!res.ok) {
-      console.error("Telegram sendDocument failed:", res.status, await res.text());
+      logEvent("error", "telegram_send_document_failed", { status: res.status });
       return false;
     }
     return true;
   } catch (err) {
-    console.error("Telegram sendDocument exception:", err);
+    logEvent("error", "telegram_send_document_exception", errorFields(err));
     return false;
   }
 }

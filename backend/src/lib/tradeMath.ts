@@ -1,4 +1,4 @@
-import type { TradeSide } from "../types";
+import type { TradeSide } from "../types.ts";
 
 export interface PlannedTradeMetrics {
   orderValueUsdt: number;

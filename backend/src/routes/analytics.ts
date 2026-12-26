@@ -1,7 +1,7 @@
-import type { Currency, Env } from "../types";
-import { parseJsonSafe } from "../lib/errors";
-import { addDaysToLocalDate, isValidIsoDateString, toLocalDate } from "../lib/time";
-import { round } from "../lib/tradeMath";
+import type { Currency, Env } from "../types.ts";
+import { parseJsonSafe } from "../lib/errors.ts";
+import { addDaysToLocalDate, isValidIsoDateString, toLocalDate } from "../lib/time.ts";
+import { round } from "../lib/tradeMath.ts";
 import {
   DEFAULT_AI_DATA_LEVEL,
   dateRange,
@@ -12,7 +12,7 @@ import {
   type AiDataLevel,
   type MealTagInput,
   type SleepRowLike,
-} from "../lib/aiData";
+} from "../lib/aiData.ts";
 
 export async function getTodaySummary(env: Env, tz: string) {
   const today = toLocalDate(new Date(), tz);

@@ -1,9 +1,70 @@
 import { z } from "zod";
-import { AppError } from "./errors";
+import { AppError } from "./errors.ts";
+import { isValidIsoDateString, isValidTimeZone } from "./time.ts";
 
 const scoreSchema = z.number().int().min(1).max(5);
-const isoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "تاریخ باید به فرمت YYYY-MM-DD باشد");
-const isoDateTimeSchema = z.string().min(10).max(40);
+
+const isoDateSchema = z
+  .string()
+  .refine(isValidIsoDateString, "تاریخ باید تاریخ معتبر به فرمت YYYY-MM-DD باشد");
+
+/**
+ * Real ISO-8601 timestamp validation (BE-08).
+ * Accepted: `YYYY-MM-DD` (UTC midnight) or a full datetime WITH offset/Z,
+ * e.g. `2026-12-25T19:40:00.000Z` / `2026-12-25T23:10:00+03:30`.
+ * Naive datetimes (no offset) are rejected: their timezone is ambiguous.
+ * The frontend must send `new Date(value).toISOString()`.
+ * Rejects invalid calendar dates, >10 minutes in the future (clock skew),
+ * and absurd past (< 2000-01-01). Output is normalized to UTC ISO.
+ */
+const ISO_TS_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(Z|[+-]\d{2}:\d{2}))?$/;
+const MAX_FUTURE_MS = 10 * 60 * 1000;
+const MIN_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+
+export function parseIsoTimestampMs(value: string): number | null {
+  const m = ISO_TS_RE.exec(value);
+  if (!m) return null;
+  if (!isValidIsoDateString(`${m[1]}-${m[2]}-${m[3]}`)) return null;
+  if (m[4] !== undefined) {
+    const hh = Number(m[4]);
+    const mm = Number(m[5]);
+    const ss = m[6] === undefined ? 0 : Number(m[6]);
+    if (hh > 23 || mm > 59 || ss > 60) return null;
+    if (m[8] && m[8] !== "Z") {
+      const offH = Number(m[8].slice(1, 3));
+      const offM = Number(m[8].slice(4, 6));
+      if (offH > 14 || offM > 59) return null;
+    }
+  }
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+export const isoDateTimeSchema = z
+  .string()
+  .max(40)
+  .superRefine((value, ctx) => {
+    const ms = parseIsoTimestampMs(value);
+    if (ms === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "زمان باید ISO معتبر با منطقه زمانی باشد (مثل 2026-12-25T19:40:00.000Z)",
+      });
+      return;
+    }
+    if (ms > Date.now() + MAX_FUTURE_MS) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "زمان نمی‌تواند در آینده باشد" });
+    }
+    if (ms < MIN_TIMESTAMP_MS) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "زمان بیش از حد قدیمی است" });
+    }
+  })
+  .transform((value) => {
+    const ms = parseIsoTimestampMs(value);
+    return ms === null ? value : new Date(ms).toISOString();
+  });
+
 const safeUrlSchema = z
   .string()
   .max(500)
@@ -11,6 +72,11 @@ const safeUrlSchema = z
     (v) => v === "" || /^https?:\/\//i.test(v),
     "لینک باید با http:// یا https:// شروع شود"
   );
+
+export const timezoneSchema = z
+  .string()
+  .max(64)
+  .refine(isValidTimeZone, "منطقه زمانی معتبر نیست (نام IANA مثل Asia/Tehran)");
 
 export async function parseBody<T extends z.ZodTypeAny>(
   request: Request,
@@ -40,49 +106,170 @@ export function parsePositiveIntId(raw: string | undefined): number {
 }
 
 // --- Tasks ---
-export const createTaskSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  local_date: isoDateSchema.optional(),
-  category: z.enum(["trading", "health", "work", "finance", "learning", "personal"]).default("personal"),
-  priority: z.enum(["low", "medium", "high", "critical"]).default("medium"),
-  due_time: z.string().max(10).optional().nullable(),
-  recurrence: z.enum(["none", "daily", "weekdays", "weekly"]).default("none"),
-  estimated_minutes: z.number().int().positive().max(1440).optional().nullable(),
-  note: z.string().max(1000).default(""),
-});
+export const createTaskSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200),
+    local_date: isoDateSchema.optional(),
+    category: z.enum(["trading", "health", "work", "finance", "learning", "personal"]).default("personal"),
+    priority: z.enum(["low", "medium", "high", "critical"]).default("medium"),
+    due_time: z.string().max(10).optional().nullable(),
+    recurrence: z.enum(["none", "daily", "weekdays", "weekly"]).default("none"),
+    estimated_minutes: z.number().int().positive().max(1440).optional().nullable(),
+    note: z.string().max(1000).default(""),
+  })
+  .strict();
 
-export const updateTaskSchema = z.object({
-  title: z.string().trim().min(1).max(200).optional(),
-  category: z.enum(["trading", "health", "work", "finance", "learning", "personal"]).optional(),
-  priority: z.enum(["low", "medium", "high", "critical"]).optional(),
-  is_done: z.boolean().optional(),
-  due_time: z.string().max(10).optional().nullable(),
-  recurrence: z.enum(["none", "daily", "weekdays", "weekly"]).optional(),
-  estimated_minutes: z.number().int().positive().max(1440).optional().nullable(),
-  note: z.string().max(1000).optional(),
-});
+export const updateTaskSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200).optional(),
+    local_date: isoDateSchema.optional(),
+    category: z.enum(["trading", "health", "work", "finance", "learning", "personal"]).optional(),
+    priority: z.enum(["low", "medium", "high", "critical"]).optional(),
+    is_done: z.boolean().optional(),
+    due_time: z.string().max(10).optional().nullable(),
+    recurrence: z.enum(["none", "daily", "weekdays", "weekly"]).optional(),
+    estimated_minutes: z.number().int().positive().max(1440).optional().nullable(),
+    note: z.string().max(1000).optional(),
+  })
+  .strict();
 
-// --- Sleep ---
-export const createSleepSchema = z.object({
-  type: z.enum(["pre_sleep", "post_sleep"]),
+// --- Sleep: pre/post questionnaires are separate (BE-02/BE-03) ---
+// Legacy scalar fields of the *other* questionnaire are accepted for
+// backward compatibility but forced to null/'' by normalizeSleepFields and
+// never stored. The new dreams/awakenings arrays exist ONLY on post_sleep:
+// a non-empty array on pre_sleep is rejected outright.
+export const dreamSchema = z
+  .object({
+    text: z.string().trim().max(3000).default(""),
+    mood: z.string().trim().max(60).default(""),
+  })
+  .strict()
+  .refine((d) => d.text.length > 0 || d.mood.length > 0, {
+    message: "رویا باید متن یا حس داشته باشد",
+  });
+
+const awakeningTimeSchema = z
+  .string()
+  .max(40)
+  .refine(
+    (v) =>
+      /^([01]\d|2[0-3]):[0-5]\d$/.test(v) || parseIsoTimestampMs(v) !== null,
+    "ساعت بیداری باید HH:MM یا ISO معتبر باشد"
+  );
+
+export const awakeningSchema = z
+  .object({
+    time: awakeningTimeSchema.optional().nullable(),
+    duration_minutes: z.number().int().min(0).max(720).optional().nullable(),
+    note: z.string().max(500).default(""),
+  })
+  .strict();
+
+export type DreamInput = z.infer<typeof dreamSchema>;
+export type AwakeningInput = z.infer<typeof awakeningSchema>;
+
+const sleepFields = {
   pair_id: z.string().max(80).optional(),
   timestamp: isoDateTimeSchema.optional(),
   energy_level: scoreSchema.optional().nullable(),
   stress_level: scoreSchema.optional().nullable(),
+  // post_sleep only
   quality_score: scoreSchema.optional().nullable(),
   duration_minutes: z.number().int().min(0).max(1440).optional().nullable(),
   wake_count: z.number().int().min(0).max(50).optional().nullable(),
+  dream_text: z.string().max(3000).default(""),
+  dream_mood: z.string().trim().max(60).default(""),
+  awakenings_note: z.string().max(1000).default(""),
+  dreams: z.array(dreamSchema).max(20).optional(),
+  awakenings: z.array(awakeningSchema).max(30).optional(),
+  // pre_sleep only
   caffeine_before: z.boolean().default(false),
   screen_before: z.boolean().default(false),
   mood_tags: z.array(z.string().trim().min(1).max(40)).max(12).default([]),
   note: z.string().max(1000).default(""),
-});
+};
 
-export const updateSleepSchema = createSleepSchema.partial().omit({ type: true });
+export const createSleepSchema = z
+  .object({ type: z.enum(["pre_sleep", "post_sleep"]), ...sleepFields })
+  .strict()
+  .superRefine((body, ctx) => {
+    if (body.type === "pre_sleep") {
+      if (body.dreams && body.dreams.length > 0) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["dreams"], message: "رویا فقط در ثبت بعد از خواب قابل ثبت است" });
+      }
+      if (body.awakenings && body.awakenings.length > 0) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["awakenings"], message: "بیداری فقط در ثبت بعد از خواب قابل ثبت است" });
+      }
+    }
+  });
 
-// --- Meals ---
-export const createMealSchema = z.object({
-  type: z.enum(["pre_meal", "post_meal"]),
+export type CreateSleepBody = z.infer<typeof createSleepSchema>;
+
+/** Canonical sleep fields for storage: irrelevant questionnaire fields nulled. */
+export function normalizeSleepFields(body: CreateSleepBody) {
+  const isPost = body.type === "post_sleep";
+  // Legacy single-dream fields fold into the dreams array when no array sent.
+  const dreams: DreamInput[] = isPost
+    ? body.dreams ??
+      (body.dream_text.trim()
+        ? [{ text: body.dream_text, mood: body.dream_mood }]
+        : [])
+    : [];
+  const awakenings: AwakeningInput[] = isPost
+    ? body.awakenings ??
+      (body.awakenings_note.trim()
+        ? [{ time: null, duration_minutes: null, note: body.awakenings_note }]
+        : [])
+    : [];
+  return {
+    energy_level: body.energy_level ?? null,
+    stress_level: body.stress_level ?? null,
+    quality_score: isPost ? (body.quality_score ?? null) : null,
+    duration_minutes: isPost ? (body.duration_minutes ?? null) : null,
+    wake_count: isPost ? (body.wake_count ?? null) : null,
+    caffeine_before: isPost ? false : body.caffeine_before,
+    screen_before: isPost ? false : body.screen_before,
+    mood_tags: body.mood_tags,
+    // Legacy columns mirror the first dream / joined notes for old readers.
+    dream_text: isPost ? (dreams[0]?.text ?? "") : "",
+    dream_mood: isPost ? (dreams[0]?.mood ?? "") : "",
+    awakenings_note: isPost
+      ? awakenings.map((a) => a.note).filter(Boolean).join("\n") || body.awakenings_note
+      : "",
+    dreams,
+    awakenings,
+    note: body.note,
+  };
+}
+
+export const updateSleepSchema = z
+  .object({
+    timestamp: isoDateTimeSchema.optional(),
+    energy_level: scoreSchema.optional().nullable(),
+    stress_level: scoreSchema.optional().nullable(),
+    quality_score: scoreSchema.optional().nullable(),
+    duration_minutes: z.number().int().min(0).max(1440).optional().nullable(),
+    wake_count: z.number().int().min(0).max(50).optional().nullable(),
+    caffeine_before: z.boolean().optional(),
+    screen_before: z.boolean().optional(),
+    mood_tags: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+    dream_text: z.string().max(3000).optional(),
+    dream_mood: z.string().trim().max(60).optional(),
+    awakenings_note: z.string().max(1000).optional(),
+    // Present (even empty) = replace the whole child collection.
+    dreams: z.array(dreamSchema).max(20).optional(),
+    awakenings: z.array(awakeningSchema).max(30).optional(),
+    note: z.string().max(1000).optional(),
+  })
+  .strict();
+
+export type UpdateSleepBody = z.infer<typeof updateSleepSchema>;
+
+// --- Meals: pre/post questionnaires are separate (BE-03) ---
+// Irrelevant legacy fields are accepted but forced null/'' on storage:
+// pre_meal keeps hunger+intention; post_meal keeps fullness/quality/macros/
+// attention/distraction/satisfaction/eating_speed. energy is asked in both.
+const mealFields = {
   pair_id: z.string().max(80).optional(),
   timestamp: isoDateTimeSchema.optional(),
   meal_slot: z
@@ -96,168 +283,292 @@ export const createMealSchema = z.object({
   protein_g: z.number().min(0).max(500).optional().nullable(),
   carbs_g: z.number().min(0).max(1000).optional().nullable(),
   fats_g: z.number().min(0).max(500).optional().nullable(),
+  attention_level: scoreSchema.optional().nullable(),
+  distraction_level: scoreSchema.optional().nullable(),
+  satisfaction_level: scoreSchema.optional().nullable(),
+  intention: z.string().trim().max(300).default(""),
+  eating_speed: scoreSchema.optional().nullable(),
   note: z.string().max(1000).default(""),
-});
+};
 
-export const updateMealSchema = createMealSchema.partial().omit({ type: true });
+export const createMealSchema = z
+  .object({ type: z.enum(["pre_meal", "post_meal"]), ...mealFields })
+  .strict();
+
+export type CreateMealBody = z.infer<typeof createMealSchema>;
+
+export function normalizeMealFields(body: CreateMealBody) {
+  const isPost = body.type === "post_meal";
+  return {
+    hunger_level: isPost ? null : (body.hunger_level ?? null),
+    fullness_level: isPost ? (body.fullness_level ?? null) : null,
+    energy_level: body.energy_level ?? null,
+    quality_score: isPost ? (body.quality_score ?? null) : null,
+    protein_g: isPost ? (body.protein_g ?? null) : null,
+    carbs_g: isPost ? (body.carbs_g ?? null) : null,
+    fats_g: isPost ? (body.fats_g ?? null) : null,
+    attention_level: isPost ? (body.attention_level ?? null) : null,
+    distraction_level: isPost ? (body.distraction_level ?? null) : null,
+    satisfaction_level: isPost ? (body.satisfaction_level ?? null) : null,
+    intention: isPost ? "" : body.intention,
+    eating_speed: isPost ? (body.eating_speed ?? null) : null,
+    note: body.note,
+  };
+}
+
+export const updateMealSchema = z
+  .object({
+    timestamp: isoDateTimeSchema.optional(),
+    meal_slot: z
+      .enum(["breakfast", "lunch", "dinner", "snack", "pre_workout", "post_workout", "other"])
+      .optional(),
+    meal_name: z.string().trim().max(150).optional(),
+    hunger_level: scoreSchema.optional().nullable(),
+    fullness_level: scoreSchema.optional().nullable(),
+    energy_level: scoreSchema.optional().nullable(),
+    quality_score: scoreSchema.optional().nullable(),
+    protein_g: z.number().min(0).max(500).optional().nullable(),
+    carbs_g: z.number().min(0).max(1000).optional().nullable(),
+    fats_g: z.number().min(0).max(500).optional().nullable(),
+    attention_level: scoreSchema.optional().nullable(),
+    distraction_level: scoreSchema.optional().nullable(),
+    satisfaction_level: scoreSchema.optional().nullable(),
+    intention: z.string().trim().max(300).optional(),
+    eating_speed: scoreSchema.optional().nullable(),
+    note: z.string().max(1000).optional(),
+  })
+  .strict();
 
 // --- Workouts ---
-export const startWorkoutSchema = z.object({
-  workout_type: z.string().trim().min(1).max(80).default("strength"),
-  pre_energy: scoreSchema.optional().nullable(),
-  pre_mood: z.string().max(60).default(""),
-  pre_stress: scoreSchema.optional().nullable(),
-  note: z.string().max(1000).default(""),
-});
+export const startWorkoutSchema = z
+  .object({
+    workout_type: z.string().trim().min(1).max(80).default("strength"),
+    timestamp: isoDateTimeSchema.optional(),
+    pre_energy: scoreSchema.optional().nullable(),
+    pre_mood: z.string().max(60).default(""),
+    pre_stress: scoreSchema.optional().nullable(),
+    note: z.string().max(1000).default(""),
+  })
+  .strict();
 
-export const addExerciseSchema = z.object({
-  session_id: z.number().int().positive(),
-  exercise_name: z.string().trim().min(1).max(120),
-  sets: z.number().int().positive().max(100),
-  reps: z.number().int().positive().max(1000),
-  weight: z.number().min(0).max(2000).default(0),
-  weight_unit: z.enum(["kg", "lb"]).default("kg"),
-  rpe: z.number().min(1).max(10).optional().nullable(),
-  rest_sec: z.number().int().min(0).max(1800).optional().nullable(),
-  note: z.string().max(500).default(""),
-});
+export const addExerciseSchema = z
+  .object({
+    session_id: z.number().int().positive(),
+    exercise_name: z.string().trim().min(1).max(120),
+    sets: z.number().int().positive().max(100),
+    reps: z.number().int().positive().max(1000),
+    weight: z.number().min(0).max(2000).default(0),
+    weight_unit: z.enum(["kg", "lb"]).default("kg"),
+    rpe: z.number().min(1).max(10).optional().nullable(),
+    rest_sec: z.number().int().min(0).max(1800).optional().nullable(),
+    note: z.string().max(500).default(""),
+  })
+  .strict();
 
-export const updateExerciseSchema = addExerciseSchema.omit({ session_id: true }).partial();
+export const updateExerciseSchema = z
+  .object({
+    exercise_name: z.string().trim().min(1).max(120).optional(),
+    sets: z.number().int().positive().max(100).optional(),
+    reps: z.number().int().positive().max(1000).optional(),
+    weight: z.number().min(0).max(2000).optional(),
+    weight_unit: z.enum(["kg", "lb"]).optional(),
+    rpe: z.number().min(1).max(10).optional().nullable(),
+    rest_sec: z.number().int().min(0).max(1800).optional().nullable(),
+    note: z.string().max(500).optional(),
+  })
+  .strict();
 
-export const endWorkoutSchema = z.object({
-  session_id: z.number().int().positive(),
-  post_energy: scoreSchema.optional().nullable(),
-  post_pump: scoreSchema.optional().nullable(),
-  post_soreness: scoreSchema.optional().nullable(),
-  post_mood: z.string().max(60).default(""),
-  note: z.string().max(1000).optional(),
-});
+export const endWorkoutSchema = z
+  .object({
+    session_id: z.number().int().positive(),
+    timestamp: isoDateTimeSchema.optional(),
+    post_energy: scoreSchema.optional().nullable(),
+    post_pump: scoreSchema.optional().nullable(),
+    post_soreness: scoreSchema.optional().nullable(),
+    post_mood: z.string().max(60).default(""),
+    note: z.string().max(1000).optional(),
+  })
+  .strict();
+
+export const updateWorkoutSchema = z
+  .object({
+    workout_type: z.string().trim().min(1).max(80).optional(),
+    check_in_time: isoDateTimeSchema.optional(),
+    check_out_time: isoDateTimeSchema.optional().nullable(),
+    pre_energy: scoreSchema.optional().nullable(),
+    pre_mood: z.string().max(60).optional(),
+    pre_stress: scoreSchema.optional().nullable(),
+    post_energy: scoreSchema.optional().nullable(),
+    post_pump: scoreSchema.optional().nullable(),
+    post_soreness: scoreSchema.optional().nullable(),
+    post_mood: z.string().max(60).optional(),
+    note: z.string().max(1000).optional(),
+  })
+  .strict();
 
 // --- Trading ---
-export const createVariableSchema = z.object({
-  kind: z.enum([
-    "symbol",
-    "exchange",
-    "strategy",
-    "mental_state",
-    "mistake",
-    "tracking",
-    "check_item",
-    "timeframe",
-  ]),
-  value: z.string().trim().min(1).max(60),
-  label: z.string().trim().max(80).default(""),
-  meta: z.record(z.unknown()).default({}),
-  sort_order: z.number().int().min(0).max(999).default(50),
-});
+export const createVariableSchema = z
+  .object({
+    kind: z.enum([
+      "symbol",
+      "exchange",
+      "strategy",
+      "mental_state",
+      "mistake",
+      "tracking",
+      "check_item",
+      "timeframe",
+    ]),
+    value: z.string().trim().min(1).max(60),
+    label: z.string().trim().max(80).default(""),
+    meta: z.record(z.unknown()).default({}),
+    sort_order: z.number().int().min(0).max(999).default(50),
+    is_active: z.boolean().optional(),
+  })
+  .strict();
 
-export const updateTradingAccountSchema = z.object({
-  name: z.string().trim().min(1).max(80).optional(),
-  starting_balance_usdt: z.number().min(0).max(100_000_000).optional(),
-  default_risk_pct: z.number().gt(0).max(100).optional(),
-  default_fee_rate_pct: z.number().min(0).max(5).optional(),
-});
+export const updateTradingAccountSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80).optional(),
+    starting_balance_usdt: z.number().min(0).max(100_000_000).optional(),
+    default_risk_pct: z.number().gt(0).max(100).optional(),
+    default_fee_rate_pct: z.number().min(0).max(5).optional(),
+  })
+  .strict();
 
-export const createTransferSchema = z.object({
-  direction: z.enum(["deposit", "withdrawal", "margin_in", "margin_out"]),
-  amount_usdt: z.number().positive().max(100_000_000),
-  timestamp: isoDateTimeSchema.optional(),
-  screenshot_url: safeUrlSchema.default(""),
-  note: z.string().max(500).default(""),
-});
+export const createTransferSchema = z
+  .object({
+    direction: z.enum(["deposit", "withdrawal", "margin_in", "margin_out"]),
+    amount_usdt: z.number().positive().max(100_000_000),
+    timestamp: isoDateTimeSchema.optional(),
+    screenshot_url: safeUrlSchema.default(""),
+    note: z.string().max(500).default(""),
+  })
+  .strict();
 
-export const psychologyCheckinSchema = z.object({
-  phase: z.enum(["pre_trade", "in_trade", "post_trade"]),
-  timestamp: isoDateTimeSchema.optional(),
-  primary_emotion: z.string().trim().max(60).default(""),
-  emotion_tags: z.array(z.string().trim().min(1).max(40)).max(15).default([]),
-  energy_level: scoreSchema.optional().nullable(),
-  stress_level: scoreSchema.optional().nullable(),
-  confidence_level: scoreSchema.optional().nullable(),
-  focus_level: scoreSchema.optional().nullable(),
-  fomo_urge: scoreSchema.optional().nullable(),
-  rule_adherence: scoreSchema.optional().nullable(),
-  followed_checklist: z.boolean().optional().nullable(),
-  followed_plan: z.boolean().optional().nullable(),
-  body_state_note: z.string().max(500).default(""),
-  trigger_note: z.string().max(800).default(""),
-  self_talk: z.string().max(1500).default(""),
-  mistake_tags: z.array(z.string().trim().min(1).max(60)).max(15).default([]),
-  lesson_learned: z.string().max(1500).default(""),
-});
+export const updateTransferSchema = z
+  .object({
+    direction: z.enum(["deposit", "withdrawal", "margin_in", "margin_out"]).optional(),
+    amount_usdt: z.number().positive().max(100_000_000).optional(),
+    timestamp: isoDateTimeSchema.optional(),
+    screenshot_url: safeUrlSchema.optional(),
+    note: z.string().max(500).optional(),
+  })
+  .strict();
 
-export const createTradeSchema = z.object({
-  tag: z.string().trim().max(60).default(""),
-  ps_tag: z.string().trim().max(20).default(""),
-  exchange: z.string().trim().max(60).default(""),
-  market_type: z
-    .enum(["crypto", "commodity", "forex", "stock", "index", "other"])
-    .default("crypto"),
-  symbol: z.string().trim().min(1).max(30),
-  strategy: z.string().trim().max(80).default(""),
-  side: z.enum(["LONG", "SHORT"]),
-  order_type: z.enum(["Market", "Limit", "Stop"]).default("Market"),
-  timeframe: z.string().trim().max(20).default("1h"),
-  entry_at: isoDateTimeSchema.optional(),
-  entry_price: z.number().positive().max(100_000_000),
-  margin_usdt: z.number().positive().max(100_000_000),
-  leverage: z.number().positive().max(500).default(1),
-  entry_fee_rate_pct: z.number().min(0).max(5).default(0.05),
-  stop_loss_price: z.number().positive().max(100_000_000).optional().nullable(),
-  take_profit_price: z.number().positive().max(100_000_000).optional().nullable(),
-  entry_screenshot_url: safeUrlSchema.default(""),
-  checklist: z.record(z.boolean()).default({}),
-  memo: z.string().max(2000).default(""),
-  pre_checkin: psychologyCheckinSchema.omit({ phase: true }).optional(),
-});
+export const psychologyCheckinSchema = z
+  .object({
+    phase: z.enum(["pre_trade", "in_trade", "post_trade"]),
+    timestamp: isoDateTimeSchema.optional(),
+    primary_emotion: z.string().trim().max(60).default(""),
+    emotion_tags: z.array(z.string().trim().min(1).max(40)).max(15).default([]),
+    energy_level: scoreSchema.optional().nullable(),
+    stress_level: scoreSchema.optional().nullable(),
+    confidence_level: scoreSchema.optional().nullable(),
+    focus_level: scoreSchema.optional().nullable(),
+    fomo_urge: scoreSchema.optional().nullable(),
+    rule_adherence: scoreSchema.optional().nullable(),
+    followed_checklist: z.boolean().optional().nullable(),
+    followed_plan: z.boolean().optional().nullable(),
+    body_state_note: z.string().max(500).default(""),
+    trigger_note: z.string().max(800).default(""),
+    self_talk: z.string().max(1500).default(""),
+    mistake_tags: z.array(z.string().trim().min(1).max(60)).max(15).default([]),
+    lesson_learned: z.string().max(1500).default(""),
+  })
+  .strict();
 
-export const updateTradeSchema = z.object({
-  tag: z.string().trim().max(60).optional(),
-  ps_tag: z.string().trim().max(20).optional(),
-  exchange: z.string().trim().max(60).optional(),
-  market_type: z.enum(["crypto", "commodity", "forex", "stock", "index", "other"]).optional(),
-  symbol: z.string().trim().min(1).max(30).optional(),
-  strategy: z.string().trim().max(80).optional(),
-  side: z.enum(["LONG", "SHORT"]).optional(),
-  order_type: z.enum(["Market", "Limit", "Stop"]).optional(),
-  timeframe: z.string().trim().max(20).optional(),
-  entry_price: z.number().positive().max(100_000_000).optional(),
-  margin_usdt: z.number().positive().max(100_000_000).optional(),
-  leverage: z.number().positive().max(500).optional(),
-  entry_fee_rate_pct: z.number().min(0).max(5).optional(),
-  stop_loss_price: z.number().positive().max(100_000_000).optional().nullable(),
-  take_profit_price: z.number().positive().max(100_000_000).optional().nullable(),
-  entry_screenshot_url: safeUrlSchema.optional(),
-  checklist: z.record(z.boolean()).optional(),
-  primary_tracking: z.string().trim().max(60).optional(),
-  rating: scoreSchema.optional().nullable(),
-  mistake_tags: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
-  memo: z.string().max(2000).optional(),
-  lesson: z.string().max(2000).optional(),
-});
+export const createTradeSchema = z
+  .object({
+    tag: z.string().trim().max(60).default(""),
+    ps_tag: z.string().trim().max(20).default(""),
+    exchange: z.string().trim().max(60).default(""),
+    market_type: z
+      .enum(["crypto", "commodity", "forex", "stock", "index", "other"])
+      .default("crypto"),
+    symbol: z.string().trim().min(1).max(30),
+    strategy: z.string().trim().max(80).default(""),
+    side: z.enum(["LONG", "SHORT"]),
+    order_type: z.enum(["Market", "Limit", "Stop"]).default("Market"),
+    timeframe: z.string().trim().max(20).default("1h"),
+    entry_at: isoDateTimeSchema.optional(),
+    entry_price: z.number().positive().max(100_000_000),
+    margin_usdt: z.number().positive().max(100_000_000),
+    leverage: z.number().positive().max(500).default(1),
+    entry_fee_rate_pct: z.number().min(0).max(5).default(0.05),
+    stop_loss_price: z.number().positive().max(100_000_000).optional().nullable(),
+    take_profit_price: z.number().positive().max(100_000_000).optional().nullable(),
+    entry_screenshot_url: safeUrlSchema.default(""),
+    checklist: z.record(z.boolean()).default({}),
+    memo: z.string().max(2000).default(""),
+    pre_checkin: psychologyCheckinSchema.omit({ phase: true }).optional(),
+  })
+  .strict();
 
-export const createTradeExitSchema = z.object({
-  exit_at: isoDateTimeSchema.optional(),
-  exit_price: z.number().positive().max(100_000_000),
-  pct_of_margin_closed: z.number().positive().max(100),
-  exit_type: z.enum(["TP", "SL", "BE", "MANUAL", "LIQ"]).default("MANUAL"),
-  exit_fee_rate_pct: z.number().min(0).max(5).default(0.05),
-  tracking: z.string().trim().max(60).default(""),
-  exit_screenshot_url: safeUrlSchema.default(""),
-  note: z.string().max(1000).default(""),
-  post_checkin: psychologyCheckinSchema.omit({ phase: true }).optional(),
-});
+export const updateTradeSchema = z
+  .object({
+    tag: z.string().trim().max(60).optional(),
+    ps_tag: z.string().trim().max(20).optional(),
+    exchange: z.string().trim().max(60).optional(),
+    market_type: z.enum(["crypto", "commodity", "forex", "stock", "index", "other"]).optional(),
+    symbol: z.string().trim().min(1).max(30).optional(),
+    strategy: z.string().trim().max(80).optional(),
+    side: z.enum(["LONG", "SHORT"]).optional(),
+    order_type: z.enum(["Market", "Limit", "Stop"]).optional(),
+    timeframe: z.string().trim().max(20).optional(),
+    entry_at: isoDateTimeSchema.optional(),
+    entry_price: z.number().positive().max(100_000_000).optional(),
+    margin_usdt: z.number().positive().max(100_000_000).optional(),
+    leverage: z.number().positive().max(500).optional(),
+    entry_fee_rate_pct: z.number().min(0).max(5).optional(),
+    stop_loss_price: z.number().positive().max(100_000_000).optional().nullable(),
+    take_profit_price: z.number().positive().max(100_000_000).optional().nullable(),
+    entry_screenshot_url: safeUrlSchema.optional(),
+    checklist: z.record(z.boolean()).optional(),
+    primary_tracking: z.string().trim().max(60).optional(),
+    rating: scoreSchema.optional().nullable(),
+    mistake_tags: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
+    memo: z.string().max(2000).optional(),
+    lesson: z.string().max(2000).optional(),
+  })
+  .strict();
+
+export const createTradeExitSchema = z
+  .object({
+    exit_at: isoDateTimeSchema.optional(),
+    exit_price: z.number().positive().max(100_000_000),
+    pct_of_margin_closed: z.number().positive().max(100),
+    exit_type: z.enum(["TP", "SL", "BE", "MANUAL", "LIQ"]).default("MANUAL"),
+    exit_fee_rate_pct: z.number().min(0).max(5).default(0.05),
+    tracking: z.string().trim().max(60).default(""),
+    exit_screenshot_url: safeUrlSchema.default(""),
+    note: z.string().max(1000).default(""),
+    post_checkin: psychologyCheckinSchema.omit({ phase: true }).optional(),
+  })
+  .strict();
 
 // --- Finance ---
-export const createFinanceSchema = z.object({
-  kind: z.enum(["expense", "income", "saving"]),
-  currency: z.enum(["IRT", "USD", "USDT"]).default("IRT"),
-  category: z.string().trim().min(1).max(80),
-  /** Major unit from UI (Toman for IRT, dollars for USD/USDT) — converted server-side to INTEGER minor units */
-  amount: z.number().positive().max(100_000_000_000),
-  payment_method: z.string().trim().max(60).default(""),
-  timestamp: isoDateTimeSchema.optional(),
-  note: z.string().max(1000).default(""),
-});
+export const createFinanceSchema = z
+  .object({
+    kind: z.enum(["expense", "income", "saving"]),
+    currency: z.enum(["IRT", "USD", "USDT"]).default("IRT"),
+    category: z.string().trim().min(1).max(80),
+    /** Major unit from UI (Toman for IRT, dollars for USD/USDT) — converted server-side to INTEGER minor units */
+    amount: z.number().positive().max(100_000_000_000),
+    payment_method: z.string().trim().max(60).default(""),
+    timestamp: isoDateTimeSchema.optional(),
+    note: z.string().max(1000).default(""),
+  })
+  .strict();
 
-export const updateFinanceSchema = createFinanceSchema.partial();
+export const updateFinanceSchema = z
+  .object({
+    kind: z.enum(["expense", "income", "saving"]).optional(),
+    currency: z.enum(["IRT", "USD", "USDT"]).optional(),
+    category: z.string().trim().min(1).max(80).optional(),
+    amount: z.number().positive().max(100_000_000_000).optional(),
+    payment_method: z.string().trim().max(60).optional(),
+    timestamp: isoDateTimeSchema.optional(),
+    note: z.string().max(1000).optional(),
+  })
+  .strict();

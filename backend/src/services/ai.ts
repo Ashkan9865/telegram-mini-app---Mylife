@@ -1,22 +1,27 @@
 import { z } from "zod";
-import type { Env } from "../types";
-import { AppError, parseJsonSafe } from "../lib/errors";
-import { addDaysToLocalDate, nowIso, toLocalDate } from "../lib/time";
-import { round } from "../lib/tradeMath";
-import { buildAiDailyDigest } from "../routes/analytics";
-import { aiReportOutputSchema, parseAiDataLevel, type AiDataLevel } from "../lib/aiData";
+import type { Env } from "../types.ts";
+import { AppError, parseJsonSafe } from "../lib/errors.ts";
+import { addDaysToLocalDate, nowIso, toLocalDate } from "../lib/time.ts";
+import { round } from "../lib/tradeMath.ts";
+import { logEvent } from "../lib/log.ts";
+import { buildAiDailyDigest } from "../routes/analytics.ts";
+import { aiReportOutputSchema, parseAiDataLevel, type AiDataLevel } from "../lib/aiData.ts";
 
-export const aiAnalyzeRequestSchema = z.object({
-  days: z.number().int().min(3).max(180).default(30),
-  focus: z.enum(["overview", "trading", "health", "finance"]).default("overview"),
-  // Optional per-request override; otherwise the saved setting (default 2).
-  data_level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
-  force: z.boolean().default(false),
-});
+export const aiAnalyzeRequestSchema = z
+  .object({
+    days: z.number().int().min(3).max(180).default(30),
+    focus: z.enum(["overview", "trading", "health", "finance"]).default("overview"),
+    // Optional per-request override; otherwise the saved setting (default 2).
+    data_level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+    force: z.boolean().default(false),
+  })
+  .strict();
 
-export const aiDataLevelSchema = z.object({
-  level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-});
+export const aiDataLevelSchema = z
+  .object({
+    level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  })
+  .strict();
 
 /** Saved AI data level (app_settings); defaults to 2 = aggregates + tags. */
 export async function getAiDataLevel(env: Env): Promise<AiDataLevel> {
@@ -302,7 +307,7 @@ async function callGeminiOnce(
 
   const rawText = await res.text();
   if (!res.ok) {
-    console.error("Gemini API error:", res.status);
+    logEvent("error", "gemini_api_error", { status: res.status });
     throw new AppError(`خطا در ارتباط با Gemini API (${res.status})`, res.status, "GEMINI_API_ERROR");
   }
 
