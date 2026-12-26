@@ -10,6 +10,7 @@ import { SectionSettings } from "../components/SectionSettings";
 import { PositionCalculator } from "../components/PositionCalculator";
 import { TradingInsights, tradeScore } from "../components/moneyPanels";
 import { normalizeNumericText, numberOrNull, optionalNumber, requiredNumber } from "../lib/numbers";
+import { calcPositionRisk, symbolsForMarket, type MarketType } from "../lib/positionRisk";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -186,6 +187,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [marginUsdt, setMarginUsdt] = useState("");
   const [leverage, setLeverage] = useState("");
   const [feeRate, setFeeRate] = useState("");
+  const [riskPct, setRiskPct] = useState("");
+  const marginManualRef = useRef(false);
   const [slPrice, setSlPrice] = useState("");
   const [tpPrice, setTpPrice] = useState("");
   const [tag, setTag] = useState("");
@@ -276,7 +279,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   // position the draft snapshot is frozen so edit values never overwrite it.
   const formSnapshot = {
     marketType, symbol, exchange, strategy, side, orderType, timeframe, entryPrice,
-    marginUsdt, leverage, feeRate, slPrice, tpPrice, tag, screenshot, checklist, memo,
+    marginUsdt, leverage, feeRate, riskPct, slPrice, tpPrice, tag, screenshot, checklist, memo,
     entryLocal, step, prePrimaryEmotion, preEmotionTags, preEnergy, preStress,
     preConfidence, preFocus, preFomo, preBodyNote, preSelfTalk,
   };
@@ -298,7 +301,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     str("side", (v) => setSide(v as "LONG" | "SHORT"));
     str("orderType", setOrderType);
     str("timeframe", setTimeframe); str("entryPrice", setEntryPrice);
-    str("marginUsdt", setMarginUsdt); str("leverage", setLeverage); str("feeRate", setFeeRate);
+    str("marginUsdt", setMarginUsdt); str("leverage", setLeverage); str("feeRate", setFeeRate); str("riskPct", setRiskPct);
     str("slPrice", setSlPrice); str("tpPrice", setTpPrice); str("tag", setTag);
     str("screenshot", setScreenshot); str("memo", setMemo); str("entryLocal", setEntryLocal);
     if (d.entryLocal) setShowPastTime(true);
@@ -422,6 +425,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     if (s.status === "fulfilled") {
       setStats(s.value);
       if (!defaultsAppliedRef.current && s.value.account.default_fee_rate_pct != null) setFeeRate(String(s.value.account.default_fee_rate_pct));
+      if (!defaultsAppliedRef.current && s.value.account.default_risk_pct != null) setRiskPct(String(s.value.account.default_risk_pct));
     } else errs.stats = msg(s, "خطا در بارگذاری آمار ترید");
     if (t.status === "fulfilled") {
       setTrades(Array.isArray(t.value.items) ? t.value.items : []);
@@ -501,7 +505,11 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   function resetFormToDraftOrDefaults() {
     setMarketType(""); setSymbol(""); setExchange(""); setStrategy("");
     setSide("LONG"); setOrderType(""); setTimeframe(""); setEntryPrice(""); setMarginUsdt("");
-    setLeverage(""); setFeeRate("");
+    marginManualRef.current = false;
+    // Re-apply editable defaults (settings) instead of blanking them.
+    setLeverage(calcDefaults.leverage != null ? String(calcDefaults.leverage) : "");
+    setFeeRate(stats?.account.default_fee_rate_pct != null ? String(stats.account.default_fee_rate_pct) : "");
+    setRiskPct(stats?.account.default_risk_pct != null ? String(stats.account.default_risk_pct) : "");
     setSlPrice(""); setTpPrice(""); setTag(""); setScreenshot(""); setChecklist({}); setMemo("");
     setEntryLocal(""); setShowPastTime(false); setShowOptional(false); setStep(1);
     setPrePrimaryEmotion(""); setPreEmotionTags([]); setPreEnergy(null); setPreStress(null);
@@ -536,12 +544,34 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     (vars[kind] ?? []).map((m) => ({ value: m.value, label: m.label || m.value }));
   const mentalOptions = varOptions("mental_state");
   const mistakeOptions = varOptions("mistake");
-  const symbolOptions = varOptions("symbol");
+  const resolvedMarket = (marketType.trim()
+    ? resolveSuggestionValue(marketType, MARKET_TYPES, "")
+    : "") as MarketType | "";
+  const symbolOptions = symbolsForMarket(resolvedMarket, vars.symbol ?? []);
+  const allSymbolOptions = symbolsForMarket("", vars.symbol ?? []);
   const exchangeOptions = varOptions("exchange");
   const strategyOptions = varOptions("strategy");
   const timeframeOptions = varOptions("timeframe");
   const trackingOptions = varOptions("tracking");
   const checkItems = vars.check_item ?? [];
+
+  // Phase 14: risk-based sizing INSIDE the position form.
+  // balance(current) + entry + SL + risk% + leverage + fee -> margin auto.
+  const riskCalc = calcPositionRisk({
+    balance: stats?.account.current_balance_usdt ?? null,
+    entry: numberOrNull(entryPrice),
+    stopLoss: numberOrNull(slPrice),
+    riskPct: numberOrNull(riskPct),
+    leverage: numberOrNull(leverage),
+    feePct: numberOrNull(feeRate),
+  });
+  useEffect(() => {
+    if (!editingTrade && riskCalc && !marginManualRef.current) {
+      const v = String(Math.round(riskCalc.marginUsdt * 100) / 100);
+      setMarginUsdt((prev) => (prev === v ? prev : v));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [riskCalc?.marginUsdt, editingTrade]);
 
   function validatePosition(): boolean {
     if (!symbol.trim()) { onToast("نماد را وارد کن", true); return false; }
@@ -976,11 +1006,16 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const tradingFields: Record<TradingFieldKey, React.ReactNode> = {
     market: suggestionField("بازار", (
       <SuggestionInput ariaLabel="بازار" placeholder="crypto / کریپتو، فارکس..."
-        value={marketType} onChange={setMarketType}
+        value={marketType} onChange={(v) => {
+          setMarketType(v);
+          const m = (v.trim() ? resolveSuggestionValue(v, MARKET_TYPES, "") : "") as MarketType | "";
+          if (m && symbol.trim() && !symbolsForMarket(m, vars.symbol ?? []).some((x) => x.value === symbol.trim().toUpperCase()))
+            setSymbol("");
+        }}
         suggestions={MARKET_TYPES.map((m) => ({ value: m.value, label: m.label }))} />
     )),
     symbol: suggestionField("نماد", (
-      <SuggestionInput ariaLabel="نماد" placeholder="BTCUSDT / XAGUSD / HG"
+      <SuggestionInput ariaLabel="نماد" placeholder={resolvedMarket === "commodity" ? "XAUUSD / XAGUSD / HG" : resolvedMarket === "forex" ? "EURUSD / GBPUSD" : resolvedMarket === "stock" ? "AAPL / NVDA" : "BTCUSDT / ETHUSDT"}
         value={symbol} onChange={setSymbol} suggestions={symbolOptions} />
     )),
     exchange: suggestionField("صرافی", (
@@ -1011,7 +1046,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between"><h2 className="text-base font-extrabold">📈 ترید</h2>
-      <SectionSettings title="ترید" onToast={onToast} groups={[{title:"کوین‌ها و نمادها",source:"trade",kind:"symbol",hint:"مثل BTCUSDT"},{title:"صرافی‌ها",source:"trade",kind:"exchange"},{title:"تایم‌فریم‌ها",source:"trade",kind:"timeframe",hint:"مثل 15m یا 4h"},{title:"استراتژی‌ها",source:"trade",kind:"strategy"},{title:"حالت‌های ذهنی",source:"trade",kind:"mental_state"},{title:"اشتباه‌ها",source:"trade",kind:"mistake"},{title:"چک‌لیست قبل ترید",source:"trade",kind:"check_item"},{title:"نوع خروج / Tracking",source:"trade",kind:"tracking"}]} defaults={[{key:"default_leverage",label:"اهرم پیش‌فرض"},{key:"default_rr",label:"R:R پیش‌فرض"}]} tradingAccount onChanged={() => { void load(); }} /></div>
+      <SectionSettings title="ترید" onToast={onToast} groups={[{title:"نمادهای کریپتو",source:"trade",kind:"symbol",id:"symbol-crypto",metaMarket:"crypto",hint:"مثل BTCUSDT"},{title:"نمادهای کامودیتی",source:"trade",kind:"symbol",id:"symbol-commodity",metaMarket:"commodity",hint:"مثل XAUUSD"},{title:"نمادهای فارکس",source:"trade",kind:"symbol",id:"symbol-forex",metaMarket:"forex",hint:"مثل EURUSD"},{title:"نمادهای سهام",source:"trade",kind:"symbol",id:"symbol-stock",metaMarket:"stock",hint:"مثل AAPL"},{title:"نمادهای شاخص",source:"trade",kind:"symbol",id:"symbol-index",metaMarket:"index",hint:"مثل NAS100"},{title:"نمادهای سایر",source:"trade",kind:"symbol",id:"symbol-other",metaMarket:"other",hint:"نماد سفارشی"},{title:"صرافی‌ها",source:"trade",kind:"exchange"},{title:"تایم‌فریم‌ها",source:"trade",kind:"timeframe",hint:"مثل 15m یا 4h"},{title:"استراتژی‌ها",source:"trade",kind:"strategy"},{title:"حالت‌های ذهنی",source:"trade",kind:"mental_state"},{title:"اشتباه‌ها",source:"trade",kind:"mistake"},{title:"چک‌لیست قبل ترید",source:"trade",kind:"check_item"},{title:"نوع خروج / Tracking",source:"trade",kind:"tracking"}]} defaults={[{key:"default_leverage",label:"اهرم پیش‌فرض"},{key:"default_rr",label:"R:R پیش‌فرض"}]} tradingAccount onChanged={() => { void load(); }} /></div>
     <div className="space-y-4">
       {/* Account Summary Strip */}
       <div className="card p-3.5 space-y-2.5">
@@ -1088,6 +1123,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
               setTpPrice(String(Math.round(v.takeProfit * 1e6) / 1e6));
               setMarginUsdt(String(Math.round(v.marginUsdt * 100) / 100));
               setLeverage(String(v.leverage));
+              marginManualRef.current = true;
               onToast("مقادیر ماشین‌حساب در فرم پوزیشن جدید نشست");
               goNew();
             }}
@@ -1185,8 +1221,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                 <label className="text-[11px] text-zinc-400">قیمت ورود (Entry Price)
                   <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={entryPrice} onChange={(e) => setEntryPrice(normalizeNumericText(e.target.value))} />
                 </label>
-                <label className="text-[11px] text-zinc-400">مارجین (Margin USDT)
-                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={marginUsdt} onChange={(e) => setMarginUsdt(normalizeNumericText(e.target.value))} />
+                <label className="text-[11px] text-zinc-400">مارجین (Margin USDT) — خودکار از ریسک
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={marginUsdt} onChange={(e) => { marginManualRef.current = true; setMarginUsdt(normalizeNumericText(e.target.value)); }} />
                 </label>
                 <label className="text-[11px] text-zinc-400">حد ضرر (Stop Loss)
                   <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={slPrice} onChange={(e) => setSlPrice(normalizeNumericText(e.target.value))} />
@@ -1200,6 +1236,37 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                 <label className="text-[11px] text-zinc-400">کارمزد ورود (Entry Fee %)
                   <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={feeRate} onChange={(e) => setFeeRate(normalizeNumericText(e.target.value))} />
                 </label>
+                <label className="text-[11px] text-zinc-400">درصد ریسک (Risk % از موجودی)
+                  <input dir="ltr" inputMode="decimal" className="input-base mt-1 min-h-11 tabular-nums" value={riskPct} onChange={(e) => { marginManualRef.current = false; setRiskPct(normalizeNumericText(e.target.value)); }} />
+                </label>
+              </div>
+
+              {/* Risk sizing result + formulas (phase 14) */}
+              <div className="glass-row rounded-2xl p-3 space-y-2 text-xs leading-6">
+                <div className="font-bold">محاسبه حجم از ریسک</div>
+                {riskCalc ? (<>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>موجودی مبنا<div dir="ltr" className="font-bold tabular-nums text-right">{formatNum(stats?.account.current_balance_usdt ?? 0, 2)} USDT</div></div>
+                    <div>ریسک دلاری<div dir="ltr" className="font-bold tabular-nums text-rose-300 text-right">{formatNum(riskCalc.riskUsd, 2)} USDT</div></div>
+                    <div>حجم (Qty)<div dir="ltr" className="font-bold tabular-nums text-right">{formatNum(riskCalc.qty, 6)}</div></div>
+                    <div>حجم سرمایه درگیر (ارزش سفارش)<div dir="ltr" className="font-bold tabular-nums text-right">{formatNum(riskCalc.orderValueUsdt, 2)} USDT</div></div>
+                    <div>مارجین لازم<div dir="ltr" className="font-bold tabular-nums text-indigo-300 text-right">{formatNum(riskCalc.marginUsdt, 2)} USDT ({formatNum(riskCalc.marginPctOfBalance, 1)}٪ حساب)</div></div>
+                    <div>فاصله SL<div dir="ltr" className="font-bold tabular-nums text-right">{formatNum(riskCalc.slDistancePct, 2)}%</div></div>
+                    <div>کارمزد ورود + خروج در SL<div dir="ltr" className="tabular-nums text-right">{formatNum(riskCalc.estEntryFeeUsdt, 2)} + {formatNum(riskCalc.estExitFeeAtSlUsdt, 2)} USDT</div></div>
+                    <div>ضرر کل در SL (با کارمزد)<div dir="ltr" className="font-bold tabular-nums text-rose-300 text-right">-{formatNum(riskCalc.estLossAtSlUsdt, 2)} USDT</div></div>
+                  </div>
+                  {marginManualRef.current && (
+                    <button type="button" onClick={() => { marginManualRef.current = false; setMarginUsdt(String(Math.round(riskCalc.marginUsdt * 100) / 100)); }}
+                      className="min-h-11 px-3 rounded-xl bg-indigo-600/25 border border-indigo-500/50 text-indigo-200 text-xs font-bold">
+                      برگرداندن مارجین به مقدار خودکار ({formatNum(riskCalc.marginUsdt, 2)})
+                    </button>
+                  )}
+                </>) : (
+                  <p className="text-zinc-400">قیمت ورود، حد ضرر، درصد ریسک، اهرم و کارمزد را وارد کن تا مارجین و حجم خودکار حساب شود. پیش‌فرض ریسک و اهرم و کارمزد از ⚙ تنظیمات ترید قابل تغییر است.</p>
+                )}
+                <p dir="ltr" className="text-[11px] text-zinc-500 text-left leading-5">
+                  risk$ = balance × risk% · qty = risk$ ÷ (|entry−SL| + entry×fee + SL×fee) · orderValue = qty × entry · margin = orderValue ÷ leverage
+                </p>
               </div>
 
               <button type="button" onClick={() => setShowOptional(!showOptional)} aria-expanded={showOptional}
@@ -1326,7 +1393,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           <div className="grid grid-cols-2 gap-2">
             {suggestionField("نماد", (
               <SuggestionInput ariaLabel="نماد دفترچه" placeholder="BTCUSDT..."
-                value={jSymbol} onChange={setJSymbol} suggestions={symbolOptions} />
+                value={jSymbol} onChange={setJSymbol} suggestions={allSymbolOptions} />
             ))}
             {suggestionField("تایم‌فریم", (
               <SuggestionInput ariaLabel="تایم‌فریم دفترچه" placeholder="1h / 4h..."

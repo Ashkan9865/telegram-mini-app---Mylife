@@ -339,3 +339,11 @@ test("idempotent: response-persist failure keeps claim (no duplicate on retry)",
   // Claim retained with NULL response: a retry cannot re-run the handler.
   assert.equal(rows.get("POST /api/sleep|k-persist-fail"), null);
 });
+
+import { safeErrorPayload } from "../src/lib/errors.ts";
+test("missing column surfaces migration-required, not bare internal error", () => {
+  const p = safeErrorPayload(new Error("D1_ERROR: no such column: is_template"));
+  assert.equal(p.status, 500);
+  assert.equal(p.body.code, "SCHEMA_MIGRATION_REQUIRED");
+  assert.ok(!p.body.error.includes("is_template"));
+});
