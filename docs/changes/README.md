@@ -1,0 +1,12 @@
+# گزارش تغییرات فازها
+
+گزارش تغییرات هر فاز توسعه My Life اینجاست تا ریشه ریپو خلوت بماند. فایل تازه هر فاز را هم در همین پوشه بگذارید.
+
+- [فاز ۴ — لیست‌های قابل‌ویرایش، ذهن‌آگاهی غذا، UI](CHANGES-phase4-customizable.md)
+- [فاز ۵ — تنظیمات هر بخش، رفع باشگاه، UI شیشه‌ای](CHANGES-phase5-section-settings-glass.md)
+- [فاز ۶ — هر چهار فاز ممیزی (A تا D)](CHANGES-phase6-all-phases.md)
+- [فاز ۷ — پیشنهادهای جمع‌وجور و تم زرشکی](CHANGES-phase7-suggestions-burgundy.md)
+- [فاز ۸ — رفع خطای بکاپ روزانه (_cf_KV)](CHANGES-phase8-backup-cf-kv.md)
+- [فاز ۹ — ژورنال ترید، باشگاه و قرص، اتصال Muse](CHANGES-phase9-trading-gym-muse.md)
+- [فاز ۱۰ — مرور هفتگی با داده کامل](CHANGES-phase10-weekly-full.md)
+- [فاز ۱۱ — اصلاحات ریویوی آنتی‌گرویتی در یک موج](CHANGES-phase11-antigravity-wave.md)
