@@ -318,35 +318,38 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
   const exitDirty =
     exitPrice.trim() !== "" || exitNote.trim() !== "" || exitLocal !== "" || postTouched;
+  const applyExitDraft = useCallback((d: Record<string, unknown>) => {
+    const str = (k: string, set: (v: string) => void) => { if (typeof d[k] === "string") set(d[k] as string); };
+    const score = (k: string, set: (v: number | null) => void) => {
+      if (typeof d[k] === "number" || d[k] === null) set(d[k] as number | null);
+    };
+    str("exitPrice", setExitPrice); str("exitPct", setExitPct);
+    str("exitType", setExitType);
+    str("exitTracking", setExitTracking); str("exitFeeRate", setExitFeeRate); str("exitNote", setExitNote);
+    str("exitLocal", setExitLocal); setShowExitPastTime(Boolean(d.exitLocal));
+    str("postEmotion", setPostEmotion);
+    if (Array.isArray(d.postEmotionTags)) setPostEmotionTags(d.postEmotionTags as string[]);
+    score("postEnergy", setPostEnergy); score("postStress", setPostStress);
+    score("postConfidence", setPostConfidence); score("postRuleAdherence", setPostRuleAdherence);
+    if (Array.isArray(d.postMistakes)) setPostMistakes(d.postMistakes as string[]);
+    if (typeof d.postFollowedChecklist === "boolean" || d.postFollowedChecklist === null)
+      setPostFollowedChecklist(d.postFollowedChecklist as boolean | null);
+    if (typeof d.postFollowedPlan === "boolean" || d.postFollowedPlan === null)
+      setPostFollowedPlan(d.postFollowedPlan as boolean | null);
+    str("postLesson", setPostLesson); str("postSelfTalk", setPostSelfTalk);
+  }, []);
+  // Exit draft is keyed by trade.id (C3): trade A's typed exit price and
+  // emotions can never appear on trade B. Paused while no sheet is open.
   const clearExitDraft = useFormDraft(
-    "trading-exit",
+    exitTrade ? `trading-exit-${exitTrade.id}` : "trading-exit-none",
     {
       exitPrice, exitPct, exitType, exitTracking, exitFeeRate, exitNote, exitLocal, postEmotion,
       postEmotionTags, postEnergy, postStress, postConfidence, postRuleAdherence,
       postMistakes, postFollowedChecklist, postFollowedPlan, postLesson, postSelfTalk,
     },
     exitDirty,
-    (d) => {
-      const rec = d as Record<string, unknown>;
-      const str = (k: string, set: (v: string) => void) => { if (typeof rec[k] === "string") set(rec[k] as string); };
-      const score = (k: string, set: (v: number | null) => void) => {
-        if (typeof rec[k] === "number" || rec[k] === null) set(rec[k] as number | null);
-      };
-      str("exitPrice", setExitPrice); str("exitPct", setExitPct);
-      str("exitType", setExitType);
-      str("exitTracking", setExitTracking); str("exitFeeRate", setExitFeeRate); str("exitNote", setExitNote);
-      str("exitLocal", setExitLocal); if (rec.exitLocal) setShowExitPastTime(true);
-      str("postEmotion", setPostEmotion);
-      if (Array.isArray(d.postEmotionTags)) setPostEmotionTags(d.postEmotionTags as string[]);
-      score("postEnergy", setPostEnergy); score("postStress", setPostStress);
-      score("postConfidence", setPostConfidence); score("postRuleAdherence", setPostRuleAdherence);
-      if (Array.isArray(d.postMistakes)) setPostMistakes(d.postMistakes as string[]);
-      if (typeof d.postFollowedChecklist === "boolean" || d.postFollowedChecklist === null)
-        setPostFollowedChecklist(d.postFollowedChecklist as boolean | null);
-      if (typeof d.postFollowedPlan === "boolean" || d.postFollowedPlan === null)
-        setPostFollowedPlan(d.postFollowedPlan as boolean | null);
-      str("postLesson", setPostLesson); str("postSelfTalk", setPostSelfTalk);
-    }
+    (d) => applyExitDraft(d as Record<string, unknown>),
+    { paused: !exitTrade }
   );
 
   const clearJournalDraft = useFormDraft(
@@ -661,6 +664,21 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     setPostFollowedChecklist(null); setPostFollowedPlan(null); setPostLesson(""); setPostSelfTalk("");
   }
 
+  function resetExitFields() {
+    setExitPrice(""); setExitPct("100"); setExitType("TP"); setExitTracking("hit_tp");
+    setExitFeeRate("0.05"); setExitNote(""); setExitLocal(""); setShowExitPastTime(false);
+    resetPost();
+  }
+  /** Open exit sheet (C3): reset first, then restore THIS trade's draft. */
+  function openExit(t: Trade) {
+    resetExitFields();
+    setExitPct(String(Math.max(1, Math.round(100 - t.closed_pct))));
+    setExitFeeRate(String(t.entry_fee_rate_pct));
+    const draft = loadDraft<Record<string, unknown>>(`trading-exit-${t.id}`);
+    if (draft) applyExitDraft(draft);
+    setExitTrade(t);
+  }
+
   async function submitExit() {
     if (!exitTrade || !Number(exitPrice)) { onToast("قیمت خروج الزامی است", true); return; }
     const exitIso = exitLocal ? fromDatetimeLocal(exitLocal) ?? undefined : undefined;
@@ -685,8 +703,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
       onToast(postTouched ? "خروج و چک‌این بعد پوزیشن ثبت شد" : "خروج ثبت شد");
       setHighlightId(exitTrade.id);
       setExitTrade(null);
-      setExitPrice(""); setExitNote(""); setExitLocal(""); setShowExitPastTime(false);
-      resetPost();
+      resetExitFields();
       await load();
     } catch (err) {
       haptic("error");
@@ -1500,11 +1517,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                       {isOpen && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setExitTrade(t);
-                            setExitPct(String(Math.max(1, Math.round(100 - t.closed_pct))));
-                            setExitFeeRate(String(t.entry_fee_rate_pct));
-                          }}
+                          onClick={() => openExit(t)}
                           className="flex-1 min-h-11 rounded-xl bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 text-[11px] font-medium flex items-center justify-center gap-1"
                         >
                           <LogOut className="w-4 h-4" /> ثبت خروج / پله‌ای

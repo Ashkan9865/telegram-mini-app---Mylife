@@ -88,6 +88,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
   const [confirmDeletePillId, setConfirmDeletePillId] = useState<number | null>(null);
   const [confirmDeleteSupplementId, setConfirmDeleteSupplementId] = useState<number | null>(null);
   const [busyWellness, setBusyWellness] = useState<Record<string, boolean>>({});
+  const busyWellnessRef = useRef<Set<string>>(new Set());
   const setsTouchedRef = useRef(false);
   const repsTouchedRef = useRef(false);
 
@@ -393,7 +394,8 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
 
   async function addSupplement(name: string) {
     const key = `supplement:${name}`;
-    if (busyWellness[key]) return;
+    if (busyWellnessRef.current.has(key)) return;
+    busyWellnessRef.current.add(key);
     setBusyWellness((p) => ({ ...p, [key]: true }));
     try {
       await api.post("/api/wellness", { kind: "supplement", name });
@@ -402,13 +404,15 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
     } catch (err) {
       onToast(err instanceof Error ? err.message : "خطا در ثبت مکمل", true);
     } finally {
+      busyWellnessRef.current.delete(key);
       setBusyWellness((p) => ({ ...p, [key]: false }));
     }
   }
 
   async function addPill(x: GymListItem) {
     const key = `pill:${x.value}`;
-    if (busyWellness[key]) return;
+    if (busyWellnessRef.current.has(key)) return;
+    busyWellnessRef.current.add(key);
     setBusyWellness((p) => ({ ...p, [key]: true }));
     try {
       await api.post("/api/wellness", {
@@ -422,6 +426,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
     } catch (err) {
       onToast(err instanceof Error ? err.message : "خطا در ثبت قرص", true);
     } finally {
+      busyWellnessRef.current.delete(key);
       setBusyWellness((p) => ({ ...p, [key]: false }));
     }
   }

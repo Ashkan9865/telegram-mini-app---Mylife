@@ -189,6 +189,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         focus: selectedFocus,
         data_level: dataLevel,
       });
+      if (!res.report) throw new Error("پاسخ تحلیل کامل برنگشت؛ دوباره تلاش کن");
       haptic("success");
       setReports((prev) => [res.report, ...prev.filter((r) => r.id !== res.report.id)]);
       onToast(res.cached ? "گزارش کش‌شده ۲۴ ساعته برگشت (بدون هزینه جدید)" : "تحلیل هوشمند آماده شد");
@@ -222,6 +223,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
     setRunning(true);
     try {
       const res = await api.post<{ ok: boolean; status: string; gdriveStatus: string }>("/api/backups/run");
+      if (!res.status) throw new Error("وضعیت بکاپ از سرور برنگشت؛ فهرست بکاپ‌ها را چک کن");
       haptic(res.ok ? "success" : "error");
       onToast(`بکاپ انجام شد (${backupStatusFa(res.status)})`, !res.ok);
       await load();

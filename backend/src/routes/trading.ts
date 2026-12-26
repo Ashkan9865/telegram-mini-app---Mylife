@@ -1236,62 +1236,52 @@ export async function generateTradesCsv(
     binds.push(toDate);
   }
 
-  // Paginated fetch — zero silent row truncation
-  const allTrades: Record<string, unknown>[] = [];
-  let offset = 0;
-  const pageSize = 500;
-  while (true) {
-    const page = await env.DB.prepare(
-      `SELECT * FROM trades WHERE ${where.join(" AND ")} ORDER BY entry_at ASC, id ASC LIMIT ? OFFSET ?`
-    )
-      .bind(...binds, pageSize, offset)
-      .all<Record<string, unknown>>();
-    allTrades.push(...page.results);
-    if (page.results.length < pageSize) break;
-    offset += pageSize;
-  }
+  // One statement per relation (C4 statement budget): no pagination,
+  // no IN-chunks. Date filters apply to trades; exits/checkins join the
+  // same filtered set.
+  const tradesRes = await env.DB.prepare(
+    `SELECT * FROM trades WHERE ${where.join(" AND ")} ORDER BY entry_at ASC, id ASC`
+  )
+    .bind(...binds)
+    .all<Record<string, unknown>>();
+  const allTrades = tradesRes.results;
 
   const exitMap = new Map<number, { types: string[]; shots: string[] }>();
   const checkinMap = new Map<number, { pre?: Record<string, unknown>; in_trade?: Record<string, unknown>; post?: Record<string, unknown> }>();
 
   if (allTrades.length > 0) {
-    // Query exits & checkins in chunks to respect D1 parameter limits
-    const chunkSize = 50;
-    for (let i = 0; i < allTrades.length; i += chunkSize) {
-      const ids = allTrades.slice(i, i + chunkSize).map((t) => Number(t.id));
-      const ph = ids.map(() => "?").join(",");
+    const tradeWhere = where.map((w) => `t.${w}`).join(" AND ");
+    const exRes = await env.DB.prepare(
+      `SELECT e.trade_id, e.exit_type, e.exit_screenshot_url
+       FROM trade_exits e JOIN trades t ON t.id = e.trade_id
+       WHERE ${tradeWhere} ORDER BY e.exit_at ASC, e.id ASC`
+    )
+      .bind(...binds)
+      .all<{ trade_id: number; exit_type: string; exit_screenshot_url: string }>();
+    for (const ex of exRes.results) {
+      if (!exitMap.has(ex.trade_id)) exitMap.set(ex.trade_id, { types: [], shots: [] });
+      const entry = exitMap.get(ex.trade_id)!;
+      if (ex.exit_type) entry.types.push(ex.exit_type);
+      if (ex.exit_screenshot_url) entry.shots.push(ex.exit_screenshot_url);
+    }
 
-      const exRes = await env.DB.prepare(
-        `SELECT trade_id, exit_type, exit_screenshot_url FROM trade_exits WHERE trade_id IN (${ph}) ORDER BY exit_at ASC, id ASC`
+    if (mode === "personal") {
+      const chRes = await env.DB.prepare(
+        `SELECT c.* FROM trade_checkins c JOIN trades t ON t.id = c.trade_id
+         WHERE ${tradeWhere} ORDER BY c.timestamp ASC, c.id ASC`
       )
-        .bind(...ids)
-        .all<{ trade_id: number; exit_type: string; exit_screenshot_url: string }>();
-
-      for (const ex of exRes.results) {
-        if (!exitMap.has(ex.trade_id)) exitMap.set(ex.trade_id, { types: [], shots: [] });
-        const entry = exitMap.get(ex.trade_id)!;
-        if (ex.exit_type) entry.types.push(ex.exit_type);
-        if (ex.exit_screenshot_url) entry.shots.push(ex.exit_screenshot_url);
-      }
-
-      if (mode === "personal") {
-        const chRes = await env.DB.prepare(
-          `SELECT * FROM trade_checkins WHERE trade_id IN (${ph}) ORDER BY timestamp ASC, id ASC`
-        )
-          .bind(...ids)
-          .all<Record<string, unknown>>();
-
-        for (const ch of chRes.results) {
-          const tid = Number(ch.trade_id);
-          if (!checkinMap.has(tid)) checkinMap.set(tid, {});
-          const bucket = checkinMap.get(tid)!;
-          // Deterministic duplicate handling (rows are timestamp,id ASC):
-          // pre_trade keeps the FIRST check-in; in_trade/post_trade keep the
-          // LATEST, which reflects the final state of the position.
-          if (ch.phase === "pre_trade") bucket.pre ??= ch;
-          else if (ch.phase === "in_trade") bucket.in_trade = ch;
-          else if (ch.phase === "post_trade") bucket.post = ch;
-        }
+        .bind(...binds)
+        .all<Record<string, unknown>>();
+      for (const ch of chRes.results) {
+        const tid = Number(ch.trade_id);
+        if (!checkinMap.has(tid)) checkinMap.set(tid, {});
+        const bucket = checkinMap.get(tid)!;
+        // Deterministic duplicate handling (rows are timestamp,id ASC):
+        // pre_trade keeps the FIRST check-in; in_trade/post_trade keep the
+        // LATEST, which reflects the final state of the position.
+        if (ch.phase === "pre_trade") bucket.pre ??= ch;
+        else if (ch.phase === "in_trade") bucket.in_trade = ch;
+        else if (ch.phase === "post_trade") bucket.post = ch;
       }
     }
   }

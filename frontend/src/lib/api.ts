@@ -1,4 +1,5 @@
 import { getInitData } from "./telegram";
+import { isQueueableWrite, timeoutForPath, withClientTimestamp } from "./queuePolicy";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
@@ -12,9 +13,7 @@ export class ApiError extends Error {
   }
 }
 
-const REQUEST_TIMEOUT_MS = 8_000;
-
-async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function requestOnce<T>(path: string, init: RequestInit = {}, timeoutMs = timeoutForPath(path)): Promise<T> {
   if (!API_BASE) {
     throw new ApiError("آدرس VITE_API_BASE_URL تنظیم نشده است", 0, "CONFIG");
   }
@@ -29,7 +28,7 @@ async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
   }
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, { ...init, headers, signal: controller.signal });
@@ -163,9 +162,11 @@ export function retryNeedsReview(): void {
 }
 
 function enqueue(item: QueuedWrite): void {
+  // NO content dedupe (C1): two identical taps (e.g. two pills) are two
+  // user intents and both must be recorded. Double-tap protection lives in
+  // the buttons (busy/saving lock while a submit is in flight), and each
+  // intent carries its own Idempotency-Key.
   const queue = readQueue();
-  // Same write already waiting (double-tap while offline): keep one copy.
-  if (queue.some((q) => q.status !== "needs_review" && q.method === item.method && q.path === item.path && q.body === item.body)) return;
   queue.push(item);
   writeQueue(queue);
 }
@@ -180,37 +181,43 @@ export async function flushOfflineQueue(): Promise<number> {
   if (flushing || !API_BASE) return getQueueCount();
   flushing = true;
   try {
-    let queue = readQueue();
-    for (let i = 0; i < queue.length; i++) {
-      const item = queue[i]!;
-      if (item.status === "needs_review") continue;
+    // Re-read the queue before EVERY step and mutate only the entry we
+    // just sent, by id (C1): a write enqueued while a flush is in flight
+    // must never be overwritten by a stale in-memory copy.
+    for (let guard = 0; guard < QUEUE_MAX + 50; guard++) {
+      const item = readQueue().find((q) => q.status !== "needs_review");
+      if (!item) break;
       try {
         await requestOnce(item.path, {
           method: item.method,
           body: item.body ?? undefined,
           headers: { "Idempotency-Key": item.idempotencyKey },
         });
-        queue = queue.filter((q) => q.id !== item.id);
-        i--;
-        writeQueue(queue);
+        writeQueue(readQueue().filter((q) => q.id !== item.id));
         invalidateForPath(item.path);
       } catch (err) {
         const status = err instanceof ApiError ? err.status : 0;
         const code = err instanceof ApiError ? err.code : undefined;
-        if (status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429) {
-          item.status = "needs_review";
-          item.error = err instanceof Error ? err.message : "سرور این ثبت را نپذیرفت";
-          item.errorCode = code;
-          item.attempts += 1;
-          writeQueue(queue);
-          continue;
-        }
-        item.attempts += 1;
-        writeQueue(queue);
-        break;
+        const rejected = status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429;
+        writeQueue(readQueue().map((q) =>
+          q.id === item.id
+            ? {
+                ...q,
+                attempts: q.attempts + 1,
+                ...(rejected
+                  ? {
+                      status: "needs_review" as const,
+                      error: err instanceof Error ? err.message : "سرور این ثبت را نپذیرفت",
+                      errorCode: code,
+                    }
+                  : {}),
+              }
+            : q
+        ));
+        if (!rejected) break; // transient: keep order, retry later
       }
     }
-    return queue.length;
+    return getQueueCount();
   } finally {
     flushing = false;
   }
@@ -254,7 +261,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   // Never queue GETs, 4xx/auth errors, or a missing-API-base config error.
   const status = lastErr instanceof ApiError ? lastErr.status : -1;
   const code = lastErr instanceof ApiError ? lastErr.code : undefined;
-  if (QUEUEABLE.has(method) && status === 0 && code !== "CONFIG" && idempotencyKey) {
+  if (isQueueableWrite(method, path) && status === 0 && code !== "CONFIG" && idempotencyKey) {
     enqueue({
       id: crypto.randomUUID(),
       method,
@@ -269,34 +276,17 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   throw lastErr;
 }
 
-// In-flight POST dedupe: a double-tap (or retry of the same submit) reuses
-// the same Idempotency-Key, so the server replays the first response instead
-// of inserting twice. Key is kept briefly after failure for manual retry.
-const inflightPosts = new Map<string, { key: string; promise: Promise<unknown> }>();
-
+// Every POST is one user intent with its OWN Idempotency-Key (C1): no
+// content fingerprint dedupe, so two identical pill taps record twice.
+// Accidental double-taps are stopped by the submit buttons' busy lock.
+// The tap-time client timestamp is stamped here, before any queueing.
 function postIdempotent<T>(path: string, body?: unknown): Promise<T> {
-  const bodyJson = body ? JSON.stringify(body) : undefined;
-  const fingerprint = `${path}\n${bodyJson ?? ""}`;
-  const existing = inflightPosts.get(fingerprint);
-  if (existing) return existing.promise as Promise<T>;
-  const key = crypto.randomUUID();
-  const promise = request<T>(path, {
+  const stamped = withClientTimestamp(path, body, new Date().toISOString());
+  return request<T>(path, {
     method: "POST",
-    body: bodyJson,
-    headers: { "Idempotency-Key": key },
-  }).then(
-    (r) => {
-      // Brief success dedupe for double-taps; errors are never cached.
-      setTimeout(() => inflightPosts.delete(fingerprint), 3000);
-      return r;
-    },
-    (err) => {
-      inflightPosts.delete(fingerprint);
-      throw err;
-    }
-  );
-  inflightPosts.set(fingerprint, { key, promise });
-  return promise;
+    body: stamped ? JSON.stringify(stamped) : undefined,
+    headers: { "Idempotency-Key": crypto.randomUUID() },
+  });
 }
 
 const getCache = new Map<string, { at: number; data: unknown }>();

@@ -72,18 +72,24 @@ export function useFormDraft<T extends Record<string, unknown>>(
   opts?: { paused?: boolean }
 ): DraftHandle {
   const restoredRef = useRef(false);
+  const restoredKeyRef = useRef<string | null>(null);
   const restoreRef = useRef(restore);
   restoreRef.current = restore;
   const [restored, setRestored] = useState(false);
   const paused = opts?.paused ?? false;
 
   useEffect(() => {
-    if (restoredRef.current) return;
+    // Restore on mount AND whenever the key changes (e.g. exit draft is
+    // keyed by trade.id — opening another trade must load ITS draft, C3).
+    if (restoredKeyRef.current === key) return;
+    restoredKeyRef.current = key;
     restoredRef.current = true;
     const draft = loadDraft<T>(key);
     if (draft) {
       restoreRef.current(draft);
       setRestored(true);
+    } else {
+      setRestored(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
