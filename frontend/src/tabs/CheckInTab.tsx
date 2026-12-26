@@ -7,6 +7,8 @@ import { loadDraft, useFormDraft } from "../lib/draft";
 import type { MealLog, SleepLog } from "../types";
 import { ChipMultiSelect, DraftIndicator, EmptyState, ErrorCard, Field, ScorePicker, SectionTitle, Segmented, Skeleton, SubmitButton } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
+import { MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
+import { normalizeNumericText, optionalNumber } from "../lib/numbers";
 
 type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
 type SleepMode = "pre_sleep" | "post_sleep";
@@ -86,7 +88,7 @@ function CustomTime({ value, onChange }: { value: string; onChange: (v: string) 
 const tsPayload = (custom: string) => (custom ? { timestamp: fromDatetimeLocal(custom) ?? undefined } : {});
 
 export function CheckInTab({ onToast }: { onToast: Toast }) {
-  const [section, setSection] = useState<"sleep" | "meal">("sleep");
+  const [section, setSection] = useState<"sleep" | "meal" | "meds">("sleep");
   const [sleepMode, setSleepMode] = useState<SleepMode>("pre_sleep");
   const [mealMode, setMealMode] = useState<MealMode>("pre_meal");
 
@@ -249,8 +251,12 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     }
     const cleanDreams = dreams.filter((d) => d.text.trim() !== "" || d.mood.trim() !== "")
       .map((d) => ({ text: d.text.trim(), mood: d.mood.trim() }));
-    const cleanAwakenings = awakenings.filter((a) => a.time !== "" || a.duration_minutes !== "" || a.note.trim() !== "")
-      .map((a) => ({ time: a.time || null, duration_minutes: a.duration_minutes === "" ? null : Number(a.duration_minutes), note: a.note.trim() }));
+    const cleanAwakenings: { time: string | null; duration_minutes: number | null; note: string }[] = [];
+    for (const a of awakenings.filter((x) => x.time !== "" || x.duration_minutes !== "" || x.note.trim() !== "")) {
+      const mins = optionalNumber(a.duration_minutes, "مدت بیدار ماندن (دقیقه)", { min: 0, integer: true });
+      if (!mins.ok) return onToast(mins.error, true);
+      cleanAwakenings.push({ time: a.time || null, duration_minutes: mins.value, note: a.note.trim() });
+    }
     // فقط فیلدهای همان لحظه؛ رویا/بیداری هرگز روی قبل خواب نمی‌نشینند.
     const payload: Record<string, unknown> = sleepMode === "pre_sleep"
       ? { energy_level: preEnergy, stress_level: preStress, caffeine_before: caffeine, screen_before: screen, mood_tags: preMoods, note: preNote.trim(), ...tsPayload(preTime) }
@@ -417,16 +423,18 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-base font-extrabold">🌙 خواب و غذا</h2>
-        <SectionSettings title="خواب و غذا" onToast={onToast}
-          groups={[]}
+        <h2 className="text-base font-extrabold">🩺 سلامت</h2>
+        <SectionSettings title="سلامت" onToast={onToast}
+          groups={[{ title: "قرص‌ها", source: "app", kind: "pill" }, { title: "مکمل‌ها", source: "app", kind: "supplement" }]}
           defaults={[{ key: "timezone", label: "منطقه زمانی", type: "timezone" }]} />
       </div>
 
       <Segmented label="بخش" value={section} onChange={setSection}
-        options={[{ value: "sleep", label: "🌙 خواب" }, { value: "meal", label: "🍽 تغذیه" }]} />
+        options={[{ value: "sleep", label: "🌙 خواب" }, { value: "meal", label: "🍽 تغذیه" }, { value: "meds", label: "💊 قرص و مکمل" }]} />
 
-      {section === "sleep" ? (
+      {section === "meds" && <MedicationPanel onToast={onToast} />}
+
+      {section === "meds" ? null : section === "sleep" ? (
         <>
           <Segmented label="پرسشنامه خواب" value={sleepMode} color="sky"
             onChange={(m) => { if (editingSleep && editingSleep.type !== m) cancelSleepEdit(); setSleepMode(m); }}
@@ -505,7 +513,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
                       </Field>
                       <Field label="مدت بیدار ماندن (دقیقه)">
                         <input dir="ltr" inputMode="numeric" className="input-base" placeholder="مثلاً ۱۵" value={a.duration_minutes}
-                          onChange={(e) => setAwakenings(awakenings.map((x, j) => (j === i ? { ...x, duration_minutes: e.target.value } : x)))} />
+                          onChange={(e) => setAwakenings(awakenings.map((x, j) => (j === i ? { ...x, duration_minutes: normalizeNumericText(e.target.value) } : x)))} />
                       </Field>
                     </div>
                     <Field label="یادداشت بیداری">
@@ -533,6 +541,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
             </div>
           )}
 
+          <SleepInsights logs={sleepLogs} onToast={onToast} onChanged={() => loadSleep()} />
           <div className="space-y-2">
             <SectionTitle>آخرین لاگ‌های خواب</SectionTitle>
             {sleepState.loading && sleepLogs.length === 0 ? <Skeleton rows={3} />
@@ -586,6 +595,8 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               </Field>
               <ScorePicker label="میزان گرسنگی" required value={hunger} onChange={setHunger} onClear={() => setHunger(null)} color="amber" />
               <ScorePicker label="سطح انرژی فعلی" value={preMealEnergy} onChange={setPreMealEnergy} onClear={() => setPreMealEnergy(null)} color="indigo" />
+              <MealExtras logs={mealLogs} note={preMealNote} setNote={setPreMealNote}
+                onRepeat={(m) => { setPreMealName(m.meal_name || ""); setPreSlot((m.meal_slot === "other" ? "lunch" : m.meal_slot) as MealSlot); onToast("غذای قبلی تکرار شد"); }} />
               <Field label="نیت قبل غذا">
                 <input className="input-base" placeholder="چرا و چقدر می‌خواهم بخورم؟" value={intention} onChange={(e) => setIntention(e.target.value)} />
               </Field>
@@ -614,6 +625,8 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <ScorePicker label="رضایت بعد غذا" value={satisfaction} onChange={setSatisfaction} onClear={() => setSatisfaction(null)} color="sky" />
               <ScorePicker label="کیفیت / سلامت وعده" value={mealQuality} onChange={setMealQuality} onClear={() => setMealQuality(null)} color="sky" />
               <ScorePicker label="انرژی بعد غذا" value={postMealEnergy} onChange={setPostMealEnergy} onClear={() => setPostMealEnergy(null)} color="indigo" />
+              <MealExtras logs={mealLogs} note={postMealNote} setNote={setPostMealNote}
+                onRepeat={(m) => { setPostMealName(m.meal_name || ""); setPostSlot((m.meal_slot === "other" ? "lunch" : m.meal_slot) as MealSlot); onToast("غذای قبلی تکرار شد؛ امتیازها را تازه انتخاب کن"); }} />
               <Field label="یادداشت">
                 <input className="input-base" placeholder="اختیاری" value={postMealNote} onChange={(e) => setPostMealNote(e.target.value)} />
               </Field>

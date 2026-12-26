@@ -1,21 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { CloudUpload, Sparkles, AlertTriangle, CheckCircle2, Trash2, Eye, ShieldCheck } from "lucide-react";
+import { Sparkles, AlertTriangle, CheckCircle2, Trash2, Eye, ShieldCheck } from "lucide-react";
 import { api } from "../lib/api";
-import { backupStatusFa, destinationFa, formatDateShort, formatTime } from "../lib/format";
+import { formatDateShort, formatMoney, formatNum, formatTime } from "../lib/format";
+import { BarChart, Sparkline, type ChartPoint } from "../components/charts";
+import { dayLabel, lastNDates, sum, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
 import { SectionTitle, SubmitButton } from "../components/ui";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
-
-interface BackupRun {
-  id: number;
-  trigger_source: string;
-  started_at: string;
-  status: string;
-  gdrive_status: string;
-  r2_prefix: string;
-  error_message: string;
-}
 
 interface DigestDay {
   date: string;
@@ -85,15 +77,14 @@ const dtLabel = (iso?: string | null) => (iso ? `${formatDateShort(iso)} • ${f
 const dateOnlyLabel = (d?: string | null) => (d ? formatDateShort(d) : "—");
 
 export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
-  const [backups, setBackups] = useState<BackupRun[]>([]);
+  const [chartData, setChartData] = useState<{ sleep: ChartPoint[]; equity: ChartPoint[]; spending: ChartPoint[] } | null>(null);
   const [days, setDays] = useState<DigestDay[]>([]);
   const [reports, setReports] = useState<AiReport[]>([]);
-  const [aiConfigured, setAiConfigured] = useState<boolean>(true);
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [selectedDays, setSelectedDays] = useState<number>(30);
   const [selectedFocus, setSelectedFocus] = useState<AiReport["focus"]>("overview");
   const [analyzing, setAnalyzing] = useState(false);
   const [dataLevel, setDataLevel] = useState<1 | 2 | 3>(2);
-  const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadErrs, setLoadErrs] = useState<Record<string, string>>({});
   const [confirmDeleteReportId, setConfirmDeleteReportId] = useState<number | null>(null);
@@ -104,24 +95,20 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
   const [previewConfirmed, setPreviewConfirmed] = useState(false);
   const [serverPreview, setServerPreview] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState("");
-  const [destinations, setDestinations] = useState<{ r2?: boolean; gdrive?: boolean }>({});
   const [previewLoading, setPreviewLoading] = useState(false);
 
   const load = useCallback(async () => {
-    // allSettled: backups/digest/reports fail independently.
-    const [b, d, r, bs] = await Promise.allSettled([
-      api.get<{ ok: true; items: BackupRun[] }>("/api/backups"),
+    // Optional /api/reports/charts; fallback computes from digest + lists.
+    const [charts, d, r] = await Promise.allSettled([
+      tryGet<any>("/api/reports/charts?days=30"),
       api.get<{ ok: true; days: DigestDay[] }>("/api/analytics/digest"),
       api.get<{ ok: true; ai_configured: boolean; data_level?: number; items: AiReport[] }>("/api/ai/reports"),
-      api.get<{ ok: true; destinations?: { r2?: boolean; gdrive?: boolean } }>("/api/backups/status"),
     ]);
-    if (bs.status === "fulfilled" && bs.value.destinations) setDestinations(bs.value.destinations);
     const errs: Record<string, string> = {};
     const msg = (x: PromiseRejectedResult, fallback: string) =>
       x.reason instanceof Error ? x.reason.message : fallback;
-    if (b.status === "fulfilled") setBackups(Array.isArray(b.value.items) ? b.value.items : []);
-    else errs.backups = msg(b, "خطا در بارگذاری بکاپ‌ها");
-    if (d.status === "fulfilled") setDays((Array.isArray(d.value.days) ? d.value.days : []).slice(-14).reverse());
+    let digest: DigestDay[] = [];
+    if (d.status === "fulfilled") { digest = Array.isArray(d.value.days) ? d.value.days : []; setDays(digest.slice(-14).reverse()); }
     else errs.digest = msg(d, "خطا در بارگذاری نمای روزانه");
     if (r.status === "fulfilled") {
       setReports(Array.isArray(r.value.items) ? r.value.items : []);
@@ -129,6 +116,31 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
       if (r.value.data_level === 1 || r.value.data_level === 2 || r.value.data_level === 3)
         setDataLevel(r.value.data_level);
     } else errs.reports = msg(r, "خطا در بارگذاری گزارش‌های AI");
+    const remote = charts.status === "fulfilled" ? charts.value : null;
+    const toPoints = (rows: any): ChartPoint[] | null => Array.isArray(rows) && rows.length
+      ? rows.map((x: any) => ({ label: dayLabel(String(x.date ?? x.label ?? "")), value: typeof x.value === "number" ? x.value : null }))
+      : null;
+    const remoteSleep = toPoints(remote?.sleep ?? remote?.charts?.sleep);
+    const remoteEquity = toPoints(remote?.equity ?? remote?.charts?.equity);
+    const remoteSpending = toPoints(remote?.spending ?? remote?.charts?.spending);
+    if (remoteSleep || remoteEquity || remoteSpending) {
+      setChartData({ sleep: remoteSleep ?? [], equity: remoteEquity ?? [], spending: remoteSpending ?? [] });
+    } else {
+      const [fin, trades] = await Promise.allSettled([
+        api.get<{ ok: true; items: any[] }>("/api/finance?range=month&limit=200"),
+        api.get<{ ok: true; items: any[] }>("/api/trading/trades?limit=100"),
+      ]);
+      const dates = lastNDates(14);
+      const byDate = new Map(digest.map((x) => [x.date, x]));
+      let run = 0;
+      const tradeItems = trades.status === "fulfilled" ? (trades.value.items ?? []) : [];
+      const finItems = fin.status === "fulfilled" ? (fin.value.items ?? []) : [];
+      setChartData({
+        sleep: dates.map((dt) => ({ label: dayLabel(dt), value: byDate.get(dt)?.sleep?.duration_minutes ? Math.round((byDate.get(dt)!.sleep!.duration_minutes! / 60) * 10) / 10 : null })),
+        equity: dates.map((dt) => { run += sum(tradeItems.filter((t) => t.entry_local_date === dt).map((t) => t.total_net_pnl_usdt ?? 0)); return { label: dayLabel(dt), value: Math.round(run * 100) / 100 }; }),
+        spending: dates.map((dt) => ({ label: dayLabel(dt), value: sum(finItems.filter((f) => f.kind === "expense" && f.currency === "IRT" && f.local_date === dt).map((f) => f.amount ?? 0)) })),
+      });
+    }
     setLoadErrs(errs);
     setLoading(false);
   }, []);
@@ -216,22 +228,6 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         return next;
       });
       onToast(err instanceof Error ? err.message : "خطا در حذف گزارش", true);
-    }
-  }
-
-  async function runBackupNow() {
-    setRunning(true);
-    try {
-      const res = await api.post<{ ok: boolean; status: string; gdriveStatus: string }>("/api/backups/run");
-      if (!res.status) throw new Error("وضعیت بکاپ از سرور برنگشت؛ فهرست بکاپ‌ها را چک کن");
-      haptic(res.ok ? "success" : "error");
-      onToast(`بکاپ انجام شد (${backupStatusFa(res.status)})`, !res.ok);
-      await load();
-    } catch (err) {
-      haptic("error");
-      onToast(err instanceof Error ? err.message : "خطا در اجرای بکاپ", true);
-    } finally {
-      setRunning(false);
     }
   }
 
@@ -345,6 +341,22 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
 
   return (
     <div className="space-y-4">
+      <h2 className="text-base font-extrabold">📊 گزارش‌ها</h2>
+      <div className="card p-4 space-y-3">
+        <SectionTitle>نمودارها</SectionTitle>
+        <div>
+          <div className="text-[11px] font-semibold text-zinc-400 mb-1">خواب (ساعت در شب)</div>
+          <BarChart points={chartData?.sleep ?? []} color="#38BDF8" format={(v) => `${formatNum(v, 1)}h`} />
+        </div>
+        <div>
+          <div className="text-[11px] font-semibold text-zinc-400 mb-1">روند موجودی/PnL تجمعی ترید ($)</div>
+          <Sparkline points={chartData?.equity ?? []} height={72} format={(v) => `${formatNum(v, 0)}$`} />
+        </div>
+        <div>
+          <div className="text-[11px] font-semibold text-zinc-400 mb-1">خرج روزانه (تومان)</div>
+          <BarChart points={chartData?.spending ?? []} color="#F59E0B" format={(v) => formatMoney(v, "IRT")} />
+        </div>
+      </div>
       {/* Gemini AI Pattern-Mining Panel */}
       <div className="card p-4 space-y-3 border-indigo-500/30">
         <SectionTitle
@@ -356,7 +368,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
                   : "bg-amber-500/15 text-amber-300 border-amber-500/30"
               }`}
             >
-              {aiConfigured ? "Gemini فعال" : "حالت آماری محلی"}
+              {aiConfigured === null ? "وضعیت Gemini نامشخص" : aiConfigured ? "Gemini فعال" : "حالت آماری محلی"}
             </span>
           }
         >
@@ -483,7 +495,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
           </div>
         )}
 
-        {!aiConfigured && <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs leading-6 text-amber-200">Gemini هنوز وصل نیست: کلید <b dir="ltr">GEMINI_API_KEY</b> روی Worker نیست. در پوشه backend بزن: <code dir="ltr">npx.cmd wrangler secret put GEMINI_API_KEY</code> و کلید را همان‌جا وارد کن، نه در چت. تا آن وقت گزارش آماری محلی کار می‌کند.</div>}
+        {aiConfigured === false && <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs leading-6 text-amber-200">Gemini هنوز وصل نیست: کلید <b dir="ltr">GEMINI_API_KEY</b> روی Worker نیست. در پوشه backend بزن: <code dir="ltr">npx.cmd wrangler secret put GEMINI_API_KEY</code> و کلید را همان‌جا وارد کن، نه در چت. تا آن وقت گزارش آماری محلی کار می‌کند.</div>}
         <SubmitButton variant="primary" loading={analyzing} onClick={runAiNow}
           disabled={dataLevel === 3 && !previewConfirmed}>
           {dataLevel === 3 && !previewConfirmed
@@ -519,32 +531,6 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         )
       )}
 
-      {/* Backup Card */}
-      <div className="card p-4 space-y-3">
-        <SectionTitle>
-          <span className="inline-flex items-center gap-1.5">
-            <CloudUpload className="w-4 h-4 text-sky-400" /> بکاپ روزانه (CSV + AI Digest)
-          </span>
-        </SectionTitle>
-        {errBanner("backups")}
-        {backups[0] && (
-          <p className="text-xs text-zinc-400">
-            آخرین بکاپ: <b className="text-zinc-200">{dtLabel(backups[0].started_at)}</b>
-            {" • وضعیت: "}<b className={backups[0].status === "ok" ? "text-emerald-300" : "text-amber-300"}>{backupStatusFa(backups[0].status)}</b>
-            {" • Drive: "}{backupStatusFa(backups[0].gdrive_status)}
-          </p>
-        )}
-        <p className="text-xs text-zinc-400 leading-relaxed">
-          کرون خودکار هر شب ساعت ۲۳:۰۰ به وقت تهران، تمام جداول را بدون برش <code dir="ltr">LIMIT</code> به فرمت CSV (با UTF-8 BOM) همراه با
-          دو خروجی ترید (کامل و تمیز) و فایل <code dir="ltr">ai_daily_digest.json</code> ذخیره می‌کند.
-          مقصدها الان: Google Drive {destinationFa(destinations.gdrive)}، R2 {destinationFa(destinations.r2)}.
-          {destinations.r2 ? "" : " تا وقتی R2 فعال نشود، بکاپ فقط روی Google Drive می‌نشیند."}
-        </p>
-        <SubmitButton variant="sky" loading={running} onClick={runBackupNow}>
-          اجرای دستی بکاپ همین الان
-        </SubmitButton>
-      </div>
-
       {/* Daily Digest Preview */}
       <div className="space-y-2">
         <SectionTitle>نمای روزانه داده (۱۴ روز اخیر)</SectionTitle>
@@ -575,34 +561,6 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         )}
       </div>
 
-      {/* Backup History */}
-      <div className="space-y-2">
-        <SectionTitle>تاریخچه اجراهای بکاپ</SectionTitle>
-        {backups.length === 0 ? (
-          <div className="card p-5 text-center text-xs text-zinc-400">هنوز بکاپی اجرا نشده است.</div>
-        ) : (
-          backups.map((b) => (
-            <div key={b.id} className="card p-3 text-xs space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-zinc-200 tabular-nums">
-                  {b.trigger_source} • {dtLabel(b.started_at)}
-                </span>
-                <span className={`px-2 py-1 rounded-md text-[11px] ${
-                  b.status === "ok"
-                    ? "bg-emerald-500/20 text-emerald-300"
-                    : b.status === "partial"
-                      ? "bg-amber-500/20 text-amber-300"
-                      : "bg-rose-500/20 text-rose-300"
-                }`}>
-                  {backupStatusFa(b.status)}
-                </span>
-              </div>
-              <div className="text-[11px] text-zinc-400">Drive: {backupStatusFa(b.gdrive_status)}{b.r2_prefix ? <> • R2: <span dir="ltr">{b.r2_prefix}</span></> : " • R2: —"}</div>
-              {b.error_message && <div className="text-[11px] text-rose-300">{b.error_message}</div>}
-            </div>
-          ))
-        )}
-      </div>
     </div>
   );
 }

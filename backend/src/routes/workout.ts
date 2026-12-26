@@ -1,5 +1,55 @@
 import type { Env } from "../types.ts";
-import { AppError } from "../lib/errors.ts";
+import { AppError, parseJsonSafe } from "../lib/errors.ts";
+import { epley1Rm, toKg } from "../lib/phase13.ts";
+import type { SetDetail } from "../lib/validation.ts";
+
+/** Map an exercise row: parsed set_details, volume and best e1RM (kg). */
+export function mapExerciseRow(row: Record<string, unknown>) {
+  const setDetails = parseJsonSafe<SetDetail[]>(row.sets_json as string, []);
+  const unit = String(row.weight_unit ?? "kg");
+  let volumeKg: number;
+  let bestE1rm: number;
+  if (setDetails.length) {
+    volumeKg = setDetails.reduce(
+      (acc, st) => acc + st.reps * toKg(st.weight, st.weight_unit ?? unit),
+      0
+    );
+    bestE1rm = Math.max(
+      ...setDetails.map((st) => epley1Rm(toKg(st.weight, st.weight_unit ?? unit), st.reps))
+    );
+  } else {
+    const wKg = toKg(Number(row.weight ?? 0), unit);
+    volumeKg = Number(row.sets ?? 0) * Number(row.reps ?? 0) * wKg;
+    bestE1rm = epley1Rm(wKg, Number(row.reps ?? 0));
+  }
+  return {
+    ...row,
+    set_details: setDetails,
+    volume_kg: Math.round(volumeKg * 10) / 10,
+    e1rm_kg: Math.round(bestE1rm * 10) / 10,
+  };
+}
+
+/** Derive legacy sets/reps/weight from set-by-set detail when present. */
+function deriveFromSets(
+  setDetails: SetDetail[] | undefined,
+  fallback: { sets?: number; reps?: number; weight: number; weight_unit: string }
+) {
+  if (!setDetails?.length) {
+    return {
+      sets: fallback.sets ?? 1,
+      reps: fallback.reps ?? 1,
+      weight: fallback.weight,
+      weight_unit: fallback.weight_unit,
+    };
+  }
+  return {
+    sets: setDetails.length,
+    reps: Math.round(setDetails.reduce((a, st) => a + st.reps, 0) / setDetails.length),
+    weight: Math.max(...setDetails.map((st) => st.weight)),
+    weight_unit: setDetails[0]?.weight_unit ?? fallback.weight_unit,
+  };
+}
 import { nowIso, toLocalDate } from "../lib/time.ts";
 import {
   addExerciseSchema,
@@ -27,7 +77,11 @@ export async function getActiveWorkout(env: Env) {
     .bind(session.id)
     .all();
 
-  return { ok: true, session, exercises: exercises.results };
+  return {
+    ok: true,
+    session,
+    exercises: (exercises.results as Record<string, unknown>[]).map(mapExerciseRow),
+  };
 }
 
 export async function listWorkouts(request: Request, env: Env) {
@@ -110,23 +164,30 @@ export async function addExercise(request: Request, env: Env) {
     .bind(body.session_id)
     .first<{ cnt: number }>();
 
+  if (!body.set_details?.length && (body.sets === undefined || body.reps === undefined)) {
+    throw new AppError("ست و تکرار یا جزئیات ست‌به‌ست لازم است", 400, "VALIDATION_ERROR");
+  }
+  const derived = deriveFromSets(body.set_details, body);
   const res = await env.DB.prepare(
     `INSERT INTO workout_exercises
-      (session_id, order_index, exercise_name, sets, reps, weight, weight_unit, rpe, rest_sec, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      (session_id, order_index, exercise_name, sets, reps, weight, weight_unit, rpe, rest_sec, note, created_at,
+       sets_json, muscle_group)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       body.session_id,
       countRow?.cnt ?? 0,
       body.exercise_name,
-      body.sets,
-      body.reps,
-      body.weight,
-      body.weight_unit,
+      derived.sets,
+      derived.reps,
+      derived.weight,
+      derived.weight_unit,
       body.rpe ?? null,
       body.rest_sec ?? null,
       body.note,
-      nowIso()
+      nowIso(),
+      JSON.stringify(body.set_details ?? []),
+      body.muscle_group
     )
     .run();
 
@@ -141,20 +202,31 @@ export async function updateExercise(request: Request, env: Env, idRaw: string |
     .first<Record<string, unknown>>();
   if (!existing) throw new AppError("حرکت پیدا نشد", 404, "NOT_FOUND");
 
+  const derived = body.set_details?.length
+    ? deriveFromSets(body.set_details, {
+        weight: body.weight ?? Number(existing.weight),
+        weight_unit: body.weight_unit ?? String(existing.weight_unit),
+      })
+    : null;
   await env.DB.prepare(
     `UPDATE workout_exercises
-     SET exercise_name = ?, sets = ?, reps = ?, weight = ?, weight_unit = ?, rpe = ?, rest_sec = ?, note = ?
+     SET exercise_name = ?, sets = ?, reps = ?, weight = ?, weight_unit = ?, rpe = ?, rest_sec = ?, note = ?,
+         sets_json = ?, muscle_group = ?
      WHERE id = ?`
   )
     .bind(
       body.exercise_name ?? existing.exercise_name,
-      body.sets ?? existing.sets,
-      body.reps ?? existing.reps,
-      body.weight ?? existing.weight,
-      body.weight_unit ?? existing.weight_unit,
+      derived?.sets ?? body.sets ?? existing.sets,
+      derived?.reps ?? body.reps ?? existing.reps,
+      derived?.weight ?? body.weight ?? existing.weight,
+      derived?.weight_unit ?? body.weight_unit ?? existing.weight_unit,
       body.rpe !== undefined ? body.rpe : existing.rpe,
       body.rest_sec !== undefined ? body.rest_sec : existing.rest_sec,
       body.note ?? existing.note,
+      body.set_details !== undefined
+        ? JSON.stringify(body.set_details)
+        : existing.sets_json,
+      body.muscle_group ?? existing.muscle_group,
       id
     )
     .run();

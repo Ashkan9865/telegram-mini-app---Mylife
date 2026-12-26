@@ -1,4 +1,5 @@
 import { AppError } from "./errors.ts";
+import { normalizeQueryValue } from "./digits.ts";
 
 /**
  * Cursor pagination contract for list endpoints:
@@ -19,12 +20,12 @@ export function parsePageParams(
   maxLimit = 200
 ): PageParams {
   const url = new URL(request.url);
-  const rawLimit = url.searchParams.get("limit");
+  const rawLimit = normalizeQueryValue(url.searchParams.get("limit"));
   const limit =
     rawLimit === null
       ? defaultLimit
       : Math.min(Math.max(Math.floor(Number(rawLimit)) || defaultLimit, 1), maxLimit);
-  const rawBefore = url.searchParams.get("before_id");
+  const rawBefore = normalizeQueryValue(url.searchParams.get("before_id"));
   let beforeId: number | null = null;
   if (rawBefore !== null && rawBefore !== "") {
     const n = Number(rawBefore);

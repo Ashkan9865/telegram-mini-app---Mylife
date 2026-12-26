@@ -11,6 +11,9 @@ import {
 } from "../lib/settings.ts";
 import { isValidIsoDateString, nowIso, toLocalDate } from "../lib/time.ts";
 import { isoDateTimeSchema, parseBody, parsePositiveIntId, timezoneSchema } from "../lib/validation.ts";
+import { writePhase13Settings } from "../lib/phase13.ts";
+import { addDaysToLocalDate } from "../lib/time.ts";
+import { normalizeQueryValue } from "../lib/digits.ts";
 
 /**
  * Customizable lists, activity/wellness logs, trading journal, UI defaults.
@@ -35,10 +38,21 @@ const listKindSchema = z.enum([
  * and dose amount. Merged into the stored meta_json on create/update, so
  * unrelated stored keys survive; a `null` value clears that key.
  */
+const clockSchema = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/, "ساعت باید HH:MM باشد");
 const listMetaSchema = z
   .object({
     daily_target: z.number().finite().nonnegative().max(100_000).nullable().optional(),
     dose: z.number().finite().nonnegative().max(100_000).nullable().optional(),
+    // Medication schedule / inventory (phase 13, pill+supplement lists).
+    times: z.array(clockSchema).max(12).nullable().optional(),
+    weekdays: z.array(z.number().int().min(0).max(6)).max(7).nullable().optional(),
+    reminder_enabled: z.boolean().nullable().optional(),
+    inventory_count: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+    low_stock_threshold: z.number().finite().min(0).max(100_000).nullable().optional(),
+    unit: z.string().trim().max(30).nullable().optional(),
+    muscle_group: z.string().trim().max(60).nullable().optional(),
   })
   .strict();
 
@@ -242,6 +256,9 @@ const createActivitySchema = z
     duration_minutes: z.number().int().positive().max(1440).optional().nullable(),
     note: z.string().max(1000).default(""),
     timestamp: isoDateTimeSchema.optional(),
+    is_habit: z.boolean().default(false),
+    started_at: isoDateTimeSchema.optional().nullable(),
+    ended_at: isoDateTimeSchema.optional().nullable(),
     local_date: z
       .string()
       .refine(isValidIsoDateString, "تاریخ باید YYYY-MM-DD معتبر باشد")
@@ -256,6 +273,9 @@ const updateActivitySchema = z
     duration_minutes: z.number().int().positive().max(1440).optional().nullable(),
     note: z.string().max(1000).optional(),
     timestamp: isoDateTimeSchema.optional(),
+    is_habit: z.boolean().optional(),
+    started_at: isoDateTimeSchema.optional().nullable(),
+    ended_at: isoDateTimeSchema.optional().nullable(),
     local_date: z
       .string()
       .refine(isValidIsoDateString, "تاریخ باید YYYY-MM-DD معتبر باشد")
@@ -270,6 +290,12 @@ const updateActivitySchema = z
 function dayScope(request: Request, tz: string): { sql: string; binds: unknown[] } {
   const url = new URL(request.url);
   if (url.searchParams.get("all") === "1") return { sql: "", binds: [] };
+  const daysRaw = normalizeQueryValue(url.searchParams.get("days"));
+  if (daysRaw !== null && Number(daysRaw) > 0) {
+    const days = Math.min(Math.floor(Number(daysRaw)), 365);
+    const from = addDaysToLocalDate(toLocalDate(new Date(), tz), -days + 1);
+    return { sql: " AND local_date >= ?", binds: [from] };
+  }
   const dateParam = url.searchParams.get("date");
   const date =
     dateParam && isValidIsoDateString(dateParam) ? dateParam : toLocalDate(new Date(), tz);
@@ -288,7 +314,15 @@ export async function listActivity(request: Request, env: Env, tz: string) {
     .bind(...scope.binds, ...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
   const { items, ...meta } = pageSlice(res.results, limit);
-  return { ok: true, items, ...meta };
+  return {
+    ok: true,
+    items: items.map((r) => ({
+      ...r,
+      is_habit: Boolean(r.is_habit),
+      is_running: Boolean(r.started_at) && !r.ended_at,
+    })),
+    ...meta,
+  };
 }
 
 export async function createActivity(request: Request, env: Env, tz: string) {
@@ -296,11 +330,24 @@ export async function createActivity(request: Request, env: Env, tz: string) {
   const now = nowIso();
   const ts = body.timestamp ?? now;
   const localDate = body.local_date ?? toLocalDate(ts, tz);
+  const duration =
+    body.duration_minutes ??
+    (body.started_at && body.ended_at
+      ? Math.max(
+          0,
+          Math.round((Date.parse(body.ended_at) - Date.parse(body.started_at)) / 60000)
+        )
+      : null);
   const res = await env.DB.prepare(
-    `INSERT INTO activity_logs (local_date, timestamp, title, category, duration_minutes, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO activity_logs
+      (local_date, timestamp, title, category, duration_minutes, note, created_at,
+       started_at, ended_at, is_habit)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
-    .bind(localDate, ts, body.title, body.category, body.duration_minutes ?? null, body.note, now)
+    .bind(
+      localDate, ts, body.title, body.category, duration, body.note, now,
+      body.started_at ?? null, body.ended_at ?? null, body.is_habit ? 1 : 0
+    )
     .run();
   return { ok: true, id: res.meta.last_row_id, local_date: localDate };
 }
@@ -318,7 +365,8 @@ export async function updateActivity(request: Request, env: Env, idRaw: string, 
   const localDate = body.local_date ?? toLocalDate(ts, tz);
   await env.DB.prepare(
     `UPDATE activity_logs
-     SET local_date = ?, timestamp = ?, title = ?, category = ?, duration_minutes = ?, note = ?
+     SET local_date = ?, timestamp = ?, title = ?, category = ?, duration_minutes = ?, note = ?,
+         started_at = ?, ended_at = ?, is_habit = ?
      WHERE id = ?`
   )
     .bind(
@@ -328,6 +376,9 @@ export async function updateActivity(request: Request, env: Env, idRaw: string, 
       body.category ?? existing.category,
       body.duration_minutes !== undefined ? body.duration_minutes : existing.duration_minutes,
       body.note ?? existing.note,
+      body.started_at !== undefined ? body.started_at : existing.started_at,
+      body.ended_at !== undefined ? body.ended_at : existing.ended_at,
+      body.is_habit === undefined ? existing.is_habit : body.is_habit ? 1 : 0,
       id
     )
     .run();
@@ -354,6 +405,10 @@ const createWellnessSchema = z
     unit: z.string().trim().max(30).default(""),
     note: z.string().max(500).default(""),
     timestamp: isoDateTimeSchema.optional(),
+    status: z.enum(["taken", "skipped", "missed"]).default("taken"),
+    scheduled_time: clockSchema.optional().nullable(),
+    /** Units taken from inventory (default 1 for pill/supplement taken). */
+    inventory_units: z.number().min(0).max(1000).optional(),
   })
   .strict();
 
@@ -365,8 +420,42 @@ const updateWellnessSchema = z
     unit: z.string().trim().max(30).optional(),
     note: z.string().max(500).optional(),
     timestamp: isoDateTimeSchema.optional(),
+    status: z.enum(["taken", "skipped", "missed"]).optional(),
+    scheduled_time: clockSchema.optional().nullable(),
+    inventory_units: z.number().min(0).max(1000).optional(),
   })
   .strict();
+
+/**
+ * Adjust a pill/supplement list item's inventory_count in meta_json.
+ * Returns the new count (null when the item has no inventory tracked).
+ */
+export async function adjustInventory(
+  env: Env,
+  kind: string,
+  name: string,
+  delta: number
+): Promise<{ inventory_count: number | null; low_stock: boolean }> {
+  if (kind === "water" || delta === 0) return { inventory_count: null, low_stock: false };
+  const row = await env.DB.prepare(
+    "SELECT id, meta_json FROM app_lists WHERE kind = ? AND value = ?"
+  )
+    .bind(kind, name)
+    .first<{ id: number; meta_json: string }>();
+  if (!row) return { inventory_count: null, low_stock: false };
+  const meta = parseJsonSafe<Record<string, unknown>>(row.meta_json, {});
+  if (typeof meta.inventory_count !== "number") {
+    return { inventory_count: null, low_stock: false };
+  }
+  const next = Math.max(0, Math.round((meta.inventory_count + delta) * 100) / 100);
+  meta.inventory_count = next;
+  await env.DB.prepare("UPDATE app_lists SET meta_json = ?, updated_at = ? WHERE id = ?")
+    .bind(JSON.stringify(meta), nowIso(), row.id)
+    .run();
+  const threshold =
+    typeof meta.low_stock_threshold === "number" ? meta.low_stock_threshold : 0;
+  return { inventory_count: next, low_stock: next <= threshold };
+}
 
 export async function listWellness(request: Request, env: Env, tz: string) {
   const { limit, beforeId } = parsePageParams(request, 100);
@@ -388,13 +477,23 @@ export async function createWellness(request: Request, env: Env, tz: string) {
   const now = nowIso();
   const ts = body.timestamp ?? now;
   const localDate = toLocalDate(ts, tz);
+  const units =
+    body.status === "taken" && body.kind !== "water"
+      ? (body.inventory_units ?? 1)
+      : 0;
   const res = await env.DB.prepare(
-    `INSERT INTO wellness_logs (local_date, timestamp, kind, name, amount, unit, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO wellness_logs
+      (local_date, timestamp, kind, name, amount, unit, note, created_at,
+       status, scheduled_time, inventory_units)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
-    .bind(localDate, ts, body.kind, body.name, body.amount ?? null, body.unit, body.note, now)
+    .bind(
+      localDate, ts, body.kind, body.name, body.amount ?? null, body.unit, body.note, now,
+      body.status, body.scheduled_time ?? null, units
+    )
     .run();
-  return { ok: true, id: res.meta.last_row_id, local_date: localDate };
+  const inventory = await adjustInventory(env, body.kind, body.name, -units);
+  return { ok: true, id: res.meta.last_row_id, local_date: localDate, ...inventory };
 }
 
 export async function updateWellness(request: Request, env: Env, idRaw: string, tz: string) {
@@ -408,34 +507,64 @@ export async function updateWellness(request: Request, env: Env, idRaw: string, 
   if (!existing) throw new AppError("رکورد پیدا نشد", 404, "NOT_FOUND");
   const ts = body.timestamp ?? String(existing.timestamp);
   const localDate = toLocalDate(ts, tz);
+  const nextKind = body.kind ?? String(existing.kind);
+  const nextName = body.name ?? String(existing.name);
+  const nextStatus = body.status ?? String(existing.status ?? "taken");
+  const nextUnits =
+    nextStatus === "taken" && nextKind !== "water"
+      ? (body.inventory_units ?? Number(existing.inventory_units ?? 0) ?? 1)
+      : 0;
   await env.DB.prepare(
     `UPDATE wellness_logs
-     SET local_date = ?, timestamp = ?, kind = ?, name = ?, amount = ?, unit = ?, note = ?
+     SET local_date = ?, timestamp = ?, kind = ?, name = ?, amount = ?, unit = ?, note = ?,
+         status = ?, scheduled_time = ?, inventory_units = ?
      WHERE id = ?`
   )
     .bind(
       localDate,
       ts,
-      body.kind ?? existing.kind,
-      body.name ?? existing.name,
+      nextKind,
+      nextName,
       body.amount !== undefined ? body.amount : existing.amount,
       body.unit ?? existing.unit,
       body.note ?? existing.note,
+      nextStatus,
+      body.scheduled_time !== undefined ? body.scheduled_time : existing.scheduled_time,
+      nextUnits,
       id
     )
     .run();
-  return { ok: true, id, local_date: localDate };
+  // Inventory follows the edit: restore old units, deduct new ones.
+  await adjustInventory(
+    env,
+    String(existing.kind),
+    String(existing.name),
+    Number(existing.inventory_units ?? 0)
+  );
+  const inventory = await adjustInventory(env, nextKind, nextName, -nextUnits);
+  return { ok: true, id, local_date: localDate, ...inventory };
 }
 
 export async function deleteWellness(env: Env, idRaw: string) {
   const id = parsePositiveIntId(idRaw);
-  const res = await env.DB.prepare(
+  const existing = await env.DB.prepare(
+    "SELECT kind, name, inventory_units FROM wellness_logs WHERE id = ? AND deleted_at IS NULL"
+  )
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!existing) throw new AppError("رکورد پیدا نشد", 404, "NOT_FOUND");
+  await env.DB.prepare(
     "UPDATE wellness_logs SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL"
   )
     .bind(nowIso(), id)
     .run();
-  if (!res.meta.changes) throw new AppError("رکورد پیدا نشد", 404, "NOT_FOUND");
-  return { ok: true, id };
+  const inventory = await adjustInventory(
+    env,
+    String(existing.kind),
+    String(existing.name),
+    Number(existing.inventory_units ?? 0)
+  );
+  return { ok: true, id, ...inventory };
 }
 
 // --- Trading journal entries ---
@@ -553,6 +682,18 @@ const defaultsPatchSchema = z
     gym_push_name: gymNameSchema.optional(),
     gym_pull_name: gymNameSchema.optional(),
     gym_legs_name: gymNameSchema.optional(),
+    // Phase 13 frontend keys (stored verbatim; some mirrored below).
+    sleep_reminder_enabled: z.boolean().optional(),
+    sleep_reminder_time: clockSchema.optional().nullable(),
+    daily_loss_cap_usdt: z.number().positive().max(100_000_000).optional().nullable(),
+    trading_active_account: z.string().trim().max(80).optional().nullable(),
+    trading_accounts: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+    finance_monthly_budget_irt: z.number().min(0).max(100_000_000_000).optional().nullable(),
+    finance_savings_goal_irt: z.number().min(0).max(100_000_000_000).optional().nullable(),
+    finance_savings_goal_saved_irt: z.number().min(0).max(100_000_000_000).optional().nullable(),
+    finance_fx_usd_irt: z.number().positive().max(10_000_000_000).optional().nullable(),
+    finance_recurring: z.array(z.record(z.unknown())).max(100).optional(),
+    dashboard_sections: z.array(z.string().trim().min(1).max(40)).max(30).optional(),
   })
   .strict();
 
@@ -575,5 +716,25 @@ export async function setDefaults(request: Request, env: Env) {
     .bind(JSON.stringify(next), nowIso())
     .run();
   invalidateTimezoneCache(env);
+  // Mirror the keys the backend acts on into phase13 settings so the
+  // daily-loss cap / sleep reminder / FX work whichever UI wrote them.
+  const mirror: Record<string, unknown> = {};
+  if (patch.daily_loss_cap_usdt !== undefined) {
+    mirror.daily_loss_cap_usdt = patch.daily_loss_cap_usdt;
+  }
+  if (patch.finance_fx_usd_irt !== undefined) {
+    mirror.fx = { usd_irt: patch.finance_fx_usd_irt };
+  }
+  if (patch.sleep_reminder_time !== undefined || patch.sleep_reminder_enabled !== undefined) {
+    mirror.reminders = {
+      sleep_time:
+        patch.sleep_reminder_enabled === false
+          ? null
+          : (patch.sleep_reminder_time ?? next.sleep_reminder_time ?? null),
+    };
+  }
+  if (Object.keys(mirror).length) {
+    await writePhase13Settings(env, mirror as never);
+  }
   return { ok: true, defaults: next };
 }

@@ -302,6 +302,9 @@ export function invalidateForPath(path: string) {
   invalidateApiCache(prefix);
   invalidateApiCache("/api/summary");
   invalidateApiCache("/api/analytics");
+  invalidateApiCache("/api/dashboard");
+  invalidateApiCache("/api/reports");
+  invalidateApiCache("/api/search");
 }
 export const api = {
   get: <T>(path: string) => request<T>(path, { method: "GET" }),

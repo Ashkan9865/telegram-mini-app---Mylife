@@ -1,5 +1,5 @@
 import type { Env } from "../types.ts";
-import { AppError } from "../lib/errors.ts";
+import { AppError, parseJsonSafe } from "../lib/errors.ts";
 import { diffMinutes, nowIso, toLocalDate } from "../lib/time.ts";
 import {
   createMealSchema,
@@ -23,7 +23,14 @@ export async function listMeals(request: Request, env: Env) {
     .all<Record<string, unknown>>();
 
   const { items, ...meta } = pageSlice(res.results, limit);
-  return { ok: true, items, ...meta };
+  return {
+    ok: true,
+    items: items.map((r) => ({
+      ...r,
+      symptoms: parseJsonSafe<string[]>(r.symptoms_json as string, []),
+    })),
+    ...meta,
+  };
 }
 
 export async function createMeal(request: Request, env: Env, tz: string) {
@@ -76,8 +83,8 @@ export async function createMeal(request: Request, env: Env, tz: string) {
   const res = await env.DB.prepare(
     `INSERT INTO meal_logs
       (pair_id, type, timestamp, local_date, meal_slot, meal_name, hunger_level, fullness_level,
-       energy_level, quality_score, protein_g, carbs_g, fats_g, attention_level, distraction_level, satisfaction_level, intention, eating_speed, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       energy_level, quality_score, protein_g, carbs_g, fats_g, attention_level, distraction_level, satisfaction_level, intention, eating_speed, note, created_at, updated_at, symptoms_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       pairId,
@@ -100,7 +107,8 @@ export async function createMeal(request: Request, env: Env, tz: string) {
       fields.eating_speed,
       fields.note,
       now,
-      now
+      now,
+      JSON.stringify(body.type === "post_meal" ? body.symptoms : [])
     )
     .run();
 
@@ -136,7 +144,7 @@ export async function updateMeal(
      SET timestamp = ?, local_date = ?, meal_slot = ?, meal_name = ?, hunger_level = ?,
          fullness_level = ?, energy_level = ?, quality_score = ?, protein_g = ?, carbs_g = ?,
          fats_g = ?, attention_level = ?, distraction_level = ?, satisfaction_level = ?,
-         intention = ?, eating_speed = ?, note = ?, updated_at = ?
+         intention = ?, eating_speed = ?, note = ?, symptoms_json = ?, updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -157,6 +165,11 @@ export async function updateMeal(
       isPost ? "" : (body.intention ?? existing.intention),
       postOnly(body.eating_speed, existing.eating_speed),
       body.note ?? existing.note,
+      isPost
+        ? body.symptoms !== undefined
+          ? JSON.stringify(body.symptoms)
+          : existing.symptoms_json
+        : "[]",
       nowIso(),
       id
     )

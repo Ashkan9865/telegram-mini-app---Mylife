@@ -8,6 +8,7 @@ import { getTodaySummary } from "../routes/analytics.ts";
 import { generateTradesCsv } from "../routes/trading.ts";
 import { runAiAnalysis } from "../services/ai.ts";
 import { runFullBackup } from "../services/backup.ts";
+import { buildWeeklyReport, collectDueReminders } from "../services/reminders.ts";
 
 interface TelegramUpdate {
   message?: {
@@ -69,6 +70,8 @@ export async function handleBotWebhook(request: Request, env: Env, ctx: Executio
         "از دکمه Menu پایین برای باز کردن مینی‌اپ استفاده کن.\n\n" +
         "دستورات سریع:\n" +
         "/status — خلاصه امروز\n" +
+        "/weekly — گزارش هفتگی\n" +
+        "/reminders — یادآوری‌های امروز\n" +
         "/backup — اجرای دستی بکاپ CSV + AI Digest\n" +
         "/ai — تحلیل هوشمند ۱۴ روز اخیر با Gemini\n" +
         "/export_personal — دریافت CSV کامل تریدها (با احساسات)\n" +
@@ -108,6 +111,17 @@ export async function handleBotWebhook(request: Request, env: Env, ctx: Executio
         `تسک‌ها: ${s.tasks.done}/${s.tasks.total} (مهم باقی‌مانده: ${s.tasks.high_pending})\n` +
         `تریدهای امروز: ${s.trades_today.total} | PnL: <code>${s.trades_today.net_pnl_usdt} USDT</code> | باز: ${s.trades_today.open_count}\n` +
         `جلسه تمرین فعال: ${s.active_workout ? "بله 🏋️" : "خیر"}`
+    );
+  } else if (command === "/weekly") {
+    await sendTelegramMessage(env.BOT_TOKEN, chatId, await buildWeeklyReport(env, tz));
+  } else if (command === "/reminders") {
+    const due = await collectDueReminders(env, tz);
+    await sendTelegramMessage(
+      env.BOT_TOKEN,
+      chatId,
+      due.length
+        ? due.map((r) => r.text).join("\n\n")
+        : "✅ یادآوری سررسیدی برای الان نیست."
     );
   } else if (command === "/backup") {
     await sendTelegramMessage(env.BOT_TOKEN, chatId, "⏳ در حال تهیه بکاپ CSV و ارسال...");

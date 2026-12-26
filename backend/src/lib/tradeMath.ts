@@ -64,6 +64,7 @@ export function computePlannedTradeMetrics(params: {
 }
 
 export interface ExitCalcResult {
+  fundingFeeUsdt: number;
   closedQty: number;
   closedMarginUsdt: number;
   grossPnlUsdt: number;
@@ -81,6 +82,8 @@ export function computeTradeExit(params: {
   pctOfMarginClosed: number;
   entryFeeRatePct: number;
   exitFeeRatePct: number;
+  /** Funding fee paid for this exit slice (phase 13), subtracted from net. */
+  fundingFeeUsdt?: number;
   stopLossPrice?: number | null;
 }): ExitCalcResult {
   const fraction = params.pctOfMarginClosed / 100;
@@ -92,7 +95,8 @@ export function computeTradeExit(params: {
   const entryFee = params.entryPrice * closedQty * (params.entryFeeRatePct / 100);
   const exitFee = params.exitPrice * closedQty * (params.exitFeeRatePct / 100);
   const feesUsdt = entryFee + exitFee;
-  const netPnlUsdt = grossPnlUsdt - feesUsdt;
+  const fundingFeeUsdt = Math.max(0, params.fundingFeeUsdt ?? 0);
+  const netPnlUsdt = grossPnlUsdt - feesUsdt - fundingFeeUsdt;
 
   let actualRr: number | null = null;
   if (params.stopLossPrice && params.stopLossPrice > 0) {
@@ -104,6 +108,7 @@ export function computeTradeExit(params: {
   }
 
   return {
+    fundingFeeUsdt: round(fundingFeeUsdt, 4),
     closedQty: round(closedQty, 8),
     closedMarginUsdt: round(closedMarginUsdt, 4),
     grossPnlUsdt: round(grossPnlUsdt, 4),

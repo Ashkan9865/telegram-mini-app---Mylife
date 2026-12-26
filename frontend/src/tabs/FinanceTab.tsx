@@ -7,6 +7,8 @@ import { useFormDraft } from "../lib/draft";
 import type { FinanceLog } from "../types";
 import { DraftIndicator, LiveClock, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
+import { FinanceInsights } from "../components/moneyPanels";
+import { normalizeNumericText, requiredNumber } from "../lib/numbers";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -44,7 +46,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
   const [kind, setKind] = useState<FinanceLog["kind"]>("expense");
   const [currency, setCurrency] = useState<FinanceLog["currency"]>("IRT");
   const [amount, setAmount] = useState("");
-  const [category, setCategory] = useState("غذا");
+  const [category, setCategory] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("");
   const [note, setNote] = useState("");
   const [whenLocal, setWhenLocal] = useState(""); // datetime-local; empty = auto now
@@ -132,11 +134,10 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    const num = Number(amount);
-    if (!Number.isFinite(num) || num <= 0) {
-      onToast("مبلغ معتبر وارد کنید", true);
-      return;
-    }
+    const parsed = requiredNumber(amount, "مبلغ", { min: 0, allowZero: false });
+    if (!parsed.ok) { onToast(parsed.error, true); return; }
+    const num = parsed.value!;
+    if (!category.trim()) { onToast("دسته‌بندی را وارد کن؛ چیزی حدس زده نمی‌شود", true); return; }
     const whenIso = whenLocal ? fromDatetimeLocal(whenLocal) ?? undefined : undefined;
     if (whenLocal && !whenIso) { onToast("زمان تراکنش معتبر نیست", true); return; }
     if (whenIso && new Date(whenIso).getTime() > Date.now() + 5 * 60_000) {
@@ -147,7 +148,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
       kind,
       currency,
       amount: num,
-      category: category.trim() || "سایر",
+      category: category.trim(),
       payment_method: paymentMethod.trim(),
       note: note.trim(),
     };
@@ -300,6 +301,8 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
         );
       })}
 
+      <FinanceInsights items={items} onToast={onToast} onChanged={load} />
+
       {/* Add / edit transaction form */}
       <form ref={formRef} onSubmit={submit} className="card p-4 space-y-3 scroll-mt-4">
         <SectionTitle
@@ -351,7 +354,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
               key={id}
               type="button"
               aria-pressed={kind === id}
-              onClick={() => { setKind(id); const first = (lists[`finance_${id}`] ?? [])[0]; if (first && !editing) setCategory(first.value); }}
+              onClick={() => setKind(id)}
               className={`min-h-11 rounded-xl text-xs font-medium border ${
                 kind === id ? "bg-indigo-600/25 border-indigo-500 text-indigo-200" : "bg-zinc-950 border-zinc-800 text-zinc-400"
               }`}
@@ -384,7 +387,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
             inputMode="decimal"
             placeholder="0"
             value={amount}
-            onChange={(e) => setAmount(e.target.value)}
+            onChange={(e) => setAmount(normalizeNumericText(e.target.value))}
             className="input-base mt-1 min-h-11 tabular-nums"
           />
         </label>

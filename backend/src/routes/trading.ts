@@ -3,8 +3,10 @@ import { buildCsv, type CsvColumn } from "../lib/csv.ts";
 import { AppError, parseJsonSafe } from "../lib/errors.ts";
 import { diffMinutes, nowIso, toLocalDate } from "../lib/time.ts";
 import { classifyOutcome, computePlannedTradeMetrics, computeTradeExit, round } from "../lib/tradeMath.ts";
+import { readPhase13Settings } from "../lib/phase13.ts";
 import {
   createTradeExitSchema,
+  createTradingAccountSchema,
   createTradeSchema,
   createTransferSchema,
   createVariableSchema,
@@ -41,12 +43,19 @@ async function fetchRowsByTradeIds(
   return rows;
 }
 
-async function getCurrentAccountBalance(env: Env, accountId = 1): Promise<{
+async function getCurrentAccountBalance(
+  env: Env,
+  accountId = 1,
+  /** Phase 13: balance as of an instant (backdated trades must not see
+   *  transfers/exits that happened after their entry). */
+  asOfIso?: string
+): Promise<{
   account: Record<string, unknown>;
   startingBalanceUsdt: number;
   netTransfersUsdt: number;
   realizedPnlUsdt: number;
   totalFeesUsdt: number;
+  totalFundingUsdt: number;
   currentBalanceUsdt: number;
 }> {
   const account = await env.DB.prepare("SELECT * FROM trading_accounts WHERE id = ?")
@@ -61,23 +70,36 @@ async function getCurrentAccountBalance(env: Env, accountId = 1): Promise<{
       `SELECT COALESCE(SUM(CASE
           WHEN direction IN ('deposit', 'margin_in') THEN amount_cents
           ELSE -amount_cents END), 0) AS net_cents
-       FROM trading_transfers WHERE account_id = ? AND deleted_at IS NULL`
+       FROM trading_transfers
+       WHERE account_id = ? AND deleted_at IS NULL ${asOfIso ? "AND timestamp <= ?" : ""}`
     )
-      .bind(accountId)
+      .bind(...(asOfIso ? [accountId, asOfIso] : [accountId]))
       .first<{ net_cents: number }>(),
-    env.DB.prepare(
-      `SELECT COALESCE(SUM(total_net_pnl_usdt), 0) AS net_pnl,
-              COALESCE(SUM(total_fees_usdt), 0) AS total_fees
-       FROM trades WHERE account_id = ? AND deleted_at IS NULL`
-    )
-      .bind(accountId)
-      .first<{ net_pnl: number; total_fees: number }>(),
+    asOfIso
+      ? env.DB.prepare(
+          `SELECT COALESCE(SUM(e.net_pnl_usdt), 0) AS net_pnl,
+                  COALESCE(SUM(e.fees_usdt), 0) AS total_fees,
+                  COALESCE(SUM(e.funding_fee_usdt), 0) AS total_funding
+           FROM trade_exits e JOIN trades t ON t.id = e.trade_id
+           WHERE t.account_id = ? AND t.deleted_at IS NULL AND e.exit_at <= ?`
+        )
+          .bind(accountId, asOfIso)
+          .first<{ net_pnl: number; total_fees: number; total_funding: number }>()
+      : env.DB.prepare(
+          `SELECT COALESCE(SUM(total_net_pnl_usdt), 0) AS net_pnl,
+                  COALESCE(SUM(total_fees_usdt), 0) AS total_fees,
+                  COALESCE(SUM(total_funding_fee_usdt), 0) AS total_funding
+           FROM trades WHERE account_id = ? AND deleted_at IS NULL`
+        )
+          .bind(accountId)
+          .first<{ net_pnl: number; total_fees: number; total_funding: number }>(),
   ]);
 
   const startingBalanceUsdt = round(Number(account.starting_balance_cents ?? 0) / 100, 2);
   const netTransfersUsdt = round(Number(transfersRow?.net_cents ?? 0) / 100, 2);
   const realizedPnlUsdt = round(Number(tradesRow?.net_pnl ?? 0), 4);
   const totalFeesUsdt = round(Number(tradesRow?.total_fees ?? 0), 4);
+  const totalFundingUsdt = round(Number(tradesRow?.total_funding ?? 0), 4);
   const currentBalanceUsdt = round(startingBalanceUsdt + netTransfersUsdt + realizedPnlUsdt, 4);
 
   return {
@@ -86,6 +108,7 @@ async function getCurrentAccountBalance(env: Env, accountId = 1): Promise<{
     netTransfersUsdt,
     realizedPnlUsdt,
     totalFeesUsdt,
+    totalFundingUsdt,
     currentBalanceUsdt,
   };
 }
@@ -104,6 +127,7 @@ interface TradeAggregateValues {
   avg_exit_price: number | null;
   total_gross_pnl_usdt: number;
   total_fees_usdt: number;
+  total_funding_fee_usdt: number;
   total_net_pnl_usdt: number;
   actual_rr: number | null;
   trade_gain_pct: number | null;
@@ -139,6 +163,7 @@ function computeTradeAggregates(
       avg_exit_price: null,
       total_gross_pnl_usdt: 0,
       total_fees_usdt: 0,
+      total_funding_fee_usdt: 0,
       total_net_pnl_usdt: 0,
       actual_rr: null,
       trade_gain_pct: null,
@@ -154,6 +179,7 @@ function computeTradeAggregates(
   let weightedPriceSum = 0;
   let grossPnl = 0;
   let fees = 0;
+  let funding = 0;
   let netPnl = 0;
   let weightedRrSum = 0;
   let rrWeightSum = 0;
@@ -166,6 +192,7 @@ function computeTradeAggregates(
     weightedPriceSum += Number(ex.exit_price) * pct;
     grossPnl += Number(ex.gross_pnl_usdt);
     fees += Number(ex.fees_usdt);
+    funding += Number(ex.funding_fee_usdt ?? 0);
     netPnl += Number(ex.net_pnl_usdt);
     if (ex.actual_rr !== null && ex.actual_rr !== undefined) {
       weightedRrSum += Number(ex.actual_rr) * pct;
@@ -198,6 +225,7 @@ function computeTradeAggregates(
     avg_exit_price: avgExitPrice,
     total_gross_pnl_usdt: totalGross,
     total_fees_usdt: totalFees,
+    total_funding_fee_usdt: round(funding, 4),
     total_net_pnl_usdt: totalNet,
     actual_rr: actualRr,
     trade_gain_pct: tradeGainPct,
@@ -221,7 +249,7 @@ function aggregateUpdateStatement(
   return env.DB.prepare(
     `UPDATE trades
      SET status = ?, closed_pct = ?, last_exit_at = ?, avg_exit_price = ?,
-         total_gross_pnl_usdt = ?, total_fees_usdt = ?, total_net_pnl_usdt = ?,
+         total_gross_pnl_usdt = ?, total_fees_usdt = ?, total_funding_fee_usdt = ?, total_net_pnl_usdt = ?,
          actual_rr = ?, trade_gain_pct = ?, account_change_pct = ?,
          balance_after_usdt = ?, duration_minutes = ?, outcome = ?, primary_tracking = ?,
          updated_at = ?
@@ -233,6 +261,7 @@ function aggregateUpdateStatement(
     v.avg_exit_price,
     v.total_gross_pnl_usdt,
     v.total_fees_usdt,
+    v.total_funding_fee_usdt,
     v.total_net_pnl_usdt,
     v.actual_rr,
     v.trade_gain_pct,
@@ -277,13 +306,52 @@ function mapCheckinRow(row: Record<string, unknown>) {
   };
 }
 
+/**
+ * Trade score 0-100 (phase 13): checklist discipline 40, rule adherence
+ * (latest post/in check-in) 25, self rating 20, outcome quality 15.
+ * Missing inputs score neutrally (half) so an unrated trade is not
+ * punished as a zero.
+ */
+export function computeTradeScore(
+  row: Record<string, unknown>,
+  checkins: Record<string, unknown>[] = []
+): { score: number; breakdown: Record<string, number> } {
+  const checklist = round((Number(row.checklist_score ?? 0) / 100) * 40, 1);
+  const adherenceRows = checkins.filter((c) => c.rule_adherence != null);
+  const adherence = adherenceRows.length
+    ? round((Number(adherenceRows[adherenceRows.length - 1]!.rule_adherence) / 5) * 25, 1)
+    : 12.5;
+  const rating =
+    row.rating != null ? round((Number(row.rating) / 5) * 20, 1) : 10;
+  const rr = row.actual_rr != null ? Number(row.actual_rr) : null;
+  const outcome =
+    row.status !== "closed"
+      ? 7.5
+      : rr !== null
+        ? round(Math.max(0, Math.min(15, 7.5 + rr * 3.75)), 1)
+        : Number(row.total_net_pnl_usdt ?? 0) > 0
+          ? 12
+          : Number(row.total_net_pnl_usdt ?? 0) < 0
+            ? 3
+            : 7.5;
+  const breakdown = { checklist, rule_adherence: adherence, rating, outcome };
+  return {
+    score: round(checklist + adherence + rating + outcome, 1),
+    breakdown,
+  };
+}
+
 function mapTradeRow(
   row: Record<string, unknown>,
   exits: Record<string, unknown>[] = [],
   checkins: Record<string, unknown>[] = []
 ) {
+  const { score, breakdown } = computeTradeScore(row, checkins);
   return {
     ...row,
+    screenshot_url: row.entry_screenshot_url ?? "",
+    trade_score: score,
+    trade_score_breakdown: breakdown,
     checklist: parseJsonSafe<Record<string, boolean>>(row.checklist_json as string, {}),
     mistake_tags: parseJsonSafe<string[]>(row.mistake_tags_json as string, []),
     exits,
@@ -359,10 +427,144 @@ export async function deleteVariable(env: Env, idRaw: string) {
 }
 
 // --- Account & Stats ---
-export async function getTradingStats(env: Env) {
-  const bal = await getCurrentAccountBalance(env, 1);
+interface EquityEvent {
+  at: string;
+  date: string;
+  kind: "transfer" | "exit";
+  amount_usdt: number;
+  trade_id: number | null;
+  symbol: string;
+}
 
-  const [aggRow, recentEquityRes] = await Promise.all([
+/**
+ * Event-ordered equity (phase 13): transfers and exits interleaved by
+ * their real timestamps, starting from the opening balance. The old
+ * curve applied all transfers up front and ordered closed trades by
+ * entry, which misstated drawdown for backdated/partial trades.
+ */
+async function buildEquity(
+  env: Env,
+  accountId: number | null,
+  startingBalanceUsdt: number
+) {
+  const acctSql = accountId === null ? "" : "AND account_id = ?";
+  const acctBind = accountId === null ? [] : [accountId];
+  const [transfers, exits] = await Promise.all([
+    env.DB.prepare(
+      `SELECT timestamp AS at, local_date AS date, direction, amount_cents
+       FROM trading_transfers WHERE deleted_at IS NULL ${acctSql}
+       ORDER BY timestamp ASC, id ASC`
+    )
+      .bind(...acctBind)
+      .all<Record<string, unknown>>(),
+    env.DB.prepare(
+      `SELECT e.exit_at AS at, e.exit_local_date AS date, e.net_pnl_usdt AS amount,
+              e.trade_id, t.symbol
+       FROM trade_exits e JOIN trades t ON t.id = e.trade_id
+       WHERE t.deleted_at IS NULL ${accountId === null ? "" : "AND t.account_id = ?"}
+       ORDER BY e.exit_at ASC, e.id ASC`
+    )
+      .bind(...acctBind)
+      .all<Record<string, unknown>>(),
+  ]);
+  const events: EquityEvent[] = [
+    ...transfers.results.map((r) => ({
+      at: String(r.at),
+      date: String(r.date),
+      kind: "transfer" as const,
+      amount_usdt:
+        (r.direction === "deposit" || r.direction === "margin_in" ? 1 : -1) *
+        (Number(r.amount_cents) / 100),
+      trade_id: null,
+      symbol: "",
+    })),
+    ...exits.results.map((r) => ({
+      at: String(r.at),
+      date: String(r.date),
+      kind: "exit" as const,
+      amount_usdt: Number(r.amount),
+      trade_id: Number(r.trade_id),
+      symbol: String(r.symbol ?? ""),
+    })),
+  ].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.kind === "transfer" ? -1 : 1));
+
+  let running = startingBalanceUsdt;
+  let peak = running;
+  let maxDrawdownPct = 0;
+  let maxDrawdownUsdt = 0;
+  const curve = events.map((e) => {
+    running = round(running + e.amount_usdt, 4);
+    if (running > peak) peak = running;
+    const ddUsdt = peak - running;
+    if (ddUsdt > maxDrawdownUsdt) maxDrawdownUsdt = ddUsdt;
+    if (peak > 0) maxDrawdownPct = Math.max(maxDrawdownPct, (ddUsdt / peak) * 100);
+    return {
+      at: e.at,
+      date: e.date,
+      kind: e.kind,
+      trade_id: e.trade_id,
+      symbol: e.symbol,
+      amount_usdt: round(e.amount_usdt, 4),
+      balance: round(running, 2),
+      drawdown_pct: peak > 0 ? round((ddUsdt / peak) * 100, 2) : 0,
+    };
+  });
+  return {
+    curve,
+    maxDrawdownPct: round(maxDrawdownPct, 2),
+    maxDrawdownUsdt: round(maxDrawdownUsdt, 2),
+    finalBalance: round(running, 4),
+  };
+}
+
+function breakdownBy(
+  rows: Record<string, unknown>[],
+  key: (r: Record<string, unknown>) => string
+) {
+  const map = new Map<string, { trades: number; wins: number; net_pnl_usdt: number }>();
+  for (const r of rows) {
+    const k = key(r) || "—";
+    const entry = map.get(k) ?? { trades: 0, wins: 0, net_pnl_usdt: 0 };
+    entry.trades++;
+    if (r.outcome === "win") entry.wins++;
+    entry.net_pnl_usdt = round(entry.net_pnl_usdt + Number(r.total_net_pnl_usdt ?? 0), 2);
+    map.set(k, entry);
+  }
+  return [...map.entries()]
+    .map(([value, v]) => ({
+      value,
+      ...v,
+      win_rate_pct: v.trades ? round((v.wins / v.trades) * 100, 1) : 0,
+    }))
+    .sort((a, b) => b.trades - a.trades)
+    .slice(0, 20);
+}
+
+export async function getTradingStats(request: Request, env: Env, tz: string) {
+  const url = new URL(request.url);
+  const accountParam = url.searchParams.get("account_id");
+  const accountId =
+    accountParam === "all" ? null : accountParam ? parsePositiveIntId(accountParam) : 1;
+  const today = toLocalDate(new Date(), tz);
+
+  const accountsRes = await env.DB.prepare(
+    "SELECT * FROM trading_accounts ORDER BY id ASC"
+  ).all<Record<string, unknown>>();
+  const selected =
+    accountId === null
+      ? accountsRes.results
+      : accountsRes.results.filter((a) => Number(a.id) === accountId);
+  if (accountId !== null && selected.length === 0) {
+    throw new AppError("حساب معاملاتی پیدا نشد", 404, "NOT_FOUND");
+  }
+  const starting = round(
+    selected.reduce((acc, a) => acc + Number(a.starting_balance_cents ?? 0) / 100, 0),
+    2
+  );
+
+  const acctSql = accountId === null ? "" : "AND account_id = ?";
+  const acctBind = accountId === null ? [] : [accountId];
+  const [aggRow, closedRes, equity, pnlTodayRow, settings, checkinsRes] = await Promise.all([
     env.DB.prepare(
       `SELECT
          COUNT(*) AS total_trades,
@@ -370,113 +572,407 @@ export async function getTradingStats(env: Env) {
          SUM(CASE WHEN status = 'closed' AND outcome = 'loss' THEN 1 ELSE 0 END) AS losses,
          SUM(CASE WHEN status = 'closed' AND outcome = 'breakeven' THEN 1 ELSE 0 END) AS breakevens,
          SUM(CASE WHEN status IN ('open', 'partial') THEN 1 ELSE 0 END) AS open_positions,
-         SUM(CASE WHEN status = 'closed' AND total_net_pnl_usdt > 0 THEN total_net_pnl_usdt ELSE 0 END) AS gross_wins,
-         SUM(CASE WHEN status = 'closed' AND total_net_pnl_usdt < 0 THEN ABS(total_net_pnl_usdt) ELSE 0 END) AS gross_losses,
-         AVG(CASE WHEN status = 'closed' AND actual_rr IS NOT NULL THEN actual_rr END) AS avg_rr,
-         AVG(CASE WHEN status = 'closed' AND duration_minutes IS NOT NULL THEN duration_minutes END) AS avg_duration_min
-       FROM trades WHERE account_id = 1 AND deleted_at IS NULL`
-    ).first<Record<string, number | null>>(),
+         COALESCE(SUM(total_net_pnl_usdt), 0) AS realized_pnl,
+         COALESCE(SUM(total_fees_usdt), 0) AS total_fees,
+         COALESCE(SUM(total_funding_fee_usdt), 0) AS total_funding
+       FROM trades WHERE deleted_at IS NULL ${acctSql}`
+    )
+      .bind(...acctBind)
+      .first<Record<string, number | null>>(),
     env.DB.prepare(
-      `SELECT id, entry_local_date, symbol, total_net_pnl_usdt, status
+      `SELECT id, symbol, strategy, side, timeframe, exchange, outcome,
+              total_net_pnl_usdt, actual_rr, duration_minutes, checklist_score,
+              rating, status, mistake_tags_json, last_exit_at, entry_at
        FROM trades
-       WHERE account_id = 1 AND deleted_at IS NULL AND status = 'closed'
+       WHERE deleted_at IS NULL AND status = 'closed' ${acctSql}
        ORDER BY COALESCE(last_exit_at, entry_at) ASC, id ASC`
-    ).all<{ id: number; entry_local_date: string; symbol: string; total_net_pnl_usdt: number }>(),
+    )
+      .bind(...acctBind)
+      .all<Record<string, unknown>>(),
+    buildEquity(env, accountId, starting),
+    // PnL today is by EXIT date (phase 13), not entry date.
+    env.DB.prepare(
+      `SELECT COALESCE(SUM(e.net_pnl_usdt), 0) AS pnl, COUNT(*) AS exits
+       FROM trade_exits e JOIN trades t ON t.id = e.trade_id
+       WHERE t.deleted_at IS NULL AND e.exit_local_date = ?
+         ${accountId === null ? "" : "AND t.account_id = ?"}`
+    )
+      .bind(today, ...acctBind)
+      .first<{ pnl: number; exits: number }>(),
+    readPhase13Settings(env),
+    env.DB.prepare(
+      `SELECT c.primary_emotion, c.emotion_tags_json, c.rule_adherence
+       FROM trade_checkins c JOIN trades t ON t.id = c.trade_id
+       WHERE t.deleted_at IS NULL AND c.phase = 'post_trade'
+         ${accountId === null ? "" : "AND t.account_id = ?"}`
+    )
+      .bind(...acctBind)
+      .all<Record<string, unknown>>(),
   ]);
 
+  const closed = closedRes.results;
   const wins = Number(aggRow?.wins ?? 0);
   const losses = Number(aggRow?.losses ?? 0);
   const decided = wins + losses;
-  const winRatePct = decided > 0 ? round((wins / decided) * 100, 1) : 0;
-  const grossWins = Number(aggRow?.gross_wins ?? 0);
-  const grossLosses = Number(aggRow?.gross_losses ?? 0);
-  const profitFactor = grossLosses > 0 ? round(grossWins / grossLosses, 2) : null; // no losses yet: undefined, not 999
+  const winRows = closed.filter((t) => Number(t.total_net_pnl_usdt) > 0);
+  const lossRows = closed.filter((t) => Number(t.total_net_pnl_usdt) < 0);
+  const grossWins = winRows.reduce((a, t) => a + Number(t.total_net_pnl_usdt), 0);
+  const grossLosses = Math.abs(lossRows.reduce((a, t) => a + Number(t.total_net_pnl_usdt), 0));
+  const avgWin = winRows.length ? grossWins / winRows.length : null;
+  const avgLoss = lossRows.length ? grossLosses / lossRows.length : null;
+  const expectancy = closed.length
+    ? closed.reduce((a, t) => a + Number(t.total_net_pnl_usdt), 0) / closed.length
+    : null;
+  const rrRows = closed.filter((t) => t.actual_rr != null);
+  const durations = closed.filter((t) => t.duration_minutes != null);
 
-  let running = bal.startingBalanceUsdt + bal.netTransfersUsdt;
-  let peak = running;
-  let maxDrawdownPct = 0;
-  const equityCurve = recentEquityRes.results.map((t) => {
-    running = round(running + Number(t.total_net_pnl_usdt), 2);
-    if (running > peak) peak = running;
-    if (peak > 0) {
-      const dd = ((peak - running) / peak) * 100;
-      if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+  // Win/loss streaks in close order.
+  let curWin = 0, curLoss = 0, maxWin = 0, maxLoss = 0;
+  for (const t of closed) {
+    if (t.outcome === "win") { curWin++; curLoss = 0; }
+    else if (t.outcome === "loss") { curLoss++; curWin = 0; }
+    else { curWin = 0; curLoss = 0; }
+    maxWin = Math.max(maxWin, curWin);
+    maxLoss = Math.max(maxLoss, curLoss);
+  }
+
+  const mistakeRows: Record<string, unknown>[] = [];
+  for (const t of closed) {
+    for (const m of parseJsonSafe<string[]>(t.mistake_tags_json as string, [])) {
+      mistakeRows.push({ ...t, _mistake: m });
     }
-    return { trade_id: t.id, date: t.entry_local_date, symbol: t.symbol, balance: running };
-  });
+  }
+  const emotionRows: Record<string, unknown>[] = [];
+  for (const c of checkinsRes.results) {
+    const tags = parseJsonSafe<string[]>(c.emotion_tags_json as string, []);
+    const all = c.primary_emotion ? [String(c.primary_emotion), ...tags] : tags;
+    for (const e of new Set(all)) emotionRows.push({ outcome: "", total_net_pnl_usdt: 0, _emotion: e });
+  }
 
+  const pnlToday = round(Number(pnlTodayRow?.pnl ?? 0), 4);
+  const accountCap =
+    accountId !== null
+      ? (selected[0]?.daily_loss_cap_usdt as number | null | undefined) ?? null
+      : null;
+  const cap = accountCap ?? settings.daily_loss_cap_usdt;
+  const realized = round(Number(aggRow?.realized_pnl ?? 0), 4);
+  const netTransfers = round(
+    equity.curve
+      .filter((e) => e.kind === "transfer")
+      .reduce((a, e) => a + e.amount_usdt, 0),
+    2
+  );
+
+  const main = selected[0] ?? {};
   return {
     ok: true,
+    account_id: accountId,
+    accounts: accountsRes.results.map((a) => ({
+      id: a.id,
+      name: a.name,
+      currency: a.currency,
+      starting_balance_usdt: round(Number(a.starting_balance_cents ?? 0) / 100, 2),
+      default_risk_pct: a.default_risk_pct,
+      default_fee_rate_pct: a.default_fee_rate_pct,
+      daily_loss_cap_usdt: a.daily_loss_cap_usdt ?? null,
+      is_active: Boolean(a.is_active ?? 1),
+    })),
     account: {
-      id: bal.account.id,
-      name: bal.account.name,
-      currency: bal.account.currency,
-      starting_balance_usdt: bal.startingBalanceUsdt,
-      net_transfers_usdt: bal.netTransfersUsdt,
-      realized_pnl_usdt: bal.realizedPnlUsdt,
-      total_fees_usdt: bal.totalFeesUsdt,
-      current_balance_usdt: bal.currentBalanceUsdt,
-      default_risk_pct: bal.account.default_risk_pct,
-      default_fee_rate_pct: bal.account.default_fee_rate_pct,
+      id: accountId ?? "all",
+      name: accountId === null ? "همه حساب‌ها" : main.name,
+      currency: main.currency ?? "USDT",
+      starting_balance_usdt: starting,
+      net_transfers_usdt: netTransfers,
+      realized_pnl_usdt: realized,
+      total_fees_usdt: round(Number(aggRow?.total_fees ?? 0), 4),
+      total_funding_fee_usdt: round(Number(aggRow?.total_funding ?? 0), 4),
+      current_balance_usdt: equity.finalBalance,
+      default_risk_pct: main.default_risk_pct,
+      default_fee_rate_pct: main.default_fee_rate_pct,
     },
     stats: {
       total_trades: Number(aggRow?.total_trades ?? 0),
+      closed_trades: closed.length,
       wins,
       losses,
       breakevens: Number(aggRow?.breakevens ?? 0),
       open_positions: Number(aggRow?.open_positions ?? 0),
-      win_rate_pct: winRatePct,
-      profit_factor: profitFactor,
-      avg_rr: aggRow?.avg_rr !== null && aggRow?.avg_rr !== undefined ? round(Number(aggRow.avg_rr), 2) : null,
-      avg_duration_min:
-        aggRow?.avg_duration_min !== null && aggRow?.avg_duration_min !== undefined
-          ? Math.round(Number(aggRow.avg_duration_min))
+      win_rate_pct: decided > 0 ? round((wins / decided) * 100, 1) : 0,
+      profit_factor: grossLosses > 0 ? round(grossWins / grossLosses, 2) : null,
+      expectancy_usdt: expectancy === null ? null : round(expectancy, 4),
+      avg_win_usdt: avgWin === null ? null : round(avgWin, 4),
+      avg_loss_usdt: avgLoss === null ? null : round(avgLoss, 4),
+      payoff_ratio:
+        avgWin !== null && avgLoss !== null && avgLoss > 0
+          ? round(avgWin / avgLoss, 2)
           : null,
-      max_drawdown_pct: round(maxDrawdownPct, 2),
+      best_trade_usdt: closed.length
+        ? round(Math.max(...closed.map((t) => Number(t.total_net_pnl_usdt))), 4)
+        : null,
+      worst_trade_usdt: closed.length
+        ? round(Math.min(...closed.map((t) => Number(t.total_net_pnl_usdt))), 4)
+        : null,
+      avg_rr: rrRows.length
+        ? round(rrRows.reduce((a, t) => a + Number(t.actual_rr), 0) / rrRows.length, 2)
+        : null,
+      avg_duration_min: durations.length
+        ? Math.round(
+            durations.reduce((a, t) => a + Number(t.duration_minutes), 0) / durations.length
+          )
+        : null,
+      avg_trade_score: closed.length
+        ? round(
+            closed.reduce((a, t) => a + computeTradeScore(t).score, 0) / closed.length,
+            1
+          )
+        : null,
+      current_win_streak: curWin,
+      current_loss_streak: curLoss,
+      max_win_streak: maxWin,
+      max_loss_streak: maxLoss,
+      max_drawdown_pct: equity.maxDrawdownPct,
+      max_drawdown_usdt: equity.maxDrawdownUsdt,
     },
-    equity_curve: equityCurve,
+    pnl_today: {
+      date: today,
+      net_pnl_usdt: pnlToday,
+      exits_count: Number(pnlTodayRow?.exits ?? 0),
+    },
+    daily_loss_cap: {
+      cap_usdt: cap,
+      enforce: settings.daily_loss_cap_enforce,
+      pnl_today_usdt: pnlToday,
+      remaining_usdt: cap === null ? null : round(cap + Math.min(0, pnlToday), 4),
+      breached: cap !== null && pnlToday <= -cap,
+    },
+    breakdowns: {
+      by_symbol: breakdownBy(closed, (r) => String(r.symbol ?? "")),
+      by_strategy: breakdownBy(closed, (r) => String(r.strategy ?? "")),
+      by_side: breakdownBy(closed, (r) => String(r.side ?? "")),
+      by_timeframe: breakdownBy(closed, (r) => String(r.timeframe ?? "")),
+      by_exchange: breakdownBy(closed, (r) => String(r.exchange ?? "")),
+      by_mistake: breakdownBy(mistakeRows, (r) => String(r._mistake ?? "")),
+      by_emotion: breakdownBy(emotionRows, (r) => String(r._emotion ?? "")),
+    },
+    equity_curve: equity.curve,
   };
 }
 
-export async function updateTradingAccount(request: Request, env: Env) {
+export async function listTradingAccounts(env: Env) {
+  const res = await env.DB.prepare(
+    "SELECT * FROM trading_accounts ORDER BY id ASC"
+  ).all<Record<string, unknown>>();
+  const accounts = [];
+  for (const a of res.results) {
+    const bal = await getCurrentAccountBalance(env, Number(a.id));
+    accounts.push({
+      id: a.id,
+      name: a.name,
+      currency: a.currency,
+      starting_balance_usdt: bal.startingBalanceUsdt,
+      net_transfers_usdt: bal.netTransfersUsdt,
+      realized_pnl_usdt: bal.realizedPnlUsdt,
+      current_balance_usdt: bal.currentBalanceUsdt,
+      default_risk_pct: a.default_risk_pct,
+      default_fee_rate_pct: a.default_fee_rate_pct,
+      daily_loss_cap_usdt: a.daily_loss_cap_usdt ?? null,
+      is_active: Boolean(a.is_active ?? 1),
+    });
+  }
+  return { ok: true, items: accounts };
+}
+
+export async function createTradingAccount(request: Request, env: Env) {
+  const body = await parseBody(request, createTradingAccountSchema);
+  const now = nowIso();
+  const res = await env.DB.prepare(
+    `INSERT INTO trading_accounts
+      (name, currency, starting_balance_cents, default_risk_pct, default_fee_rate_pct,
+       daily_loss_cap_usdt, is_active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+  )
+    .bind(
+      body.name,
+      body.currency,
+      Math.round(body.starting_balance_usdt * 100),
+      body.default_risk_pct,
+      body.default_fee_rate_pct,
+      body.daily_loss_cap_usdt ?? null,
+      now,
+      now
+    )
+    .run();
+  return { ok: true, id: res.meta.last_row_id };
+}
+
+export async function updateTradingAccountById(
+  request: Request,
+  env: Env,
+  idRaw: string
+) {
+  const id = parsePositiveIntId(idRaw);
   const body = await parseBody(request, updateTradingAccountSchema);
-  const existing = await env.DB.prepare("SELECT * FROM trading_accounts WHERE id = 1").first<
-    Record<string, unknown>
-  >();
+  const existing = await env.DB.prepare("SELECT * FROM trading_accounts WHERE id = ?")
+    .bind(id)
+    .first<Record<string, unknown>>();
   if (!existing) throw new AppError("حساب پیدا نشد", 404, "NOT_FOUND");
-
-  const nextStartCents =
-    body.starting_balance_usdt !== undefined
-      ? Math.round(body.starting_balance_usdt * 100)
-      : Number(existing.starting_balance_cents);
-
   await env.DB.prepare(
     `UPDATE trading_accounts
-     SET name = ?, starting_balance_cents = ?, default_risk_pct = ?, default_fee_rate_pct = ?, updated_at = ?
-     WHERE id = 1`
+     SET name = ?, starting_balance_cents = ?, default_risk_pct = ?,
+         default_fee_rate_pct = ?, daily_loss_cap_usdt = ?, is_active = ?, updated_at = ?
+     WHERE id = ?`
   )
     .bind(
       body.name ?? existing.name,
-      nextStartCents,
+      body.starting_balance_usdt !== undefined
+        ? Math.round(body.starting_balance_usdt * 100)
+        : Number(existing.starting_balance_cents),
       body.default_risk_pct ?? existing.default_risk_pct,
       body.default_fee_rate_pct ?? existing.default_fee_rate_pct,
-      nowIso()
+      body.daily_loss_cap_usdt !== undefined
+        ? body.daily_loss_cap_usdt
+        : existing.daily_loss_cap_usdt,
+      body.is_active === undefined ? (existing.is_active ?? 1) : body.is_active ? 1 : 0,
+      nowIso(),
+      id
     )
     .run();
+  return { ok: true, id };
+}
 
-  return { ok: true };
+/** Legacy PATCH /api/trading/account = account 1. */
+export async function updateTradingAccount(request: Request, env: Env) {
+  return updateTradingAccountById(request, env, "1");
+}
+
+/** Weekly trading review: 7 days ending `date` (default today) vs prior 7. */
+export async function getTradingWeeklyReview(request: Request, env: Env, tz: string) {
+  const url = new URL(request.url);
+  const dateParam = url.searchParams.get("date");
+  const end =
+    dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)
+      ? dateParam
+      : toLocalDate(new Date(), tz);
+  const start = new Date(`${end}T00:00:00Z`);
+  start.setUTCDate(start.getUTCDate() - 6);
+  const from = start.toISOString().slice(0, 10);
+  const prevEnd = new Date(`${from}T00:00:00Z`);
+  prevEnd.setUTCDate(prevEnd.getUTCDate() - 1);
+  const prevFrom = new Date(prevEnd);
+  prevFrom.setUTCDate(prevFrom.getUTCDate() - 6);
+  const prevFromStr = prevFrom.toISOString().slice(0, 10);
+  const prevEndStr = prevEnd.toISOString().slice(0, 10);
+
+  const [exitsRes, tradesRes, journalRes, checkinsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT e.exit_local_date AS date, e.net_pnl_usdt, e.funding_fee_usdt, e.fees_usdt
+       FROM trade_exits e JOIN trades t ON t.id = e.trade_id
+       WHERE t.deleted_at IS NULL AND e.exit_local_date BETWEEN ? AND ?`
+    )
+      .bind(prevFromStr, end)
+      .all<Record<string, unknown>>(),
+    env.DB.prepare(
+      `SELECT * FROM trades WHERE deleted_at IS NULL
+         AND entry_local_date BETWEEN ? AND ? ORDER BY entry_at ASC`
+    )
+      .bind(from, end)
+      .all<Record<string, unknown>>(),
+    env.DB.prepare(
+      `SELECT kind, COUNT(*) AS cnt FROM trading_journal_entries
+       WHERE deleted_at IS NULL AND local_date BETWEEN ? AND ? GROUP BY kind`
+    )
+      .bind(from, end)
+      .all<Record<string, unknown>>()
+      .catch(() => ({ results: [] as Record<string, unknown>[] })),
+    env.DB.prepare(
+      `SELECT rule_adherence, stress_level, fomo_urge, primary_emotion, mistake_tags_json
+       FROM trade_checkins WHERE local_date BETWEEN ? AND ?`
+    )
+      .bind(from, end)
+      .all<Record<string, unknown>>(),
+  ]);
+
+  const pnlIn = (a: string, b: string) =>
+    round(
+      exitsRes.results
+        .filter((e) => String(e.date) >= a && String(e.date) <= b)
+        .reduce((acc, e) => acc + Number(e.net_pnl_usdt), 0),
+      4
+    );
+  const daily: { date: string; net_pnl_usdt: number }[] = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(`${from}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + i);
+    const ds = d.toISOString().slice(0, 10);
+    daily.push({ date: ds, net_pnl_usdt: pnlIn(ds, ds) });
+  }
+  const closed = tradesRes.results.filter((t) => t.status === "closed");
+  const mistakes = new Map<string, number>();
+  for (const t of tradesRes.results) {
+    for (const m of parseJsonSafe<string[]>(t.mistake_tags_json as string, [])) {
+      mistakes.set(m, (mistakes.get(m) ?? 0) + 1);
+    }
+  }
+  const avgOf = (rows: Record<string, unknown>[], key: string) => {
+    const nums = rows.map((r) => r[key]).filter((v): v is number => typeof v === "number");
+    return nums.length ? round(nums.reduce((a, b) => a + b, 0) / nums.length, 2) : null;
+  };
+  return {
+    ok: true,
+    range: { from, to: end },
+    previous_range: { from: prevFromStr, to: prevEndStr },
+    net_pnl_usdt: pnlIn(from, end),
+    previous_net_pnl_usdt: pnlIn(prevFromStr, prevEndStr),
+    fees_usdt: round(
+      exitsRes.results
+        .filter((e) => String(e.date) >= from)
+        .reduce((a, e) => a + Number(e.fees_usdt) + Number(e.funding_fee_usdt ?? 0), 0),
+      4
+    ),
+    trades_opened: tradesRes.results.length,
+    trades_closed: closed.length,
+    wins: closed.filter((t) => t.outcome === "win").length,
+    losses: closed.filter((t) => t.outcome === "loss").length,
+    avg_trade_score: closed.length
+      ? round(closed.reduce((a, t) => a + computeTradeScore(t).score, 0) / closed.length, 1)
+      : null,
+    avg_rule_adherence: avgOf(checkinsRes.results, "rule_adherence"),
+    avg_stress: avgOf(checkinsRes.results, "stress_level"),
+    avg_fomo_urge: avgOf(checkinsRes.results, "fomo_urge"),
+    top_mistakes: [...mistakes.entries()]
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10),
+    journal_by_kind: Object.fromEntries(
+      journalRes.results.map((r) => [String(r.kind), Number(r.cnt)])
+    ),
+    daily_pnl: daily,
+    best_trade: closed.length
+      ? closed.reduce((a, t) =>
+          Number(t.total_net_pnl_usdt) > Number(a.total_net_pnl_usdt) ? t : a
+        )
+      : null,
+    worst_trade: closed.length
+      ? closed.reduce((a, t) =>
+          Number(t.total_net_pnl_usdt) < Number(a.total_net_pnl_usdt) ? t : a
+        )
+      : null,
+  };
 }
 
 // --- Transfers ---
 export async function listTransfers(request: Request, env: Env) {
   const { limit, beforeId } = parsePageParams(request, 100);
   const cursor = cursorClause("trading_transfers", "timestamp", beforeId);
+  const accountParam = new URL(request.url).searchParams.get("account_id");
+  const accountSql = accountParam === "all" ? "" : "account_id = ? AND ";
+  const accountBind = accountParam === "all" ? [] : [accountParam ? parsePositiveIntId(accountParam) : 1];
   const res = await env.DB.prepare(
     `SELECT * FROM trading_transfers
-     WHERE account_id = 1 AND deleted_at IS NULL${cursor.sql}
+     WHERE ${accountSql}deleted_at IS NULL${cursor.sql}
      ORDER BY timestamp DESC, id DESC LIMIT ?`
   )
-    .bind(...cursor.binds, limit + 1)
+    .bind(...accountBind, ...cursor.binds, limit + 1)
     .all<Record<string, unknown>>();
   const { items: pageRows, ...meta } = pageSlice(res.results, limit);
   return {
@@ -504,7 +1000,8 @@ export async function updateTransfer(
   const localDate = toLocalDate(ts, tz);
   await env.DB.prepare(
     `UPDATE trading_transfers
-     SET timestamp = ?, local_date = ?, direction = ?, amount_cents = ?, screenshot_url = ?, note = ?
+     SET timestamp = ?, local_date = ?, direction = ?, amount_cents = ?, screenshot_url = ?, note = ?,
+         account_id = ?
      WHERE id = ?`
   )
     .bind(
@@ -516,6 +1013,7 @@ export async function updateTransfer(
         : existing.amount_cents,
       body.screenshot_url ?? existing.screenshot_url,
       body.note ?? existing.note,
+      body.account_id ?? existing.account_id,
       id
     )
     .run();
@@ -532,9 +1030,9 @@ export async function createTransfer(request: Request, env: Env, tz: string) {
   const res = await env.DB.prepare(
     `INSERT INTO trading_transfers
       (account_id, timestamp, local_date, direction, amount_cents, screenshot_url, note, created_at)
-     VALUES (1, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   )
-    .bind(ts, localDate, body.direction, amountCents, body.screenshot_url, body.note, now)
+    .bind(body.account_id ?? 1, ts, localDate, body.direction, amountCents, body.screenshot_url, body.note, now)
     .run();
 
   return { ok: true, id: res.meta.last_row_id };
@@ -557,6 +1055,7 @@ export async function listTrades(request: Request, env: Env) {
   const status = url.searchParams.get("status"); // open | partial | closed
   const marketType = url.searchParams.get("market_type");
   const symbol = url.searchParams.get("symbol");
+  const accountParam = url.searchParams.get("account_id");
   const { limit, beforeId } = parsePageParams(request, 50);
   const cursor = cursorClause("trades", "entry_at", beforeId);
 
@@ -575,6 +1074,10 @@ export async function listTrades(request: Request, env: Env) {
   if (symbol) {
     where.push("UPPER(symbol) = UPPER(?)");
     binds.push(symbol.trim());
+  }
+  if (accountParam && accountParam !== "all") {
+    where.push("account_id = ?");
+    binds.push(parsePositiveIntId(accountParam));
   }
 
   const tradesRes = await env.DB.prepare(
@@ -621,7 +1124,34 @@ export async function createTrade(request: Request, env: Env, tz: string) {
   const entryAt = body.entry_at ?? now;
   const entryLocalDate = toLocalDate(entryAt, tz);
 
-  const bal = await getCurrentAccountBalance(env, 1);
+  const accountId = body.account_id ?? 1;
+  // Backdated entry: balance/metrics as of entry time, not today.
+  const bal = await getCurrentAccountBalance(env, accountId, entryAt);
+  const settings = await readPhase13Settings(env);
+  const cap =
+    (bal.account.daily_loss_cap_usdt as number | null | undefined) ??
+    settings.daily_loss_cap_usdt;
+  let dailyLossWarning: string | null = null;
+  if (cap !== null && cap !== undefined) {
+    const pnlRow = await env.DB.prepare(
+      `SELECT COALESCE(SUM(e.net_pnl_usdt), 0) AS pnl
+       FROM trade_exits e JOIN trades t ON t.id = e.trade_id
+       WHERE t.deleted_at IS NULL AND t.account_id = ? AND e.exit_local_date = ?`
+    )
+      .bind(accountId, entryLocalDate)
+      .first<{ pnl: number }>();
+    const pnl = Number(pnlRow?.pnl ?? 0);
+    if (pnl <= -cap) {
+      if (settings.daily_loss_cap_enforce) {
+        throw new AppError(
+          `سقف ضرر روزانه (${cap} USDT) رسیده است؛ ورود جدید بسته است`,
+          409,
+          "DAILY_LOSS_CAP"
+        );
+      }
+      dailyLossWarning = `سقف ضرر روزانه (${cap} USDT) رد شده است (PnL امروز: ${round(pnl, 2)})`;
+    }
+  }
   const metrics = computePlannedTradeMetrics({
     side: body.side,
     entryPrice: body.entry_price,
@@ -655,7 +1185,7 @@ export async function createTrade(request: Request, env: Env, tz: string) {
         balance_before_usdt, balance_after_usdt, memo, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
-      1,
+      accountId,
       tradeNumber,
       body.tag,
       body.ps_tag,
@@ -676,7 +1206,7 @@ export async function createTrade(request: Request, env: Env, tz: string) {
       body.entry_fee_rate_pct,
       body.stop_loss_price ?? null,
       body.take_profit_price ?? null,
-      body.entry_screenshot_url,
+      body.screenshot_url ?? body.entry_screenshot_url,
       JSON.stringify(body.checklist),
       checklistScore,
       metrics.positionToAccPct,
@@ -710,8 +1240,11 @@ export async function createTrade(request: Request, env: Env, tz: string) {
         ok: true,
         id: Number(results[0]!.meta.last_row_id),
         trade_number: tradeNumber,
+        account_id: accountId,
         entry_at: entryAt,
         entry_local_date: entryLocalDate,
+        balance_before_usdt: bal.currentBalanceUsdt,
+        warning: dailyLossWarning,
         metrics,
       };
     } catch (err) {
@@ -797,7 +1330,7 @@ export async function updateTrade(
            stop_loss_price = ?, take_profit_price = ?, entry_screenshot_url = ?, checklist_json = ?,
            checklist_score = ?, position_to_acc_pct = ?, planned_sl_pct = ?, risk_amount_usdt = ?,
            acc_risked_pct = ?, planned_rr = ?, primary_tracking = ?, rating = ?,
-           mistake_tags_json = ?, memo = ?, lesson = ?, updated_at = ?
+           mistake_tags_json = ?, memo = ?, lesson = ?, account_id = ?, updated_at = ?
        WHERE id = ?`
     ).bind(
       body.tag ?? existing.tag,
@@ -819,7 +1352,7 @@ export async function updateTrade(
       nextFee,
       nextSl,
       nextTp,
-      body.entry_screenshot_url ?? existing.entry_screenshot_url,
+      body.screenshot_url ?? body.entry_screenshot_url ?? existing.entry_screenshot_url,
       JSON.stringify(nextChecklist),
       calcChecklistScore(nextChecklist),
       metrics.positionToAccPct,
@@ -832,6 +1365,7 @@ export async function updateTrade(
       body.mistake_tags !== undefined ? JSON.stringify(body.mistake_tags) : existing.mistake_tags_json,
       body.memo ?? existing.memo,
       body.lesson ?? existing.lesson,
+      body.account_id ?? existing.account_id,
       nowIso(),
       id
     ),
@@ -847,6 +1381,7 @@ export async function updateTrade(
       pctOfMarginClosed: Number(ex.pct_of_margin_closed),
       entryFeeRatePct: nextFee,
       exitFeeRatePct: Number(ex.exit_fee_rate_pct),
+      fundingFeeUsdt: Number(ex.funding_fee_usdt ?? 0),
       stopLossPrice: nextSl,
     });
     stmts.push(
@@ -904,7 +1439,23 @@ export async function addTradeExit(
   if (!trade) throw new AppError("ترید پیدا نشد", 404, "NOT_FOUND");
 
   const currentClosed = Number(trade.closed_pct ?? 0);
-  if (currentClosed + body.pct_of_margin_closed > 100.01) {
+  const remainingPct = round(100 - currentClosed, 2);
+  if (remainingPct <= 0) {
+    throw new AppError("پوزیشن کاملاً بسته شده است", 409, "POSITION_CLOSED");
+  }
+  // Close-remaining exact (phase 13): explicit flag, or a pct within
+  // 0.01 of the remainder snaps to the exact remainder so 33.33+33.33
+  // +33.34-style splits always reach exactly 100.
+  let pctClosed = body.close_remaining ? remainingPct : body.pct_of_margin_closed;
+  if (pctClosed === undefined) {
+    throw new AppError(
+      "درصد خروج یا close_remaining لازم است",
+      400,
+      "VALIDATION_ERROR"
+    );
+  }
+  if (Math.abs(pctClosed - remainingPct) <= 0.01) pctClosed = remainingPct;
+  if (currentClosed + pctClosed > 100.01) {
     throw new AppError(
       `مجموع درصد خروج از ۱۰۰٪ بیشتر می‌شود (باقی‌مانده: ${round(100 - currentClosed, 2)}٪)`,
       400,
@@ -925,9 +1476,10 @@ export async function addTradeExit(
     exitPrice: body.exit_price,
     totalQty: Number(trade.qty),
     totalMarginUsdt: Number(trade.margin_usdt),
-    pctOfMarginClosed: body.pct_of_margin_closed,
+    pctOfMarginClosed: pctClosed,
     entryFeeRatePct: Number(trade.entry_fee_rate_pct),
     exitFeeRatePct: body.exit_fee_rate_pct,
+    fundingFeeUsdt: body.funding_fee_usdt,
     stopLossPrice: trade.stop_loss_price as number | null,
   });
 
@@ -941,8 +1493,9 @@ export async function addTradeExit(
   const newExitRow: Record<string, unknown> = {
     exit_at: exitAt,
     exit_price: body.exit_price,
-    pct_of_margin_closed: body.pct_of_margin_closed,
+    pct_of_margin_closed: pctClosed,
     tracking: body.tracking,
+    funding_fee_usdt: body.funding_fee_usdt,
     gross_pnl_usdt: calc.grossPnlUsdt,
     fees_usdt: calc.feesUsdt,
     net_pnl_usdt: calc.netPnlUsdt,
@@ -956,21 +1509,22 @@ export async function addTradeExit(
     env.DB.prepare(
       `INSERT INTO trade_exits (
         trade_id, exit_at, exit_local_date, exit_price, pct_of_margin_closed, exit_type,
-        exit_fee_rate_pct, tracking, exit_screenshot_url, gross_pnl_usdt, fees_usdt, net_pnl_usdt, actual_rr, note, created_at
-      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        exit_fee_rate_pct, tracking, exit_screenshot_url, gross_pnl_usdt, fees_usdt, funding_fee_usdt, net_pnl_usdt, actual_rr, note, created_at
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE EXISTS (SELECT 1 FROM trades WHERE id = ? AND closed_pct = ? AND deleted_at IS NULL)`
     ).bind(
       tradeId,
       exitAt,
       exitLocalDate,
       body.exit_price,
-      body.pct_of_margin_closed,
+      pctClosed,
       body.exit_type,
       body.exit_fee_rate_pct,
       body.tracking,
       body.exit_screenshot_url,
       calc.grossPnlUsdt,
       calc.feesUsdt,
+      body.funding_fee_usdt,
       calc.netPnlUsdt,
       calc.actualRr,
       body.note,
@@ -1014,7 +1568,13 @@ export async function addTradeExit(
       "CONCURRENT_UPDATE"
     );
   }
-  return { ok: true, id: results[0]!.meta.last_row_id, calc };
+  return {
+    ok: true,
+    id: results[0]!.meta.last_row_id,
+    calc,
+    pct_closed: pctClosed,
+    remaining_pct: round(100 - currentClosed - pctClosed, 2),
+  };
 }
 
 export async function deleteTradeExit(env: Env, exitIdRaw: string | undefined) {
@@ -1336,6 +1896,7 @@ export async function generateTradesCsv(
     { header: "outcome", value: (r) => r.outcome },
     { header: "gross_pnl_usdt", value: (r) => r.total_gross_pnl_usdt },
     { header: "fees_usdt", value: (r) => r.total_fees_usdt },
+    { header: "funding_fee_usdt", value: (r) => (r as Record<string, unknown>).total_funding_fee_usdt ?? 0 },
     { header: "net_pnl_usdt", value: (r) => r.total_net_pnl_usdt },
     { header: "actual_rr", value: (r) => r.actual_rr },
     { header: "trade_gain_pct", value: (r) => r.trade_gain_pct },

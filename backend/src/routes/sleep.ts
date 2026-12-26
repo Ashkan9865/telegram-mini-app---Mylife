@@ -19,6 +19,19 @@ function mapSleepRow(row: Record<string, unknown>) {
     caffeine_before: Boolean(row.caffeine_before),
     screen_before: Boolean(row.screen_before),
     mood_tags: parseJsonSafe<string[]>(row.mood_tags_json as string, []),
+    sleep_kind: row.sleep_kind ?? "night",
+    efficiency_pct:
+      row.type === "post_sleep" && row.duration_minutes != null
+        ? (() => {
+            const tib =
+              row.time_in_bed_minutes != null
+                ? Number(row.time_in_bed_minutes)
+                : Number(row.duration_minutes) + Number(row.latency_minutes ?? 0);
+            return tib > 0
+              ? Math.round((Number(row.duration_minutes) / tib) * 1000) / 10
+              : null;
+          })()
+        : null,
     dreams: [] as Record<string, unknown>[],
     awakenings: [] as Record<string, unknown>[],
   };
@@ -116,7 +129,7 @@ export async function createSleep(request: Request, env: Env, tz: string) {
   let durationMinutes = fields.duration_minutes;
 
   if (!pairId) {
-    if (body.type === "post_sleep") {
+    if (body.type === "post_sleep" && body.sleep_kind !== "nap") {
       // Automatically pair with the latest unclosed pre_sleep within the last 14 hours (a forgotten pre_sleep from the night before must not pair)
       const lastPre = await env.DB.prepare(
         `SELECT s.pair_id, s.timestamp
@@ -157,8 +170,9 @@ export async function createSleep(request: Request, env: Env, tz: string) {
   const insertLog = env.DB.prepare(
     `INSERT INTO sleep_logs
       (pair_id, type, timestamp, local_date, energy_level, stress_level, quality_score,
-       duration_minutes, wake_count, caffeine_before, screen_before, mood_tags_json, dream_text, dream_mood, awakenings_note, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       duration_minutes, wake_count, caffeine_before, screen_before, mood_tags_json, dream_text, dream_mood, awakenings_note, note, created_at, updated_at,
+       sleep_kind, latency_minutes, time_in_bed_minutes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(
     pairId,
     body.type,
@@ -177,7 +191,10 @@ export async function createSleep(request: Request, env: Env, tz: string) {
     fields.awakenings_note,
     fields.note,
     now,
-    now
+    now,
+    body.sleep_kind,
+    body.type === "post_sleep" ? (body.latency_minutes ?? null) : null,
+    body.type === "post_sleep" ? (body.time_in_bed_minutes ?? null) : null
   );
 
   // Log + dreams/awakenings are one transaction (BE-05): a child failure
@@ -281,7 +298,8 @@ export async function updateSleep(
       `UPDATE sleep_logs
        SET timestamp = ?, local_date = ?, energy_level = ?, stress_level = ?, quality_score = ?,
            duration_minutes = ?, wake_count = ?, caffeine_before = ?, screen_before = ?,
-           mood_tags_json = ?, dream_text = ?, dream_mood = ?, awakenings_note = ?, note = ?, updated_at = ?
+           mood_tags_json = ?, dream_text = ?, dream_mood = ?, awakenings_note = ?, note = ?,
+           sleep_kind = ?, latency_minutes = ?, time_in_bed_minutes = ?, updated_at = ?
        WHERE id = ?`
     ).bind(
       ts,
@@ -318,6 +336,17 @@ export async function updateSleep(
       dreamMood,
       awakeningsNote,
       body.note ?? existing.note,
+      body.sleep_kind ?? existing.sleep_kind ?? "night",
+      isPost
+        ? body.latency_minutes !== undefined
+          ? body.latency_minutes
+          : existing.latency_minutes
+        : null,
+      isPost
+        ? body.time_in_bed_minutes !== undefined
+          ? body.time_in_bed_minutes
+          : existing.time_in_bed_minutes
+        : null,
       now,
       id
     ),
