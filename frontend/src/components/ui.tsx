@@ -1,4 +1,5 @@
 import React from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { haptic } from "../lib/telegram";
 
@@ -369,6 +370,19 @@ export function ErrorCard({ message, onRetry }: { message: string; onRetry: () =
   );
 }
 
+/**
+ * Bottom sheet (phase 15 fix): rendered through a portal to <body> and
+ * sized to the *visual* viewport.
+ *
+ * Why: `main` carries a transform animation, which makes it the
+ * containing block for fixed descendants — sheets (and the Today FAB)
+ * were positioned relative to the whole page, so the quick-add sheet
+ * opened at the page bottom ("+ doesn't work", FAB only visible after
+ * scrolling to the end) and the exit sheet sat behind the keyboard.
+ * The portal escapes that; visualViewport tracking keeps the sheet
+ * above the on-screen keyboard in the Telegram webview, and the
+ * focused field is scrolled into view inside the sheet.
+ */
 export function BottomSheet({
   open,
   title,
@@ -381,6 +395,9 @@ export function BottomSheet({
   children: React.ReactNode;
 }) {
   const closeRef = React.useRef<HTMLButtonElement>(null);
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = React.useState<{ height: number; top: number } | null>(null);
+
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -390,15 +407,32 @@ export function BottomSheet({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     closeRef.current?.focus();
+
+    const vv = window.visualViewport;
+    const update = () => {
+      if (vv) setViewport({ height: vv.height, top: vv.offsetTop });
+    };
+    update();
+    vv?.addEventListener("resize", update);
+    vv?.addEventListener("scroll", update);
     return () => {
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = prevOverflow;
+      vv?.removeEventListener("resize", update);
+      vv?.removeEventListener("scroll", update);
+      setViewport(null);
     };
   }, [open, onClose]);
+
   if (!open) return null;
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center"
+      className="fixed left-0 right-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center"
+      style={
+        viewport
+          ? { top: viewport.top, height: viewport.height }
+          : { top: 0, height: "100dvh" }
+      }
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -407,9 +441,10 @@ export function BottomSheet({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="w-full max-w-lg bg-zinc-900 border-t border-zinc-700 rounded-t-3xl max-h-[90vh] flex flex-col"
+        dir="rtl"
+        className="w-full max-w-lg bg-zinc-900 border-t border-zinc-700 rounded-t-3xl max-h-full flex flex-col"
       >
-        <div className="flex items-center justify-between px-4 py-2 border-b border-zinc-800">
+        <div className="flex items-center justify-between px-4 py-2 border-b border-zinc-800 shrink-0">
           <h3 className="text-sm font-semibold">{title}</h3>
           <button
             ref={closeRef}
@@ -421,8 +456,23 @@ export function BottomSheet({
             <X className="w-5 h-5" />
           </button>
         </div>
-        <div className="p-4 overflow-y-auto space-y-3 safe-bottom">{children}</div>
+        <div
+          ref={scrollRef}
+          className="p-4 overflow-y-auto space-y-3 safe-bottom"
+          onFocus={(e) => {
+            const el = e.target as HTMLElement;
+            if (!/INPUT|TEXTAREA|SELECT/.test(el.tagName)) return;
+            // Wait for the keyboard/viewport resize, then reveal the field.
+            window.setTimeout(
+              () => el.scrollIntoView({ block: "center", behavior: "smooth" }),
+              250
+            );
+          }}
+        >
+          {children}
+        </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

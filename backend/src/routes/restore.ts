@@ -19,6 +19,7 @@ export const RESTORE_RESOURCES = {
   activity: "activity_logs",
   wellness: "wellness_logs",
   journal: "trading_journal_entries",
+  emotion: "emotion_journal_entries",
   workouts: "workout_sessions",
 } as const;
 
@@ -45,7 +46,7 @@ export async function restoreResource(env: Env, resource: string, idRaw: string)
 
   try {
     // Tables without updated_at (activity/wellness/journal) skip it.
-    const hasUpdatedAt = ["sleep", "meals", "finance", "tasks", "trades", "workouts"].includes(
+    const hasUpdatedAt = ["sleep", "meals", "finance", "tasks", "trades", "workouts", "emotion"].includes(
       resource
     );
     const sql = hasUpdatedAt

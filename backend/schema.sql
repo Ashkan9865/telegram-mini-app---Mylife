@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS sleep_logs (
   mood_tags_json TEXT NOT NULL DEFAULT '[]',
   dream_text TEXT NOT NULL DEFAULT '', dream_mood TEXT NOT NULL DEFAULT '', awakenings_note TEXT NOT NULL DEFAULT '',
   sleep_kind TEXT NOT NULL DEFAULT 'night' CHECK(sleep_kind IN ('night', 'nap')),
+  started_at TEXT,
+  ended_at TEXT,
   latency_minutes INTEGER CHECK(latency_minutes IS NULL OR latency_minutes BETWEEN 0 AND 600),
   time_in_bed_minutes INTEGER CHECK(time_in_bed_minutes IS NULL OR time_in_bed_minutes BETWEEN 0 AND 1440),
   note TEXT NOT NULL DEFAULT '',
@@ -724,3 +726,18 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 );
 INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
   ('0009_symbol_markets', datetime('now'));
+
+-- Phase 15 parity with migration 0010: emotional journal (separate from trading).
+CREATE TABLE IF NOT EXISTS emotion_journal_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  local_date TEXT NOT NULL,
+  timestamp TEXT NOT NULL,
+  mood_score INTEGER CHECK(mood_score IS NULL OR mood_score BETWEEN 1 AND 5),
+  emotion_tags_json TEXT NOT NULL DEFAULT '[]',
+  body TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_emotion_journal_date
+  ON emotion_journal_entries(local_date, deleted_at);

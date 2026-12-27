@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { CheckCircle2, ChevronDown, ChevronUp, Circle, Clock, Pencil, Plus, Repeat, Settings2, Trash2, X } from "lucide-react";
 import { api, wasQueued } from "../lib/api";
 import { datetimeLocalValue, formatDateShort, formatDuration, formatMoney, formatNum, formatTime, fromDatetimeLocal, toLocalDateString } from "../lib/format";
@@ -10,6 +11,7 @@ import type { DailyTask, FinanceLog, SleepLog, TabId, TaskCategory, TaskPriority
 import { ActivityPanel, type ActivityLog } from "../components/activityGymPanels";
 import { MiniTrend } from "../components/charts";
 import { MedicationPanel } from "../components/healthPanels";
+import { EmotionJournalPanel } from "../components/emotionJournal";
 import { BottomSheet, DraftIndicator, EmptyState, ErrorCard, Field, SectionTitle, Skeleton, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
 
@@ -48,7 +50,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
   const [sections, setSections] = useState(DEFAULT_SECTIONS);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
-  const [quickKind, setQuickKind] = useState<"task" | "activity" | "expense" | "pill">("task");
+  const [quickKind, setQuickKind] = useState<"task" | "activity" | "expense" | "pill" | "emotion">("task");
   const [summaryState, setSummaryState] = useState<CardState>(initialCard);
   const [tasksState, setTasksState] = useState<CardState>(initialCard);
   const [activityState, setActivityState] = useState<CardState>(initialCard);
@@ -262,6 +264,27 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
     finally { setSubmitting(false); }
   }
 
+  const [pillBusy, setPillBusy] = useState<string>("");
+  /** One tap from the dashboard: log the pill's configured dose now.
+   *  Unknown dose is never guessed — opens the pill sheet instead. */
+  async function logPillNow(item: any) {
+    const dose = num(item.meta?.dose);
+    if (dose === null) { setQuickKind("pill"); setQuickOpen(true); return; }
+    if (pillBusy) return;
+    setPillBusy(item.value);
+    try {
+      const res = await api.post("/api/wellness", {
+        kind: "pill", name: item.value, amount: dose, unit: item.meta?.unit || "قرص",
+      });
+      haptic("success");
+      onToast(wasQueued(res) ? "آفلاین ذخیره شد" : `«${item.label || item.value}» ثبت شد 💊`);
+      await loadAll();
+    } catch (err) {
+      haptic("error");
+      onToast(err instanceof Error ? err.message : "خطا در ثبت قرص", true);
+    } finally { setPillBusy(""); }
+  }
+
   const trend = useMemo(() => {
     const days = lastNDates(7);
     const sleepPts = days.map((d) => {
@@ -329,9 +352,12 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
             <div className="card p-3 space-y-1.5">
               <div className="text-xs font-bold">💊 قرص‌های مانده امروز</div>
               {pillDue.map((x: any) => (
-                <button key={x.id} type="button" onClick={() => onNavigate?.("checkin")}
-                  className="w-full min-h-11 text-right rounded-xl border border-amber-500/40 bg-amber-600/10 px-3 text-xs font-medium">
-                  {x.label || x.value} — هنوز به هدف روزانه نرسیده
+                <button key={x.id} type="button" disabled={pillBusy === x.value}
+                  onClick={() => logPillNow(x)}
+                  aria-label={`ثبت مصرف ${x.label || x.value} با یک لمس`}
+                  className="w-full min-h-11 text-right rounded-xl border border-amber-500/40 bg-amber-600/10 px-3 text-xs font-medium disabled:opacity-50">
+                  💊 {x.label || x.value} — برای ثبت مصرف همین‌جا بزن
+                  {num(x.meta?.dose) !== null ? ` (+${num(x.meta?.dose)})` : " (دوز نامشخص)"}
                 </button>
               ))}
             </div>
@@ -425,10 +451,15 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
 
       {sections.filter((s) => s.visible).map((s) => renderSection(s.id))}
 
-      <button type="button" onClick={() => setQuickOpen(true)} aria-label="ثبت سریع"
-        className="fixed bottom-24 left-4 z-40 w-14 h-14 rounded-full bg-indigo-600 text-white shadow-xl shadow-indigo-950/60 grid place-items-center">
-        <Plus className="w-7 h-7" />
-      </button>
+      {/* Spacer: last card scrolls clear of the floating + button. */}
+      <div aria-hidden className="h-20" />
+      {createPortal(
+        <button type="button" onClick={() => setQuickOpen(true)} aria-label="ثبت سریع"
+          className="fixed bottom-24 left-4 z-40 w-14 h-14 rounded-full bg-indigo-600 text-white shadow-xl shadow-indigo-950/60 grid place-items-center">
+          <Plus className="w-7 h-7" />
+        </button>,
+        document.body
+      )}
 
       <BottomSheet open={customizeOpen} title="چیدمان داشبورد" onClose={() => setCustomizeOpen(false)}>
         <p className="text-xs text-zinc-400 leading-6">بخش‌ها را روشن/خاموش و جابه‌جا کن؛ چیدمان ذخیره می‌شود.</p>
@@ -450,8 +481,8 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
       </BottomSheet>
 
       <BottomSheet open={quickOpen} title="ثبت سریع" onClose={() => { setQuickOpen(false); setEditingTask(null); setEditingActivity(null); }}>
-        <div className="grid grid-cols-4 gap-1.5" role="group" aria-label="نوع ثبت سریع">
-          {([["task", "تسک"], ["activity", "فعالیت"], ["expense", "خرج"], ["pill", "قرص"]] as const).map(([k, l]) => (
+        <div className="grid grid-cols-5 gap-1.5" role="group" aria-label="نوع ثبت سریع">
+          {([["task", "تسک"], ["activity", "فعالیت"], ["expense", "خرج"], ["pill", "قرص"], ["emotion", "احساس"]] as const).map(([k, l]) => (
             <button key={k} type="button" aria-pressed={quickKind === k} onClick={() => setQuickKind(k)}
               className={`min-h-11 rounded-xl text-xs font-semibold border ${quickKind === k ? "bg-indigo-600 text-white border-indigo-400" : "border-zinc-700 text-zinc-300"}`}>{l}</button>
           ))}
@@ -538,6 +569,9 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
         )}
 
         {quickKind === "pill" && <MedicationPanel compact onToast={onToast} />}
+        {quickKind === "emotion" && (
+          <EmotionJournalPanel compact onToast={onToast} onSaved={() => setQuickOpen(false)} />
+        )}
 
         <div className="grid grid-cols-3 gap-1.5 border-t border-zinc-800 pt-3">
           {([["checkin", "خواب/غذا"], ["gym", "تمرین"], ["trading", "پوزیشن"]] as [TabId, string][]).map(([t, l]) => (

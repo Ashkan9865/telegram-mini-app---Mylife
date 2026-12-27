@@ -140,8 +140,10 @@ button, a, [role="button"], .clickable {
 button:active, a:active, [role="button"]:active, .clickable:active { transform: scale(.97); }
 button:disabled:active { transform: none; }
 
+/* Opacity only: a transform on main would make it the containing block
+   for fixed descendants (FAB, sheets) and break their positioning. */
 main { animation: rise .28s ease both; }
-@keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes rise { from { opacity: 0; } to { opacity: 1; } }
 
 .progress { height: .5rem; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; }
 .progress > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg,#7a0e4a,#BF177F,#ec4899); transition: width .5s ease; }

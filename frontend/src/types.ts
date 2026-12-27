@@ -33,6 +33,9 @@ export interface SleepLog {
   screen_before: boolean;
   mood_tags: string[];
   dream_text?: string; dream_mood?: string; awakenings_note?: string;
+  sleep_kind?: "night" | "nap";
+  started_at?: string | null;
+  ended_at?: string | null;
   note: string;
 }
 

@@ -48,11 +48,12 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
   const elapsedSec = timer ? timer.accumulatedSec + (timer.running ? Math.floor((now - timer.startedAt) / 1000) : 0) : 0;
   const clock = `${String(Math.floor(elapsedSec / 3600)).padStart(2, "0")}:${String(Math.floor((elapsedSec % 3600) / 60)).padStart(2, "0")}:${String(elapsedSec % 60).padStart(2, "0")}`;
 
-  function start() {
-    if (!title.trim()) return onToast("نام فعالیت را وارد کن", true);
-    persist({ title: title.trim(), category, startedAt: Date.now(), accumulatedSec: 0, running: true });
+  function startWith(name: string) {
+    if (!name.trim()) return onToast("نام فعالیت را وارد کن", true);
+    persist({ title: name.trim(), category, startedAt: Date.now(), accumulatedSec: 0, running: true });
     setNow(Date.now()); haptic("select");
   }
+  function start() { startWith(title); }
   async function finish() {
     if (!timer) return;
     const mins = Math.max(1, Math.round(elapsedSec / 60));
@@ -110,6 +111,17 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
         </div>
       ) : (
         <div className="space-y-2">
+          {suggestions.length > 0 && (
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="شروع سریع فعالیت با یک لمس">
+              {suggestions.slice(0, 8).map((x) => (
+                <button key={x.value} type="button" onClick={() => startWith(x.value)}
+                  aria-label={`شروع تایمر ${x.label || x.value} با یک لمس`}
+                  className="min-h-11 px-3.5 rounded-xl text-xs font-semibold border border-emerald-500/40 bg-emerald-600/10 text-emerald-100 inline-flex items-center gap-1">
+                  <Play className="w-3.5 h-3.5" /> {x.label || x.value}
+                </button>
+              ))}
+            </div>
+          )}
           <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت تایمر" placeholder="مثلاً مطالعه فیزیولوژی" value={title} onChange={setTitle} suggestions={suggestions} /></Field>
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="دسته فعالیت">
             {ACTIVITY_CATEGORIES.map((c) => (

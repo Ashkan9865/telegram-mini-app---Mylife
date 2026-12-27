@@ -270,7 +270,8 @@ function MedPlanSheet({ kind, item, onToast, onClose, onSaved }: {
 export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; onToast: Toast; onChanged: () => void }) {
   const [reminderTime, setReminderTime] = useState("");
   const [reminderOn, setReminderOn] = useState(false);
-  const [napMins, setNapMins] = useState("");
+  const [napStart, setNapStart] = useState("");
+  const [napEnd, setNapEnd] = useState("");
   const [saving, setSaving] = useState(false);
   useEffect(() => { loadDefaults().then((d) => {
     setReminderTime(typeof d.sleep_reminder_time === "string" ? d.sleep_reminder_time : "");
@@ -278,7 +279,8 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
   }).catch(() => {}); }, []);
 
   const stats = useMemo(() => {
-    const posts = logs.filter((s) => s.type === "post_sleep" && s.duration_minutes);
+    const isNap = (s: SleepLog) => s.sleep_kind === "nap" || (s.note || "").includes("چرت");
+    const posts = logs.filter((s) => s.type === "post_sleep" && s.duration_minutes && !isNap(s));
     const pres = logs.filter((s) => s.type === "pre_sleep");
     // Efficiency: asleep / time-in-bed, awake minutes from awakenings when present.
     const effs: number[] = [];
@@ -295,7 +297,7 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
       efficiency: avg(effs), effN: effs.length,
       bedAvg: avg(bed), bedSd: stddev(bed), wakeAvg: avg(wake), wakeSd: stddev(wake),
       durationAvg: avg(posts.map((s) => s.duration_minutes!)), fmtClock,
-      naps: logs.filter((s) => (s.note || "").includes("چرت")).length,
+      naps: logs.filter(isNap).length,
     };
   }, [logs]);
 
@@ -308,21 +310,36 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
     } catch (e) { onToast(e instanceof Error ? e.message : "خطا در ذخیره یادآوری", true); }
     finally { setSaving(false); }
   }
-  async function logNap() {
-    const r = requiredNumber(napMins, "مدت چرت (دقیقه)", { min: 1, max: 720, integer: true });
-    if (!r.ok) return onToast(r.error, true);
+  async function postNap(payload: Record<string, unknown>, label: string) {
     setSaving(true);
     try {
-      // Optional nap endpoint first; fallback: post_sleep log tagged چرت.
-      const res = await api.post("/api/sleep/nap", { duration_minutes: r.value }).catch(async (e: unknown) => {
-        const status = (e as { status?: number })?.status;
-        if (status !== 404 && status !== 405) throw e;
-        return api.post("/api/sleep", { type: "post_sleep", note: `چرت ${r.value} دقیقه‌ای`, quality_score: null, energy_level: null });
-      });
-      onToast(wasQueued(res) ? "آفلاین ذخیره شد" : "چرت ثبت شد"); setNapMins(""); onChanged();
+      const res = await api.post("/api/sleep/nap", payload);
+      onToast(wasQueued(res) ? "آفلاین ذخیره شد" : label);
+      setNapStart(""); setNapEnd(""); onChanged();
     } catch (e) { onToast(e instanceof Error ? e.message : "خطا در ثبت چرت", true); }
     finally { setSaving(false); }
   }
+  /** One tap: nap of N minutes ending right now (start/end both recorded). */
+  function quickNap(minutes: number) {
+    const end = new Date();
+    const start = new Date(end.getTime() - minutes * 60_000);
+    void postNap(
+      { started_at: start.toISOString(), ended_at: end.toISOString() },
+      `چرت ${minutes} دقیقه‌ای ثبت شد`
+    );
+  }
+  function logNapWithTimes() {
+    if (!napStart || !napEnd) return onToast("ساعت شروع و پایان چرت را هر دو وارد کن", true);
+    const startIso = fromDatetimeLocal(napStart);
+    const endIso = fromDatetimeLocal(napEnd);
+    if (!startIso || !endIso) return onToast("ساعت چرت معتبر نیست", true);
+    if (Date.parse(endIso) <= Date.parse(startIso))
+      return onToast("ساعت پایان چرت باید بعد از شروع باشد", true);
+    void postNap({ started_at: startIso, ended_at: endIso }, "چرت با ساعت شروع و پایان ثبت شد");
+  }
+  const recentNaps = logs
+    .filter((s) => s.sleep_kind === "nap" || (s.note || "").includes("چرت"))
+    .slice(0, 5);
 
   const cell = (label: string, value: string, hint?: string) => (
     <div className="glass-row rounded-2xl p-2.5 text-center">
@@ -342,9 +359,50 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
         {cell("میانگین بیداری", stats.fmtClock(stats.wakeAvg), stats.wakeSd === null ? undefined : `پراکندگی ±${formatNum(stats.wakeSd, 0)} دقیقه`)}
         {cell("نظم خواب", stats.bedSd === null && stats.wakeSd === null ? "—" : formatNum(100 - Math.min(100, ((stats.bedSd ?? 0) + (stats.wakeSd ?? 0)) / 2), 0), "۱۰۰ = کاملاً منظم")}
       </div>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="ثبت چرت (دقیقه)"><input dir="ltr" inputMode="numeric" className="input-base tabular-nums" placeholder="مثلاً ۳۰" value={napMins} onChange={(e) => setNapMins(normalizeNumericText(e.target.value))} /></Field>
-        <div className="flex items-end"><SubmitButton variant="secondary" loading={saving} disabled={!napMins.trim()} onClick={logNap}>ثبت چرت</SubmitButton></div>
+      <div className="space-y-2 border-t border-zinc-800 pt-3">
+        <div className="text-xs font-medium text-zinc-300">ثبت چرت — با ساعت شروع و پایان</div>
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="چرت سریع، پایانش الان">
+          {[20, 30, 45, 60, 90].map((m) => (
+            <button key={m} type="button" disabled={saving} onClick={() => quickNap(m)}
+              className="min-h-11 px-3.5 rounded-xl text-xs font-semibold border border-sky-500/40 bg-sky-600/10 text-sky-100 disabled:opacity-50">
+              چرت {m} دقیقه‌ای تا الان
+            </button>
+          ))}
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="شروع چرت">
+            <input type="datetime-local" dir="ltr" className="input-base tabular-nums" value={napStart}
+              onChange={(e) => setNapStart(e.target.value)} aria-label="ساعت شروع چرت" />
+          </Field>
+          <Field label="پایان چرت">
+            <div className="flex gap-1.5">
+              <input type="datetime-local" dir="ltr" className="input-base tabular-nums flex-1" value={napEnd}
+                onChange={(e) => setNapEnd(e.target.value)} aria-label="ساعت پایان چرت" />
+              <button type="button" onClick={() => setNapEnd(datetimeLocalValue())}
+                className="shrink-0 min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold">الان</button>
+            </div>
+          </Field>
+        </div>
+        <SubmitButton variant="secondary" loading={saving} disabled={!napStart || !napEnd} onClick={logNapWithTimes}>
+          ثبت چرت با این ساعت‌ها
+        </SubmitButton>
+        {recentNaps.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-zinc-400">چرت‌های اخیر</div>
+            {recentNaps.map((n) => (
+              <div key={n.id} className="glass-row rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2">
+                <span className="tabular-nums" dir="ltr">
+                  {n.started_at && n.ended_at
+                    ? `${formatTime(n.started_at)} – ${formatTime(n.ended_at)}`
+                    : formatTime(n.timestamp)}
+                </span>
+                <span className="text-zinc-300">
+                  {n.duration_minutes ? formatDuration(n.duration_minutes) : ""} • {n.local_date}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
       <div className="space-y-2 border-t border-zinc-800 pt-3">
         <button type="button" aria-pressed={reminderOn} onClick={() => setReminderOn(!reminderOn)}

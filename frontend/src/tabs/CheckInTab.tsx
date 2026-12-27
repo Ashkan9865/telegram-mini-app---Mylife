@@ -8,6 +8,7 @@ import type { MealLog, SleepLog } from "../types";
 import { ChipMultiSelect, DraftIndicator, EmptyState, ErrorCard, Field, ScorePicker, SectionTitle, Segmented, Skeleton, SubmitButton } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
 import { MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
+import { EmotionJournalPanel } from "../components/emotionJournal";
 import { normalizeNumericText, optionalNumber } from "../lib/numbers";
 
 type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
@@ -88,7 +89,7 @@ function CustomTime({ value, onChange }: { value: string; onChange: (v: string) 
 const tsPayload = (custom: string) => (custom ? { timestamp: fromDatetimeLocal(custom) ?? undefined } : {});
 
 export function CheckInTab({ onToast }: { onToast: Toast }) {
-  const [section, setSection] = useState<"sleep" | "meal" | "meds">("sleep");
+  const [section, setSection] = useState<"sleep" | "meal" | "meds" | "emotion">("sleep");
   const [sleepMode, setSleepMode] = useState<SleepMode>("pre_sleep");
   const [mealMode, setMealMode] = useState<MealMode>("pre_meal");
 
@@ -430,11 +431,12 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
       </div>
 
       <Segmented label="بخش" value={section} onChange={setSection}
-        options={[{ value: "sleep", label: "🌙 خواب" }, { value: "meal", label: "🍽 تغذیه" }, { value: "meds", label: "💊 قرص و مکمل" }]} />
+        options={[{ value: "sleep", label: "🌙 خواب" }, { value: "meal", label: "🍽 تغذیه" }, { value: "meds", label: "💊 قرص" }, { value: "emotion", label: "💗 احساس" }]} />
 
       {section === "meds" && <MedicationPanel onToast={onToast} />}
+      {section === "emotion" && <EmotionJournalPanel onToast={onToast} />}
 
-      {section === "meds" ? null : section === "sleep" ? (
+      {section === "meds" || section === "emotion" ? null : section === "sleep" ? (
         <>
           <Segmented label="پرسشنامه خواب" value={sleepMode} color="sky"
             onChange={(m) => { if (editingSleep && editingSleep.type !== m) cancelSleepEdit(); setSleepMode(m); }}
