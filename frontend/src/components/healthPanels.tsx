@@ -3,7 +3,7 @@ import { AlertTriangle, Bell, BellOff, Pencil, Plus, Trash2, X } from "lucide-re
 import { api, wasQueued } from "../lib/api";
 import { datetimeLocalValue, formatDuration, formatNum, formatTime, fromDatetimeLocal, toLocalDateString } from "../lib/format";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
-import { arr, avg, lastNDates, loadDefaults, num, saveDefaults, stddev, tryGet } from "../lib/phase13";
+import { arr, avg, lastNDates, num, stddev, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
 import type { MealLog, SleepLog } from "../types";
 import { BottomSheet, ChipMultiSelect, Field, SectionTitle, SubmitButton, SuggestionInput } from "./ui";
@@ -12,12 +12,23 @@ export type Toast = (msg: string, err?: boolean, undo?: () => void | Promise<voi
 
 export interface MedMeta {
   daily_target?: number; dose?: number;
-  schedule_times?: string[]; reminder?: boolean; reminder_minutes_before?: number;
-  inventory?: number; inventory_low?: number; unit?: string;
+  times?: string[]; reminder_enabled?: boolean; reminder_minutes_before?: number;
+  inventory_count?: number; low_stock_threshold?: number; unit?: string;
+  // Legacy phase-13 keys, read-only fallback (normalized in metaOf).
+  schedule_times?: string[]; reminder?: boolean; inventory?: number; inventory_low?: number;
 }
 export interface MedItem { id: number; value: string; label?: string; meta?: MedMeta }
 export interface WellnessLog { id: number; kind: string; name: string; amount?: number | null; unit?: string; timestamp?: string; local_date?: string }
-const metaOf = (x: MedItem): MedMeta => (x.meta && typeof x.meta === "object" ? x.meta : {});
+const metaOf = (x: MedItem): MedMeta => {
+  const m: MedMeta = x.meta && typeof x.meta === "object" ? { ...x.meta } : {};
+  // Normalize legacy keys so panel + plan sheet always see canonical names.
+  if (!m.times && m.schedule_times) m.times = m.schedule_times;
+  if (m.reminder_enabled === undefined && m.reminder !== undefined) m.reminder_enabled = m.reminder;
+  if (m.inventory_count === undefined && m.inventory !== undefined) m.inventory_count = m.inventory;
+  if (m.low_stock_threshold === undefined && m.inventory_low !== undefined) m.low_stock_threshold = m.inventory_low;
+  delete m.schedule_times; delete m.reminder; delete m.inventory; delete m.inventory_low;
+  return m;
+};
 
 /** Pills + supplements (moved Gym -> سلامت): schedule, reminder, adherence,
  *  inventory warning, log/edit/delete. Meta lives in app_lists meta_json. */
@@ -65,8 +76,8 @@ export function MedicationPanel({ onToast, compact = false }: { onToast: Toast; 
       haptic("success");
       if (wasQueued(res)) onToast("آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند");
       // Decrement inventory in meta when tracked.
-      if (num(m.inventory) !== null) {
-        await api.patch(`/api/lists/${item.id}`, { meta: { ...m, inventory: Math.max(0, (m.inventory ?? 0) - (dose ?? 1)) } }).catch(() => {});
+      if (num(m.inventory_count) !== null) {
+        await api.patch(`/api/lists/${item.id}`, { meta: { ...m, inventory_count: Math.max(0, (m.inventory_count ?? 0) - (dose ?? 1)) } }).catch(() => {});
       }
       await load();
     } catch (e) { onToast(e instanceof Error ? e.message : "خطا در ثبت مصرف", true); }
@@ -121,7 +132,7 @@ export function MedicationPanel({ onToast, compact = false }: { onToast: Toast; 
           : items.length === 0 ? <p className="text-xs text-zinc-400">{title}ی تعریف نشده؛ از «تنظیمات این بخش» اضافه کن.</p>
           : <div className="space-y-2">{items.map((x) => {
               const m = metaOf(x); const taken = takenToday(kind, x.value); const target = num(m.daily_target);
-              const inv = num(m.inventory); const lowAt = num(m.inventory_low);
+              const inv = num(m.inventory_count); const lowAt = num(m.low_stock_threshold);
               const low = inv !== null && lowAt !== null && inv <= lowAt;
               const done = target !== null && taken >= target;
               return (
@@ -139,8 +150,8 @@ export function MedicationPanel({ onToast, compact = false }: { onToast: Toast; 
                     </button>
                   </div>
                   <div className="text-[11px] text-zinc-400 leading-5">
-                    {arr<string>(m.schedule_times).length ? `ساعت‌ها: ${arr<string>(m.schedule_times).join("، ")}` : "ساعت مصرف تعیین نشده"}
-                    {m.reminder ? ` • یادآوری ${m.reminder_minutes_before ? `${m.reminder_minutes_before} دقیقه قبل` : "فعال"}` : " • یادآوری خاموش"}
+                    {arr<string>(m.times).length ? `ساعت‌ها: ${arr<string>(m.times).join("، ")}` : "ساعت مصرف تعیین نشده"}
+                    {m.reminder_enabled ? ` • یادآوری ${m.reminder_minutes_before ? `${m.reminder_minutes_before} دقیقه قبل` : "فعال"}` : " • یادآوری خاموش"}
                     {" • "}{adherence(kind, x)}
                     {inv !== null ? ` • موجودی: ${formatNum(inv)}${lowAt !== null ? ` (هشدار ≤ ${formatNum(lowAt)})` : ""}` : " • موجودی پیگیری نمی‌شود"}
                   </div>
@@ -197,12 +208,12 @@ function MedPlanSheet({ kind, item, onToast, onClose, onSaved }: {
   const m = metaOf(item);
   const [target, setTarget] = useState(m.daily_target != null ? String(m.daily_target) : "");
   const [dose, setDose] = useState(m.dose != null ? String(m.dose) : "");
-  const [times, setTimes] = useState<string[]>(arr<string>(m.schedule_times));
+  const [times, setTimes] = useState<string[]>(arr<string>(m.times));
   const [newTime, setNewTime] = useState("");
-  const [reminder, setReminder] = useState(Boolean(m.reminder));
+  const [reminder, setReminder] = useState(Boolean(m.reminder_enabled));
   const [remindBefore, setRemindBefore] = useState(m.reminder_minutes_before != null ? String(m.reminder_minutes_before) : "");
-  const [inventory, setInventory] = useState(m.inventory != null ? String(m.inventory) : "");
-  const [inventoryLow, setInventoryLow] = useState(m.inventory_low != null ? String(m.inventory_low) : "");
+  const [inventory, setInventory] = useState(m.inventory_count != null ? String(m.inventory_count) : "");
+  const [inventoryLow, setInventoryLow] = useState(m.low_stock_threshold != null ? String(m.low_stock_threshold) : "");
   const [saving, setSaving] = useState(false);
 
   async function save() {
@@ -218,8 +229,8 @@ function MedPlanSheet({ kind, item, onToast, onClose, onSaved }: {
         return onToast(`${label} باید بیشتر از صفر باشد`, true);
       parsed.push(r.value);
     }
-    const meta: MedMeta = { ...m, schedule_times: times, reminder };
-    const keys: (keyof MedMeta)[] = ["daily_target", "dose", "reminder_minutes_before", "inventory", "inventory_low"];
+    const meta: MedMeta = { ...m, times, reminder_enabled: reminder };
+    const keys: (keyof MedMeta)[] = ["daily_target", "dose", "reminder_minutes_before", "inventory_count", "low_stock_threshold"];
     keys.forEach((k, i) => { if (parsed[i] === null) delete meta[k]; else (meta as Record<string, unknown>)[k] = parsed[i]; });
     setSaving(true);
     try {
@@ -268,15 +279,9 @@ function MedPlanSheet({ kind, item, onToast, onClose, onSaved }: {
 
 /** Sleep efficiency / regularity / nap / reminder setting from sleep logs. */
 export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; onToast: Toast; onChanged: () => void }) {
-  const [reminderTime, setReminderTime] = useState("");
-  const [reminderOn, setReminderOn] = useState(false);
   const [napStart, setNapStart] = useState("");
   const [napEnd, setNapEnd] = useState("");
   const [saving, setSaving] = useState(false);
-  useEffect(() => { loadDefaults().then((d) => {
-    setReminderTime(typeof d.sleep_reminder_time === "string" ? d.sleep_reminder_time : "");
-    setReminderOn(d.sleep_reminder_enabled === true);
-  }).catch(() => {}); }, []);
 
   const stats = useMemo(() => {
     const isNap = (s: SleepLog) => s.sleep_kind === "nap" || (s.note || "").includes("چرت");
@@ -301,15 +306,6 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
     };
   }, [logs]);
 
-  async function saveReminder() {
-    if (reminderOn && !reminderTime) return onToast("ساعت یادآوری خواب را انتخاب کن", true);
-    setSaving(true);
-    try {
-      await saveDefaults({ sleep_reminder_enabled: reminderOn, sleep_reminder_time: reminderTime || null });
-      onToast("یادآوری خواب ذخیره شد");
-    } catch (e) { onToast(e instanceof Error ? e.message : "خطا در ذخیره یادآوری", true); }
-    finally { setSaving(false); }
-  }
   async function postNap(payload: Record<string, unknown>, label: string) {
     setSaving(true);
     try {
@@ -369,14 +365,14 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
             </button>
           ))}
         </div>
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-2">
           <Field label="شروع چرت">
-            <input type="datetime-local" dir="ltr" className="input-base tabular-nums" value={napStart}
+            <input type="datetime-local" dir="ltr" className="input-base tabular-nums w-full min-w-0" value={napStart}
               onChange={(e) => setNapStart(e.target.value)} aria-label="ساعت شروع چرت" />
           </Field>
           <Field label="پایان چرت">
-            <div className="flex gap-1.5">
-              <input type="datetime-local" dir="ltr" className="input-base tabular-nums flex-1" value={napEnd}
+            <div className="flex gap-1.5 min-w-0">
+              <input type="datetime-local" dir="ltr" className="input-base tabular-nums flex-1 min-w-0 w-full" value={napEnd}
                 onChange={(e) => setNapEnd(e.target.value)} aria-label="ساعت پایان چرت" />
               <button type="button" onClick={() => setNapEnd(datetimeLocalValue())}
                 className="shrink-0 min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold">الان</button>
@@ -404,21 +400,9 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
           </div>
         )}
       </div>
-      <div className="space-y-2 border-t border-zinc-800 pt-3">
-        <button type="button" aria-pressed={reminderOn} onClick={() => setReminderOn(!reminderOn)}
-          className={`w-full min-h-11 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 ${reminderOn ? "border-indigo-400 bg-indigo-600/20 text-indigo-100" : "border-zinc-700 text-zinc-300"}`}>
-          {reminderOn ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />} یادآوری قبل خواب {reminderOn ? "فعال" : "خاموش"}
-        </button>
-        {reminderOn && (
-          <div className="flex gap-2">
-            <input type="time" dir="ltr" className="input-base flex-1" value={reminderTime} onChange={(e) => setReminderTime(e.target.value)} aria-label="ساعت یادآوری خواب" />
-            <button type="button" disabled={saving} onClick={saveReminder} className="min-h-11 px-4 rounded-xl bg-indigo-600 text-white text-xs font-bold disabled:opacity-50">ذخیره یادآوری</button>
-          </div>
-        )}
-        {!reminderOn && reminderTime && (
-          <button type="button" disabled={saving} onClick={saveReminder} className="w-full min-h-11 rounded-xl border border-zinc-700 text-xs font-semibold disabled:opacity-50">ذخیره خاموش‌کردن یادآوری</button>
-        )}
-      </div>
+      <p className="text-[11px] text-zinc-400 leading-5 border-t border-zinc-800 pt-3">
+        🔔 یادآوری قبل و بعد خواب و وعده‌ها در بخش «💊 قرص» → «یادآوری‌های تلگرام» تنظیم می‌شود؛ هر کدام ساعت و روشن/خاموش خودش را دارد.
+      </p>
     </div>
   );
 }
@@ -461,6 +445,103 @@ export function MealExtras({ logs, onRepeat, note, setNote }: {
       )}
       <ChipMultiSelect label="علائم بعد غذا (به یادداشت اضافه می‌شود)" options={SYMPTOMS.map((s) => ({ value: s, label: s }))}
         selected={selected} onToggle={toggle} />
+    </div>
+  );
+}
+
+/** Phase 16: check-in reminder settings — every slot its own time + on/off.
+ *  Stored in phase13 settings (reminders.checkins); the Worker cron sends
+ *  them via the My Life bot and skips slots already logged that day. */
+export const CHECKIN_REMINDER_SLOTS = [
+  { slot: "post_sleep", label: "بعد خواب (بیداری)" },
+  { slot: "pre_breakfast", label: "قبل صبحانه" },
+  { slot: "post_breakfast", label: "بعد صبحانه" },
+  { slot: "pre_lunch", label: "قبل ناهار" },
+  { slot: "post_lunch", label: "بعد ناهار" },
+  { slot: "pre_dinner", label: "قبل شام" },
+  { slot: "post_dinner", label: "بعد شام" },
+  { slot: "pre_sleep", label: "قبل خواب" },
+] as const;
+type CheckinSlotKey = (typeof CHECKIN_REMINDER_SLOTS)[number]["slot"];
+type SlotSetting = { enabled: boolean; time: string };
+const SLOT_DEFAULTS: Record<CheckinSlotKey, SlotSetting> = {
+  post_sleep: { enabled: true, time: "07:30" },
+  pre_breakfast: { enabled: true, time: "07:45" },
+  post_breakfast: { enabled: true, time: "08:30" },
+  pre_lunch: { enabled: true, time: "12:30" },
+  post_lunch: { enabled: true, time: "13:15" },
+  pre_dinner: { enabled: true, time: "19:30" },
+  post_dinner: { enabled: true, time: "20:15" },
+  pre_sleep: { enabled: true, time: "22:00" },
+};
+
+export function CheckinReminderSettings({ onToast }: { onToast: Toast }) {
+  const [slots, setSlots] = useState<Record<CheckinSlotKey, SlotSetting>>(SLOT_DEFAULTS);
+  const [medication, setMedication] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    api.get<{ ok: true; settings?: { reminders?: { medication?: boolean; checkins?: Partial<Record<CheckinSlotKey, Partial<SlotSetting>>> } } }>(
+      "/api/settings/phase13"
+    ).then((r) => {
+      const c = r.settings?.reminders?.checkins ?? {};
+      setSlots(Object.fromEntries(
+        CHECKIN_REMINDER_SLOTS.map(({ slot }) => [slot, { ...SLOT_DEFAULTS[slot], ...(c[slot] ?? {}) }])
+      ) as Record<CheckinSlotKey, SlotSetting>);
+      setMedication(r.settings?.reminders?.medication !== false);
+      setLoaded(true);
+    }).catch(() => setLoaded(true));
+  }, []);
+  async function save() {
+    for (const { slot, label } of CHECKIN_REMINDER_SLOTS) {
+      if (slots[slot].enabled && !/^([01]\d|2[0-3]):[0-5]\d$/.test(slots[slot].time))
+        return onToast(`ساعت یادآوری «${label}» معتبر نیست`, true);
+    }
+    setSaving(true);
+    try {
+      await api.put("/api/settings/phase13", { reminders: { medication, checkins: slots } });
+      onToast("یادآوری‌های چک‌این ذخیره شد");
+    } catch (e) { onToast(e instanceof Error ? e.message : "خطا در ذخیره یادآوری‌ها", true); }
+    finally { setSaving(false); }
+  }
+  return (
+    <div className="card p-4 space-y-3">
+      <SectionTitle>🔔 یادآوری‌های تلگرام</SectionTitle>
+      <p className="text-[11px] text-zinc-400 leading-5">
+        هر یادآوری ساعت و روشن/خاموش خودش را دارد. اگر آن چک‌این را همان روز ثبت کرده باشی، یادآوری‌اش نمی‌آید.
+        یادآوری قرص‌ها از «برنامه» هر قرص تنظیم می‌شود.
+      </p>
+      {!loaded ? <div className="skeleton h-24 rounded-2xl" /> : (
+        <div className="space-y-1.5">
+          {CHECKIN_REMINDER_SLOTS.map(({ slot, label }) => (
+            <div key={slot} className="glass-row rounded-2xl px-3 py-2 flex items-center gap-2">
+              <button type="button" aria-pressed={slots[slot].enabled}
+                aria-label={`یادآوری ${label} ${slots[slot].enabled ? "فعال" : "خاموش"}`}
+                onClick={() => setSlots((p) => ({ ...p, [slot]: { ...p[slot], enabled: !p[slot].enabled } }))}
+                className={`min-h-11 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 ${slots[slot].enabled ? "border-indigo-400 bg-indigo-600/20 text-indigo-100" : "border-zinc-700 text-zinc-400"}`}>
+                {slots[slot].enabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+                {slots[slot].enabled ? "فعال" : "خاموش"}
+              </button>
+              <span className="flex-1 text-xs font-medium min-w-0">{label}</span>
+              <input type="time" dir="ltr" aria-label={`ساعت یادآوری ${label}`}
+                className="input-base tabular-nums w-32 shrink-0 disabled:opacity-40"
+                disabled={!slots[slot].enabled} value={slots[slot].time}
+                onChange={(e) => setSlots((p) => ({ ...p, [slot]: { ...p[slot], time: e.target.value } }))} />
+            </div>
+          ))}
+          <div className="glass-row rounded-2xl px-3 py-2 flex items-center gap-2">
+            <button type="button" aria-pressed={medication}
+              aria-label={`یادآوری قرص‌ها ${medication ? "فعال" : "خاموش"}`}
+              onClick={() => setMedication(!medication)}
+              className={`min-h-11 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 ${medication ? "border-indigo-400 bg-indigo-600/20 text-indigo-100" : "border-zinc-700 text-zinc-400"}`}>
+              {medication ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+              {medication ? "فعال" : "خاموش"}
+            </button>
+            <span className="flex-1 text-xs font-medium">💊 یادآوری قرص و مکمل (ساعت‌ها در برنامه هر قرص)</span>
+          </div>
+        </div>
+      )}
+      <SubmitButton loading={saving} disabled={!loaded} onClick={save}>ذخیره یادآوری‌ها</SubmitButton>
     </div>
   );
 }

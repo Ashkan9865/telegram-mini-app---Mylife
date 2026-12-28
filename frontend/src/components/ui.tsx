@@ -180,12 +180,15 @@ export function SuggestionInput({
   suggestions,
   placeholder,
   ariaLabel,
+  onlyWhileTyping = false,
 }: {
   value: string;
   onChange: (v: string) => void;
   suggestions: { value: string; label?: string }[];
   placeholder?: string;
   ariaLabel?: string;
+  /** Phase 16: hide the ready-made list until the user actually types. */
+  onlyWhileTyping?: boolean;
 }) {
   const [open, setOpen] = React.useState(false);
   const norm = (t: string) =>
@@ -207,7 +210,7 @@ export function SuggestionInput({
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
       />
-      {open && visible.length > 0 && (
+      {open && (!onlyWhileTyping || q !== "") && visible.length > 0 && (
         <div className="flex flex-wrap gap-1.5 pt-1.5" role="listbox" aria-label={ariaLabel}>
           {visible.map((x) => (
             <button

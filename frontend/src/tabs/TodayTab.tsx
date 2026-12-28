@@ -511,7 +511,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
 
         {quickKind === "activity" && (
           <div className="space-y-2.5">
-            <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت" placeholder="مثلاً مطالعه فیزیولوژی" value={actTitle} onChange={setActTitle}
+            <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت" placeholder="مثلاً مطالعه فیزیولوژی" onlyWhileTyping value={actTitle} onChange={setActTitle}
               suggestions={(lists.activity_preset ?? []).map((x: any) => ({ value: x.value, label: x.label }))} /></Field>
             <Field label="مدت (دقیقه) — خالی یعنی نامشخص">
               <input dir="ltr" inputMode="numeric" className="input-base tabular-nums" placeholder="مثلاً ۲۵" value={actMins}

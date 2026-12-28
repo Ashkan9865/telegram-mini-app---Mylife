@@ -111,24 +111,9 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
         </div>
       ) : (
         <div className="space-y-2">
-          {suggestions.length > 0 && (
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="شروع سریع فعالیت با یک لمس">
-              {suggestions.slice(0, 8).map((x) => (
-                <button key={x.value} type="button" onClick={() => startWith(x.value)}
-                  aria-label={`شروع تایمر ${x.label || x.value} با یک لمس`}
-                  className="min-h-11 px-3.5 rounded-xl text-xs font-semibold border border-emerald-500/40 bg-emerald-600/10 text-emerald-100 inline-flex items-center gap-1">
-                  <Play className="w-3.5 h-3.5" /> {x.label || x.value}
-                </button>
-              ))}
-            </div>
-          )}
-          <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت تایمر" placeholder="مثلاً مطالعه فیزیولوژی" value={title} onChange={setTitle} suggestions={suggestions} /></Field>
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="دسته فعالیت">
-            {ACTIVITY_CATEGORIES.map((c) => (
-              <button key={c} type="button" aria-pressed={category === c} onClick={() => setCategory(category === c ? "" : c)}
-                className={`min-h-11 px-3 rounded-xl text-xs border ${category === c ? "bg-indigo-600/30 border-indigo-400 text-indigo-100" : "border-zinc-700 text-zinc-300"}`}>{c}</button>
-            ))}
-          </div>
+          <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت تایمر" placeholder="مثلاً مطالعه فیزیولوژی" onlyWhileTyping value={title} onChange={setTitle} suggestions={suggestions} /></Field>
+          <Field label="دسته (اختیاری)"><SuggestionInput ariaLabel="دسته فعالیت" placeholder="تایپ کن؛ مثلاً مطالعه" onlyWhileTyping value={category} onChange={setCategory}
+            suggestions={ACTIVITY_CATEGORIES.map((c) => ({ value: c }))} /></Field>
           <SubmitButton disabled={!title.trim()} onClick={start}><span className="inline-flex items-center justify-center gap-1"><Play className="w-4 h-4" /> شروع تایمر</span></SubmitButton>
         </div>
       )}

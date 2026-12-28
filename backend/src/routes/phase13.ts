@@ -62,6 +62,16 @@ const phase13PatchSchema = z
         medication: z.boolean().optional(),
         overdue_time: clockSchema.optional().nullable(),
         sleep_time: clockSchema.optional().nullable(),
+        checkins: z
+          .object(
+            Object.fromEntries(
+              ["post_sleep","pre_breakfast","post_breakfast","pre_lunch","post_lunch","pre_dinner","post_dinner","pre_sleep"].map(
+                (slot) => [slot, z.object({ enabled: z.boolean().optional(), time: clockSchema.optional() }).strict().optional()]
+              )
+            ) as Record<string, z.ZodOptional<z.ZodObject<{ enabled: z.ZodOptional<z.ZodBoolean>; time: z.ZodOptional<typeof clockSchema> }>>>
+          )
+          .strict()
+          .optional(),
         weekly_report: z
           .object({
             enabled: z.boolean().optional(),
@@ -744,6 +754,7 @@ export interface MedicationItem {
   low_stock_threshold: number | null;
   low_stock: boolean;
   reminder_enabled: boolean;
+  reminder_minutes_before: number;
 }
 
 export async function medicationItems(env: Env): Promise<MedicationItem[]> {
@@ -757,15 +768,17 @@ export async function medicationItems(env: Env): Promise<MedicationItem[]> {
   return res.results.map((r) => {
     const meta = parseJsonSafe<Record<string, unknown>>(r.meta_json as string, {});
     const inventory =
-      typeof meta.inventory_count === "number" ? meta.inventory_count : null;
+      typeof meta.inventory_count === "number" ? meta.inventory_count
+      : typeof meta.inventory === "number" ? meta.inventory : null;
     const threshold =
-      typeof meta.low_stock_threshold === "number" ? meta.low_stock_threshold : null;
+      typeof meta.low_stock_threshold === "number" ? meta.low_stock_threshold
+      : typeof meta.inventory_low === "number" ? meta.inventory_low : null;
     return {
       kind: String(r.kind),
       name: String(r.value),
-      times: Array.isArray(meta.times)
-        ? (meta.times as string[]).filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t))
-        : [],
+      times: (Array.isArray(meta.times) ? (meta.times as string[])
+        : Array.isArray(meta.schedule_times) ? (meta.schedule_times as string[]) : [])
+        .filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)),
       weekdays: Array.isArray(meta.weekdays)
         ? (meta.weekdays as number[]).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
         : [],
@@ -775,7 +788,9 @@ export async function medicationItems(env: Env): Promise<MedicationItem[]> {
       inventory_count: inventory,
       low_stock_threshold: threshold,
       low_stock: inventory !== null && inventory <= (threshold ?? 0),
-      reminder_enabled: meta.reminder_enabled !== false,
+      reminder_enabled: meta.reminder_enabled !== false && meta.reminder !== false,
+      reminder_minutes_before:
+        typeof meta.reminder_minutes_before === "number" ? meta.reminder_minutes_before : 0,
     };
   });
 }

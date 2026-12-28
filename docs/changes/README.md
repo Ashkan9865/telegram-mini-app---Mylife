@@ -14,3 +14,4 @@
 - [فاز ۱۳ — داشبورد الف، سلامت، نمودارها و فیچرها](CHANGES-phase13-dashboard-features.md)
 - [فاز ۱۴ — محاسبه ریسک، نماد به تفکیک بازار، تشخیص migration](CHANGES-phase14-risk-symbols.md)
 - [فاز ۱۵ — موج اصلاح باگ‌ها: ژورنال احساسی، ساعت چرت، دکمه +، کیبورد شیت خروج](CHANGES-phase15-bugs-emotion-nap.md)
+- [فاز ۱۶ — یادآوری چک‌این و قرص، اصلاح باگ قرص، خلوت‌کردن گزینه‌ها](CHANGES-phase16-reminders-pill-fix.md)
