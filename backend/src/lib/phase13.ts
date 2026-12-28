@@ -25,10 +25,18 @@ export interface Phase13Settings {
     overdue_time: string | null;
     sleep_time: string | null;
     weekly_report: { enabled: boolean; weekday: number; time: string };
+    /** Phase 16: per-slot check-in reminders, each own time + on/off. */
+    checkins: Record<CheckinSlot, { enabled: boolean; time: string }>;
   };
   dashboard: { layout: string; widgets: string[] };
   sleep_target_minutes: number;
 }
+
+export const CHECKIN_SLOTS = [
+  "post_sleep", "pre_breakfast", "post_breakfast",
+  "pre_lunch", "post_lunch", "pre_dinner", "post_dinner", "pre_sleep",
+] as const;
+export type CheckinSlot = (typeof CHECKIN_SLOTS)[number];
 
 export const DEFAULT_PHASE13_SETTINGS: Phase13Settings = {
   holidays: [],
@@ -43,6 +51,16 @@ export const DEFAULT_PHASE13_SETTINGS: Phase13Settings = {
     overdue_time: "09:00",
     sleep_time: null,
     weekly_report: { enabled: true, weekday: 5, time: "20:00" },
+    checkins: {
+      post_sleep: { enabled: true, time: "07:30" },
+      pre_breakfast: { enabled: true, time: "07:45" },
+      post_breakfast: { enabled: true, time: "08:30" },
+      pre_lunch: { enabled: true, time: "12:30" },
+      post_lunch: { enabled: true, time: "13:15" },
+      pre_dinner: { enabled: true, time: "19:30" },
+      post_dinner: { enabled: true, time: "20:15" },
+      pre_sleep: { enabled: true, time: "22:00" },
+    },
   },
   dashboard: { layout: "A", widgets: [] },
   sleep_target_minutes: 480,
@@ -61,6 +79,12 @@ function mergeSettings(stored: Partial<Phase13Settings>): Phase13Settings {
         ...d.reminders.weekly_report,
         ...(stored.reminders?.weekly_report ?? {}),
       },
+      checkins: Object.fromEntries(
+        CHECKIN_SLOTS.map((slot) => [
+          slot,
+          { ...d.reminders.checkins[slot], ...(stored.reminders?.checkins?.[slot] ?? {}) },
+        ])
+      ) as Phase13Settings["reminders"]["checkins"],
     },
     dashboard: { ...d.dashboard, ...(stored.dashboard ?? {}) },
   };
@@ -101,6 +125,12 @@ export async function writePhase13Settings(
         ...current.reminders.weekly_report,
         ...(patch.reminders?.weekly_report ?? {}),
       },
+      checkins: Object.fromEntries(
+        CHECKIN_SLOTS.map((slot) => [
+          slot,
+          { ...current.reminders.checkins[slot], ...(patch.reminders?.checkins?.[slot] ?? {}) },
+        ])
+      ) as Phase13Settings["reminders"]["checkins"],
     },
     dashboard: { ...current.dashboard, ...(patch.dashboard ?? {}) },
   });

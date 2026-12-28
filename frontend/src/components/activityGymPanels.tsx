@@ -48,11 +48,12 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
   const elapsedSec = timer ? timer.accumulatedSec + (timer.running ? Math.floor((now - timer.startedAt) / 1000) : 0) : 0;
   const clock = `${String(Math.floor(elapsedSec / 3600)).padStart(2, "0")}:${String(Math.floor((elapsedSec % 3600) / 60)).padStart(2, "0")}:${String(elapsedSec % 60).padStart(2, "0")}`;
 
-  function start() {
-    if (!title.trim()) return onToast("نام فعالیت را وارد کن", true);
-    persist({ title: title.trim(), category, startedAt: Date.now(), accumulatedSec: 0, running: true });
+  function startWith(name: string) {
+    if (!name.trim()) return onToast("نام فعالیت را وارد کن", true);
+    persist({ title: name.trim(), category, startedAt: Date.now(), accumulatedSec: 0, running: true });
     setNow(Date.now()); haptic("select");
   }
+  function start() { startWith(title); }
   async function finish() {
     if (!timer) return;
     const mins = Math.max(1, Math.round(elapsedSec / 60));
@@ -110,13 +111,9 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
         </div>
       ) : (
         <div className="space-y-2">
-          <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت تایمر" placeholder="مثلاً مطالعه فیزیولوژی" value={title} onChange={setTitle} suggestions={suggestions} /></Field>
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="دسته فعالیت">
-            {ACTIVITY_CATEGORIES.map((c) => (
-              <button key={c} type="button" aria-pressed={category === c} onClick={() => setCategory(category === c ? "" : c)}
-                className={`min-h-11 px-3 rounded-xl text-xs border ${category === c ? "bg-indigo-600/30 border-indigo-400 text-indigo-100" : "border-zinc-700 text-zinc-300"}`}>{c}</button>
-            ))}
-          </div>
+          <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت تایمر" placeholder="مثلاً مطالعه فیزیولوژی" onlyWhileTyping value={title} onChange={setTitle} suggestions={suggestions} /></Field>
+          <Field label="دسته (اختیاری)"><SuggestionInput ariaLabel="دسته فعالیت" placeholder="تایپ کن؛ مثلاً مطالعه" onlyWhileTyping value={category} onChange={setCategory}
+            suggestions={ACTIVITY_CATEGORIES.map((c) => ({ value: c }))} /></Field>
           <SubmitButton disabled={!title.trim()} onClick={start}><span className="inline-flex items-center justify-center gap-1"><Play className="w-4 h-4" /> شروع تایمر</span></SubmitButton>
         </div>
       )}

@@ -5,9 +5,10 @@ import { datetimeLocalValue, formatDateShort, formatDuration, formatTime, fromDa
 import { haptic } from "../lib/telegram";
 import { loadDraft, useFormDraft } from "../lib/draft";
 import type { MealLog, SleepLog } from "../types";
-import { ChipMultiSelect, DraftIndicator, EmptyState, ErrorCard, Field, ScorePicker, SectionTitle, Segmented, Skeleton, SubmitButton } from "../components/ui";
+import { DraftIndicator, EmptyState, ErrorCard, Field, ScorePicker, SectionTitle, Segmented, Skeleton, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
-import { MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
+import { CheckinReminderSettings, MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
+import { EmotionJournalPanel } from "../components/emotionJournal";
 import { normalizeNumericText, optionalNumber } from "../lib/numbers";
 
 type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
@@ -43,6 +44,51 @@ const SLEEP_MOODS = [
   { value: "groggy", label: "گیج" },
   { value: "stressed", label: "پراسترس" },
 ];
+
+/** Phase 16: mood tags by typing only (compact suggestions like trading
+ *  symbols); no ready-made chip wall. Selected tags show as removable chips. */
+function MoodTagInput({ selected, onChange }: { selected: string[]; onChange: (v: string[]) => void }) {
+  const [draft, setDraft] = useState("");
+  const labelOf = (v: string) => SLEEP_MOODS.find((m) => m.value === v)?.label ?? v;
+  const add = (raw: string) => {
+    const v = raw.trim();
+    if (!v) return;
+    const known = SLEEP_MOODS.find((m) => m.label === v || m.value === v);
+    const value = known ? known.value : v;
+    if (!selected.includes(value)) onChange([...selected, value]);
+    setDraft("");
+  };
+  return (
+    <div className="space-y-1.5">
+      <div className="text-xs font-medium text-zinc-300">حال‌وهوا</div>
+      {selected.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {selected.map((v) => (
+            <button key={v} type="button" aria-label={`حذف حال‌وهوای ${labelOf(v)}`}
+              onClick={() => onChange(selected.filter((x) => x !== v))}
+              className="min-h-11 px-3.5 rounded-xl text-xs font-medium border bg-indigo-600/30 border-indigo-400 text-indigo-100 inline-flex items-center gap-1">
+              {labelOf(v)} <X className="w-3.5 h-3.5" />
+            </button>
+          ))}
+        </div>
+      )}
+      <SuggestionInput ariaLabel="حال‌وهوا" placeholder="تایپ کن؛ مثلاً آرام" onlyWhileTyping
+        value={draft}
+        onChange={(v) => {
+          // Picking a suggestion adds the tag immediately.
+          if (SLEEP_MOODS.some((m) => m.value === v)) add(v);
+          else setDraft(v);
+        }}
+        suggestions={SLEEP_MOODS.filter((m) => !selected.includes(m.value))} />
+      {draft.trim() && (
+        <button type="button" onClick={() => add(draft)}
+          className="min-h-11 px-3.5 rounded-xl text-xs font-semibold border border-indigo-500/40 bg-indigo-600/15 text-indigo-100">
+          افزودن «{draft.trim()}»
+        </button>
+      )}
+    </div>
+  );
+}
 
 const MEAL_SLOTS = [
   { value: "breakfast", label: "صبحانه" },
@@ -88,7 +134,8 @@ function CustomTime({ value, onChange }: { value: string; onChange: (v: string) 
 const tsPayload = (custom: string) => (custom ? { timestamp: fromDatetimeLocal(custom) ?? undefined } : {});
 
 export function CheckInTab({ onToast }: { onToast: Toast }) {
-  const [section, setSection] = useState<"sleep" | "meal" | "meds">("sleep");
+  const [section, setSection] = useState<"sleep" | "meal" | "meds" | "emotion">("sleep");
+  const [medsKey, setMedsKey] = useState(0);
   const [sleepMode, setSleepMode] = useState<SleepMode>("pre_sleep");
   const [mealMode, setMealMode] = useState<MealMode>("pre_meal");
 
@@ -370,9 +417,6 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     }
   }
 
-  const toggleMood = (setter: React.Dispatch<React.SetStateAction<string[]>>) =>
-    (v: string) => setter((p) => (p.includes(v) ? p.filter((x) => x !== v) : [...p, v]));
-
   const slotPicker = (value: MealSlot, set: (s: MealSlot) => void) => (
     <div className="space-y-1.5">
       <div className="text-xs font-medium text-zinc-300">وعده</div>
@@ -424,17 +468,23 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-base font-extrabold">🩺 سلامت</h2>
-        <SectionSettings title="سلامت" onToast={onToast}
+        <SectionSettings title="سلامت" onToast={onToast} onChanged={() => setMedsKey((k) => k + 1)}
           groups={[{ title: "قرص‌ها", source: "app", kind: "pill" }, { title: "مکمل‌ها", source: "app", kind: "supplement" }]}
           defaults={[{ key: "timezone", label: "منطقه زمانی", type: "timezone" }]} />
       </div>
 
       <Segmented label="بخش" value={section} onChange={setSection}
-        options={[{ value: "sleep", label: "🌙 خواب" }, { value: "meal", label: "🍽 تغذیه" }, { value: "meds", label: "💊 قرص و مکمل" }]} />
+        options={[{ value: "sleep", label: "🌙 خواب" }, { value: "meal", label: "🍽 تغذیه" }, { value: "meds", label: "💊 قرص" }, { value: "emotion", label: "💗 احساس" }]} />
 
-      {section === "meds" && <MedicationPanel onToast={onToast} />}
+      {section === "meds" && (
+        <>
+          <MedicationPanel key={medsKey} onToast={onToast} />
+          <CheckinReminderSettings onToast={onToast} />
+        </>
+      )}
+      {section === "emotion" && <EmotionJournalPanel onToast={onToast} />}
 
-      {section === "meds" ? null : section === "sleep" ? (
+      {section === "meds" || section === "emotion" ? null : section === "sleep" ? (
         <>
           <Segmented label="پرسشنامه خواب" value={sleepMode} color="sky"
             onChange={(m) => { if (editingSleep && editingSleep.type !== m) cancelSleepEdit(); setSleepMode(m); }}
@@ -458,7 +508,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
                   </button>
                 </div>
               </div>
-              <ChipMultiSelect label="حال‌وهوا" options={SLEEP_MOODS} selected={preMoods} onToggle={toggleMood(setPreMoods)} />
+              <MoodTagInput selected={preMoods} onChange={setPreMoods} />
               <Field label="نیت / یادداشت کوتاه">
                 <input className="input-base" placeholder="مثلاً فردا ۷ بیدار می‌شم" value={preNote} onChange={(e) => setPreNote(e.target.value)} />
               </Field>
@@ -476,7 +526,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <ScorePicker label="کیفیت خواب" required value={postQuality} onChange={setPostQuality} onClear={() => setPostQuality(null)} color="sky" />
               <ScorePicker label="انرژی هنگام بیداری" required value={postEnergy} onChange={setPostEnergy} onClear={() => setPostEnergy(null)} color="indigo" />
               <ScorePicker label="سطح استرس" value={postStress} onChange={setPostStress} onClear={() => setPostStress(null)} color="rose" />
-              <ChipMultiSelect label="حال‌وهوا" options={SLEEP_MOODS} selected={postMoods} onToggle={toggleMood(setPostMoods)} />
+              <MoodTagInput selected={postMoods} onChange={setPostMoods} />
 
               <div className="space-y-2">
                 <div className="text-xs font-medium text-zinc-300">رویا (اختیاری)</div>

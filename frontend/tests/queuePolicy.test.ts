@@ -34,3 +34,12 @@ test("C1: client tap timestamp stamped, explicit time wins", () => {
   assert.deepEqual(withClientTimestamp("/api/tasks", { title: "x" }, now), { title: "x" });
   assert.deepEqual(withClientTimestamp("/api/workout/exercise", { name: "x" }, now), { name: "x" });
 });
+
+test("phase15: emotion journal and nap are queueable journaling POSTs", () => {
+  assert.equal(isQueueableWrite("POST", "/api/emotion-journal"), true);
+  assert.equal(isQueueableWrite("POST", "/api/sleep/nap"), true);
+  assert.equal(isQueueableWrite("PATCH", "/api/emotion-journal/1"), false);
+  const now = "2026-12-27T10:00:00.000Z";
+  assert.deepEqual(withClientTimestamp("/api/emotion-journal", { mood_score: 3 }, now),
+    { mood_score: 3, timestamp: now });
+});

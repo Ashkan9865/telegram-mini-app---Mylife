@@ -70,6 +70,12 @@ import {
 } from "./routes/phase13.ts";
 import { handleMuseRequest } from "./routes/muse.ts";
 import { createMeal, deleteMeal, listMeals, updateMeal } from "./routes/meals.ts";
+import {
+  createEmotionJournal,
+  deleteEmotionJournal,
+  listEmotionJournal,
+  updateEmotionJournal,
+} from "./routes/emotion.ts";
 import { restoreResource } from "./routes/restore.ts";
 import { createSleep, deleteSleep, listSleep, updateSleep } from "./routes/sleep.ts";
 import {
@@ -292,6 +298,25 @@ export default {
         if (journalId) {
           if (method === "PATCH") return jsonResponse(await updateJournal(request, env, journalId, tz), cors);
           if (method === "DELETE") return jsonResponse(await deleteJournal(env, journalId), cors);
+        }
+
+        // --- Emotional journal (phase 15, separate from trading) ---
+        if (pathname === "/api/emotion-journal" && method === "GET") {
+          return jsonResponse(await listEmotionJournal(request, env), cors);
+        }
+        if (pathname === "/api/emotion-journal" && method === "POST") {
+          return jsonResponse(
+            await idempotent(request, env, "POST /api/emotion-journal", () =>
+              createEmotionJournal(request, env, tz)
+            ),
+            cors,
+            201
+          );
+        }
+        const emotionId = matchId(pathname, /^\/api\/emotion-journal\/(\d+)$/);
+        if (emotionId) {
+          if (method === "PATCH") return jsonResponse(await updateEmotionJournal(request, env, emotionId, tz), cors);
+          if (method === "DELETE") return jsonResponse(await deleteEmotionJournal(env, emotionId), cors);
         }
 
         // --- Tasks ---

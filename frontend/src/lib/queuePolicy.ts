@@ -20,6 +20,8 @@ const JOURNALING_POST_PATHS = new Set([
   "/api/trading/trades",
   "/api/trading/transfers",
   "/api/trading/journal",
+  "/api/emotion-journal",
+  "/api/sleep/nap",
 ]);
 
 const JOURNALING_POST_PATTERNS = [
@@ -66,6 +68,7 @@ export function withClientTimestamp(path: string, body: unknown, nowIso: string)
     "/api/workout/end",
     "/api/trading/transfers",
     "/api/trading/journal",
+    "/api/emotion-journal",
   ]);
   if (timestampPaths.has(clean) || /^\/api\/trading\/trades\/\d+\/checkins$/.test(clean)) {
     return rec.timestamp ? body : { ...rec, timestamp: nowIso };

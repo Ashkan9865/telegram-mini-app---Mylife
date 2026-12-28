@@ -16,7 +16,7 @@ import {
   writePhase13Settings,
   type Phase13Settings,
 } from "../lib/phase13.ts";
-import { addDaysToLocalDate, isValidIsoDateString, nowIso, toLocalDate } from "../lib/time.ts";
+import { addDaysToLocalDate, diffMinutes, isValidIsoDateString, nowIso, toLocalDate } from "../lib/time.ts";
 import { round } from "../lib/tradeMath.ts";
 import { isoDateTimeSchema, parseBody, parsePositiveIntId } from "../lib/validation.ts";
 import { mapExerciseRow } from "./workout.ts";
@@ -62,6 +62,16 @@ const phase13PatchSchema = z
         medication: z.boolean().optional(),
         overdue_time: clockSchema.optional().nullable(),
         sleep_time: clockSchema.optional().nullable(),
+        checkins: z
+          .object(
+            Object.fromEntries(
+              ["post_sleep","pre_breakfast","post_breakfast","pre_lunch","post_lunch","pre_dinner","post_dinner","pre_sleep"].map(
+                (slot) => [slot, z.object({ enabled: z.boolean().optional(), time: clockSchema.optional() }).strict().optional()]
+              )
+            ) as Record<string, z.ZodOptional<z.ZodObject<{ enabled: z.ZodOptional<z.ZodBoolean>; time: z.ZodOptional<typeof clockSchema> }>>>
+          )
+          .strict()
+          .optional(),
         weekly_report: z
           .object({
             enabled: z.boolean().optional(),
@@ -744,6 +754,7 @@ export interface MedicationItem {
   low_stock_threshold: number | null;
   low_stock: boolean;
   reminder_enabled: boolean;
+  reminder_minutes_before: number;
 }
 
 export async function medicationItems(env: Env): Promise<MedicationItem[]> {
@@ -757,15 +768,17 @@ export async function medicationItems(env: Env): Promise<MedicationItem[]> {
   return res.results.map((r) => {
     const meta = parseJsonSafe<Record<string, unknown>>(r.meta_json as string, {});
     const inventory =
-      typeof meta.inventory_count === "number" ? meta.inventory_count : null;
+      typeof meta.inventory_count === "number" ? meta.inventory_count
+      : typeof meta.inventory === "number" ? meta.inventory : null;
     const threshold =
-      typeof meta.low_stock_threshold === "number" ? meta.low_stock_threshold : null;
+      typeof meta.low_stock_threshold === "number" ? meta.low_stock_threshold
+      : typeof meta.inventory_low === "number" ? meta.inventory_low : null;
     return {
       kind: String(r.kind),
       name: String(r.value),
-      times: Array.isArray(meta.times)
-        ? (meta.times as string[]).filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t))
-        : [],
+      times: (Array.isArray(meta.times) ? (meta.times as string[])
+        : Array.isArray(meta.schedule_times) ? (meta.schedule_times as string[]) : [])
+        .filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)),
       weekdays: Array.isArray(meta.weekdays)
         ? (meta.weekdays as number[]).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
         : [],
@@ -775,7 +788,9 @@ export async function medicationItems(env: Env): Promise<MedicationItem[]> {
       inventory_count: inventory,
       low_stock_threshold: threshold,
       low_stock: inventory !== null && inventory <= (threshold ?? 0),
-      reminder_enabled: meta.reminder_enabled !== false,
+      reminder_enabled: meta.reminder_enabled !== false && meta.reminder !== false,
+      reminder_minutes_before:
+        typeof meta.reminder_minutes_before === "number" ? meta.reminder_minutes_before : 0,
     };
   });
 }
@@ -1245,29 +1260,63 @@ export async function globalSearch(request: Request, env: Env) {
 }
 
 // --- Frontend aliases ---
-/** POST /api/sleep/nap {duration_minutes, timestamp?} */
+/**
+ * POST /api/sleep/nap — phase 15: a nap has a clock, not just a length.
+ * Preferred: {started_at, ended_at} (duration derived). Legacy
+ * {duration_minutes, timestamp?} still works: timestamp is the end,
+ * start = end − duration. If both are sent they must agree (±1 min).
+ */
 export async function createNap(request: Request, env: Env, tz: string) {
   const body = await parseBody(
     request,
     z
       .object({
-        duration_minutes: z.number().int().min(1).max(720),
+        duration_minutes: z.number().int().min(1).max(720).optional(),
+        started_at: isoDateTimeSchema.optional(),
+        ended_at: isoDateTimeSchema.optional(),
         timestamp: isoDateTimeSchema.optional(),
         note: z.string().max(500).default(""),
       })
       .strict()
+      .refine((b) => b.duration_minutes !== undefined || (b.started_at && b.ended_at), {
+        message: "ساعت شروع و پایان چرت، یا مدت آن، لازم است",
+      })
   );
   const now = nowIso();
-  const ts = body.timestamp ?? now;
+  let startedAt: string;
+  let endedAt: string;
+  let duration: number;
+  if (body.started_at && body.ended_at) {
+    const diff = diffMinutes(body.started_at, body.ended_at);
+    if (diff === null || diff < 1 || diff > 720) {
+      throw new AppError("ساعت پایان چرت باید بعد از شروع و حداکثر ۱۲ ساعت بعد باشد", 400, "VALIDATION_ERROR");
+    }
+    if (body.duration_minutes !== undefined && Math.abs(body.duration_minutes - diff) > 1) {
+      throw new AppError("مدت چرت با ساعت شروع و پایان نمی‌خواند", 400, "VALIDATION_ERROR");
+    }
+    startedAt = body.started_at;
+    endedAt = body.ended_at;
+    duration = diff;
+  } else {
+    endedAt = body.ended_at ?? body.timestamp ?? now;
+    duration = body.duration_minutes!;
+    startedAt = new Date(Date.parse(endedAt) - duration * 60_000).toISOString();
+  }
   const res = await env.DB.prepare(
     `INSERT INTO sleep_logs
       (pair_id, type, timestamp, local_date, duration_minutes, note,
-       sleep_kind, created_at, updated_at)
-     VALUES (?, 'post_sleep', ?, ?, ?, ?, 'nap', ?, ?)`
+       sleep_kind, started_at, ended_at, created_at, updated_at)
+     VALUES (?, 'post_sleep', ?, ?, ?, ?, 'nap', ?, ?, ?, ?)`
   )
-    .bind(crypto.randomUUID(), ts, toLocalDate(ts, tz), body.duration_minutes, body.note, now, now)
+    .bind(
+      crypto.randomUUID(), endedAt, toLocalDate(endedAt, tz), duration, body.note,
+      startedAt, endedAt, now, now
+    )
     .run();
-  return { ok: true, id: res.meta.last_row_id, sleep_kind: "nap" };
+  return {
+    ok: true, id: res.meta.last_row_id, sleep_kind: "nap",
+    started_at: startedAt, ended_at: endedAt, duration_minutes: duration,
+  };
 }
 
 /** GET /api/workouts/exercises?limit=200 — exercise history, newest last. */

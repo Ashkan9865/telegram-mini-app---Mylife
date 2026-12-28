@@ -60,7 +60,7 @@ async function auditMuseRequest(
 // --- GET /api/muse/summary -------------------------------------------------
 
 async function museSummary(env: Env, tz: string) {
-  const [today, sleep, meals, wellness, activity, journal] = await Promise.all([
+  const [today, sleep, meals, wellness, activity, journal, emotionJournal] = await Promise.all([
     getTodaySummary(env, tz),
     env.DB.prepare(
       `SELECT id, type, timestamp, local_date, energy_level, stress_level,
@@ -89,6 +89,11 @@ async function museSummary(env: Env, tz: string) {
        FROM trading_journal_entries WHERE deleted_at IS NULL
        ORDER BY timestamp DESC, id DESC LIMIT 10`
     ).all<Record<string, unknown>>(),
+    env.DB.prepare(
+      `SELECT id, local_date, timestamp, mood_score, emotion_tags_json, body
+       FROM emotion_journal_entries WHERE deleted_at IS NULL
+       ORDER BY timestamp DESC, id DESC LIMIT 10`
+    ).all<Record<string, unknown>>(),
   ]);
   return {
     ...today,
@@ -99,6 +104,7 @@ async function museSummary(env: Env, tz: string) {
       wellness: wellness.results,
       activity: activity.results,
       journal: journal.results,
+      emotion_journal: emotionJournal.results,
     },
   };
 }
@@ -145,7 +151,7 @@ async function museWeekly(request: Request, env: Env, tz: string) {
       .all<Record<string, unknown>>();
   const [
     sleep, dreams, awakenings, meals, wellness, activity, tasks,
-    workouts, exercises, finance, journal, trades, exits, tradeCheckins, transfers,
+    workouts, exercises, finance, journal, emotionJournal, trades, exits, tradeCheckins, transfers,
   ] = await Promise.all([
     range("sleep_logs"),
     env.DB.prepare(
@@ -168,6 +174,7 @@ async function museWeekly(request: Request, env: Env, tz: string) {
     ).bind(fromDate, toDate, ROW_CAP + 1).all<Record<string, unknown>>(),
     range("finance_logs"),
     range("trading_journal_entries"),
+    range("emotion_journal_entries"),
     range("trades", "entry_local_date"),
     range("trade_exits", "exit_local_date", false),
     range("trade_checkins", "local_date", false),
@@ -187,6 +194,7 @@ async function museWeekly(request: Request, env: Env, tz: string) {
     exercises: exercises.results,
     finance: finance.results,
     journal: journal.results,
+    emotion_journal: emotionJournal.results,
     trades: trades.results,
     trade_exits: exits.results,
     trade_checkins: tradeCheckins.results,

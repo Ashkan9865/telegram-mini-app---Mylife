@@ -106,7 +106,9 @@ export async function collectDueReminders(
     for (const time of med.times) {
       const coveredByUnscheduled = unscheduledTaken > 0;
       if (coveredByUnscheduled) unscheduledTaken--;
-      if (!isDue(time, nowMin)) continue;
+      const dueAt = clockToMinutes(time) - (med.reminder_minutes_before || 0);
+      const diff = nowMin - dueAt;
+      if (!(diff >= 0 && diff < 15)) continue;
       const already =
         coveredByUnscheduled ||
         takenToday.results.some(
@@ -139,6 +141,43 @@ export async function collectDueReminders(
       key: `sleep:${today}`,
       text: "🌙 وقت خوابه؛ ثبت قبل از خواب رو فراموش نکن.",
     });
+  }
+
+  // Phase 16: check-in reminders (pre/post sleep, pre/post each meal),
+  // each slot its own time + on/off; skipped when already logged today.
+  const checkins = settings.reminders.checkins;
+  const dueSlots = (Object.entries(checkins) as [string, { enabled: boolean; time: string }][])
+    .filter(([, v]) => v.enabled && isDue(v.time, nowMin));
+  if (dueSlots.length) {
+    const [sleepRows, mealRows] = await Promise.all([
+      env.DB.prepare(
+        `SELECT type FROM sleep_logs WHERE deleted_at IS NULL AND local_date = ?
+           AND type IN ('pre_sleep','post_sleep') AND COALESCE(sleep_kind,'night') = 'night'`
+      ).bind(today).all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
+      env.DB.prepare(
+        `SELECT type, meal_slot FROM meal_logs WHERE deleted_at IS NULL AND local_date = ?`
+      ).bind(today).all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
+    ]);
+    const logged = new Set<string>();
+    for (const r of sleepRows.results) logged.add(String(r.type));
+    for (const r of mealRows.results) {
+      const phase = r.type === "pre_meal" ? "pre" : r.type === "post_meal" ? "post" : null;
+      if (phase && r.meal_slot) logged.add(`${phase}_${r.meal_slot}`);
+    }
+    const LABELS: Record<string, string> = {
+      post_sleep: "🌅 چک‌این بعد خواب (بیداری) رو ثبت کن.",
+      pre_breakfast: "🍽 چک‌این قبل صبحانه رو ثبت کن.",
+      post_breakfast: "🍽 چک‌این بعد صبحانه رو ثبت کن.",
+      pre_lunch: "🍽 چک‌این قبل ناهار رو ثبت کن.",
+      post_lunch: "🍽 چک‌این بعد ناهار رو ثبت کن.",
+      pre_dinner: "🍽 چک‌این قبل شام رو ثبت کن.",
+      post_dinner: "🍽 چک‌این بعد شام رو ثبت کن.",
+      pre_sleep: "🌙 چک‌این قبل خواب رو ثبت کن.",
+    };
+    for (const [slot] of dueSlots) {
+      if (logged.has(slot)) continue;
+      out.push({ key: `checkin:${slot}:${today}`, text: LABELS[slot] ?? `چک‌این ${slot}` });
+    }
   }
 
   const weekly = settings.reminders.weekly_report;

@@ -5,7 +5,7 @@ import { BottomSheet, ErrorCard, Skeleton, SubmitButton } from "./ui";
 import { getAppTimezone, setAppTimezone } from "../lib/format";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 
-export type ListGroup = { title: string; source: "app" | "trade"; kind: string; hint?: string };
+export type ListGroup = { title: string; source: "app" | "trade"; kind: string; hint?: string; id?: string; metaMarket?: string };
 export type DefaultField = { key: string; label: string; step?: string; type?: "number" | "text" | "timezone" };
 export const TIMEZONE_OPTIONS = ["Asia/Tehran", "Asia/Dubai", "Asia/Istanbul", "Asia/Kabul", "Europe/London", "Europe/Berlin", "America/New_York", "America/Los_Angeles", "UTC"];
 
@@ -38,7 +38,7 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
   const [loaded, setLoaded] = useState(false);
   const [app, setApp] = useState<Record<string, any[]>>({});
   const [trade, setTrade] = useState<Record<string, any[]>>({});
-  const [openGroup, setOpenGroup] = useState(groups[0]?.kind ?? "");
+  const [openGroup, setOpenGroup] = useState(groups[0]?.id ?? groups[0]?.kind ?? "");
   const [draft, setDraft] = useState("");
   const [editId, setEditId] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
@@ -99,13 +99,15 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
     </div>
   );
   async function add(g: ListGroup) { if (!draft.trim()) return;
-    const meta = isPill(g) ? buildPillMeta(draftTarget, draftDose) : undefined;
+    const meta = isPill(g) ? buildPillMeta(draftTarget, draftDose)
+      : g.metaMarket ? { market_type: g.metaMarket } : undefined;
     if (meta === null) { onToast("هدف روزانه و تعداد هر نوبت باید بیشتر از صفر باشند", true); return; }
     try { await api.post(g.source === "app" ? "/api/lists" : "/api/trading/variables",
         { kind: g.kind, value: draft.trim(), label: draft.trim(), ...(meta ? { meta } : {}) });
       setDraft(""); setDraftTarget(""); setDraftDose(""); onToast("به لیست اضافه شد"); refresh(); } catch (e) { onToast(e instanceof Error ? e.message : "خطا", true); } }
   async function saveEdit(g: ListGroup, id: number) { if (!editText.trim()) return;
-    const meta = isPill(g) ? buildPillMeta(editTarget, editDose) : undefined;
+    const meta = isPill(g) ? buildPillMeta(editTarget, editDose)
+      : g.metaMarket ? { market_type: g.metaMarket } : undefined;
     if (meta === null) { onToast("هدف روزانه و تعداد هر نوبت باید بیشتر از صفر باشند", true); return; }
     try { await api.patch(g.source === "app" ? `/api/lists/${id}` : `/api/trading/variables/${id}`,
         // value and label are edited separately; neither overwrites the other.
@@ -265,10 +267,16 @@ export function SectionSettings({ title, groups, defaults = [], tradingAccount =
           </div>;
         })}
       </div>}
-      {groups.map(g => { const items = (g.source === "app" ? app[g.kind] : trade[g.kind]) ?? []; const isOpen = openGroup === g.kind;
-        return <div key={g.kind} className="glass overflow-hidden">
+      {groups.map(g => { const allItems = (g.source === "app" ? app[g.kind] : trade[g.kind]) ?? [];
+        const items = g.metaMarket ? allItems.filter((it: any) => {
+          const m = itemMeta(it) as any;
+          const mt = typeof m?.market_type === "string" ? m.market_type : null;
+          return g.metaMarket === "other" ? (!mt || mt === "other") : mt === g.metaMarket;
+        }) : allItems;
+        const gid = g.id ?? g.kind; const isOpen = openGroup === gid;
+        return <div key={gid} className="glass overflow-hidden">
           <button type="button" className="w-full min-h-14 px-4 flex items-center justify-between text-sm font-bold"
-            onClick={() => { setOpenGroup(isOpen ? "" : g.kind); setDraft(""); setDraftTarget(""); setDraftDose(""); setEditId(null); }}>
+            onClick={() => { setOpenGroup(isOpen ? "" : gid); setDraft(""); setDraftTarget(""); setDraftDose(""); setEditId(null); }}>
             <span>{g.title}</span>
             <span className="flex items-center gap-1.5 text-zinc-400 text-xs font-medium">{items.length} مورد
               <ChevronDown className={`w-4 h-4 transition-transform ${isOpen ? "rotate-180" : ""}`} /></span>

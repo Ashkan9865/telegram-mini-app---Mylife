@@ -49,6 +49,13 @@ const listMetaSchema = z
     times: z.array(clockSchema).max(12).nullable().optional(),
     weekdays: z.array(z.number().int().min(0).max(6)).max(7).nullable().optional(),
     reminder_enabled: z.boolean().nullable().optional(),
+    reminder_minutes_before: z.number().int().min(0).max(1440).nullable().optional(),
+    // Legacy frontend aliases (phase 13 panel): accepted and normalized to
+    // the canonical keys above in mergeListMeta, never stored as-is.
+    schedule_times: z.array(clockSchema).max(12).nullable().optional(),
+    reminder: z.boolean().nullable().optional(),
+    inventory: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+    inventory_low: z.number().finite().min(0).max(100_000).nullable().optional(),
     inventory_count: z.number().finite().min(0).max(1_000_000).nullable().optional(),
     low_stock_threshold: z.number().finite().min(0).max(100_000).nullable().optional(),
     unit: z.string().trim().max(30).nullable().optional(),
@@ -65,8 +72,20 @@ function mergeListMeta(
   const merged: Record<string, unknown> = {
     ...parseJsonSafe<Record<string, unknown>>(storedRaw, {}),
   };
+  // Normalize legacy aliases already stored by the phase 13 panel.
+  const ALIASES: Record<string, string> = {
+    schedule_times: "times", reminder: "reminder_enabled",
+    inventory: "inventory_count", inventory_low: "low_stock_threshold",
+  };
+  for (const [alias, canonical] of Object.entries(ALIASES)) {
+    if (alias in merged) {
+      if (!(canonical in merged)) merged[canonical] = merged[alias];
+      delete merged[alias];
+    }
+  }
   if (patch) {
-    for (const [key, value] of Object.entries(patch)) {
+    for (const [rawKey, value] of Object.entries(patch)) {
+      const key = ALIASES[rawKey] ?? rawKey;
       if (value === null) delete merged[key];
       else if (value !== undefined) merged[key] = value;
     }
