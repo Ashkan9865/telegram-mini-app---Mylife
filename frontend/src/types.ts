@@ -98,7 +98,7 @@ export interface MealLog {
   fats_g: number | null;
   attention_level?: number|null; distraction_level?: number|null; satisfaction_level?: number|null; intention?: string; eating_speed?: number|null;
   symptoms?: string[]; foods?: string[]; portion_size?: string;
-  hunger_score?: number | null; pre_emotions?: string[]; eating_reason?: string;
+  hunger_score?: number | null; pre_emotions?: string[]; eating_reason?: string; eating_reasons?: string[];
   mindfulness_score?: number | null; eating_pace?: string; distraction_score?: number | null;
   distraction_sources?: string[]; body_awareness_score?: number | null; satiety_state?: string;
   enjoyment_score?: number | null; post_mood?: string; noticed_satiety?: string;
@@ -261,3 +261,42 @@ export interface TodaySummary {
 }
 
 export interface AppListItem{id:number;kind:string;value:string;label:string;sort_order:number}
+
+/** Emotion journal (V1.1.9). Intensity null = not recorded, never zero.
+ *  `group` is a neutral internal ordering key and is never displayed. */
+export interface EmotionItem {
+  name: string;
+  group: "g1" | "g2" | "g3" | "g4" | "g5" | "custom";
+  order: number | null;
+  intensity: number | null;
+}
+
+export interface EmotionThoughts {
+  thought: string;
+  before: string;
+  fact_or_assumption: "" | "fact" | "assumption";
+  unmet_expectation: string;
+  alternative: string;
+  reflection: {
+    biggest_effect: string;
+    helped: string;
+    next_time: string;
+    carry_tomorrow: string;
+  };
+}
+
+export interface EmotionEntry {
+  id: number;
+  local_date: string;
+  timestamp: string;
+  mood_score: number | null;
+  emotion_tags: string[];
+  emotions: EmotionItem[];
+  triggers: string[];
+  behaviors: string[];
+  needs: string[];
+  thoughts: EmotionThoughts;
+  context: string;
+  entry_kind: "quick" | "detailed" | "reflection";
+  body: string;
+}

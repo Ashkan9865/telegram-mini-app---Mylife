@@ -45,6 +45,21 @@ export async function listFinance(request: Request, env: Env, tz: string) {
   if (range === "today") fromDate = today;
   else if (range === "week") fromDate = addDaysToLocalDate(today, -6);
   else if (range === "month") fromDate = addDaysToLocalDate(today, -29);
+  // Explicit local-date window (monthly report): from/to override range.
+  const dateParam = (name: string): string | null => {
+    const raw = url.searchParams.get(name);
+    if (raw === null || raw === "") return null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(`${raw}T12:00:00Z`))) {
+      throw new AppError(`${name} نامعتبر است`, 400, "VALIDATION_ERROR");
+    }
+    return raw;
+  };
+  const fromParam = dateParam("from");
+  const toParam = dateParam("to");
+  if (fromParam) fromDate = fromParam;
+  if (fromDate && toParam && fromDate > toParam) {
+    throw new AppError("بازه تاریخ نامعتبر است", 400, "VALIDATION_ERROR");
+  }
 
   const accountParam = url.searchParams.get("account_id");
   const where: string[] = ["deleted_at IS NULL", "is_template = 0"];
@@ -53,6 +68,10 @@ export async function listFinance(request: Request, env: Env, tz: string) {
   if (fromDate) {
     where.push("local_date >= ?");
     binds.push(fromDate);
+  }
+  if (toParam) {
+    where.push("local_date <= ?");
+    binds.push(toParam);
   }
   if (currency && ["IRT", "USD", "USDT"].includes(currency)) {
     where.push("currency = ?");
@@ -121,6 +140,7 @@ export async function listFinance(request: Request, env: Env, tz: string) {
     ok: true,
     range,
     from_date: fromDate,
+    to_date: toParam,
     items: pageRows.map(mapFinanceRow),
     ...meta,
     totals,

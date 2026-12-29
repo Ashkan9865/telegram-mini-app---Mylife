@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS meal_logs (
   attention_level INTEGER, distraction_level INTEGER, satisfaction_level INTEGER, intention TEXT NOT NULL DEFAULT '', eating_speed INTEGER,
   symptoms_json TEXT NOT NULL DEFAULT '[]',
   foods_json TEXT NOT NULL DEFAULT '[]', portion_size TEXT NOT NULL DEFAULT '',
-  hunger_score INTEGER, pre_emotions_json TEXT NOT NULL DEFAULT '[]', eating_reason TEXT NOT NULL DEFAULT '',
+  hunger_score INTEGER, pre_emotions_json TEXT NOT NULL DEFAULT '[]', eating_reason TEXT NOT NULL DEFAULT '', eating_reasons_json TEXT NOT NULL DEFAULT '[]',
   mindfulness_score INTEGER, eating_pace TEXT NOT NULL DEFAULT '', distraction_score INTEGER,
   distraction_sources_json TEXT NOT NULL DEFAULT '[]', body_awareness_score INTEGER,
   satiety_state TEXT NOT NULL DEFAULT '', enjoyment_score INTEGER, post_mood TEXT NOT NULL DEFAULT '',
@@ -770,7 +770,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
   ('0009_symbol_markets', datetime('now'));
 
--- Phase 15 parity with migration 0010: emotional journal (separate from trading).
+-- Phase 15 parity with migration 0010 + V1.1.9 parity with migration 0013:
+-- emotional journal (separate from trading). Legacy mood_score 1-5 and
+-- emotion_tags_json stay; structured emotions/triggers/behaviors/needs/
+-- thoughts/context/entry_kind sit beside them (missing intensity = NULL
+-- inside emotions_json, never zero).
 CREATE TABLE IF NOT EXISTS emotion_journal_entries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   local_date TEXT NOT NULL,
@@ -780,11 +784,23 @@ CREATE TABLE IF NOT EXISTS emotion_journal_entries (
   body TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  deleted_at TEXT
+  deleted_at TEXT,
+  emotions_json TEXT NOT NULL DEFAULT '[]',
+  triggers_json TEXT NOT NULL DEFAULT '[]',
+  behaviors_json TEXT NOT NULL DEFAULT '[]',
+  needs_json TEXT NOT NULL DEFAULT '[]',
+  thoughts_json TEXT NOT NULL DEFAULT '{}',
+  context TEXT NOT NULL DEFAULT '',
+  entry_kind TEXT NOT NULL DEFAULT 'quick'
+    CHECK(entry_kind IN ('quick', 'detailed', 'reflection'))
 );
 CREATE INDEX IF NOT EXISTS idx_emotion_journal_date
   ON emotion_journal_entries(local_date, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_emotion_journal_kind
+  ON emotion_journal_entries(entry_kind, local_date, deleted_at);
 
 -- V1.1.8 parity with migration 0012 (columns are inline in sleep_logs above).
 INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
   ('0012_v1_1_8_sleep_journal', datetime('now'));
+INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
+  ('0013_v1_1_9_emotion_journal', datetime('now'));

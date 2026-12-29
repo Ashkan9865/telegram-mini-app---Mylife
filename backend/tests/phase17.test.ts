@@ -197,3 +197,75 @@ test("food insights: four indices, missing not zero, insufficient data honest", 
   assert.ok(ins.json.overall_formula.includes("میانگین"));
   assert.equal(ins.json.correlations.sleep_duration_hunger.enough, false);
 });
+
+test("finance monthly report window: from/to returns only that local-date range", async () => {
+  const env = makeEnv();
+  const ins = env.DB.sqlite.prepare(
+    "INSERT INTO finance_logs (timestamp,local_date,kind,currency,category,amount_minor,note,created_at,updated_at) VALUES (?,?, 'expense','IRT',?,?, '',?,?)"
+  );
+  ins.run("2026-12-21T10:00:00.000Z", "2026-12-21", "کافه", 1000, "2026-12-21", "2026-12-21");
+  ins.run("2026-12-28T10:00:00.000Z", "2026-12-28", "کافه", 2000, "2026-12-28", "2026-12-28");
+  ins.run("2027-01-25T10:00:00.000Z", "2027-01-25", "کافه", 4000, "2027-01-25", "2027-01-25");
+  // Dey 1405 = 2026-12-22 .. 2027-01-20 (frontend converts; backend window is Gregorian local_date)
+  const res = await api(env, "GET", "/api/finance?range=all&currency=IRT&from=2026-12-22&to=2027-01-20");
+  assert.equal(res.status, 200);
+  assert.equal(res.json.from_date, "2026-12-22");
+  assert.equal(res.json.to_date, "2027-01-20");
+  assert.equal(res.json.items.length, 1);
+  assert.equal(res.json.items[0].amount, 2000);
+  const bad = await api(env, "GET", "/api/finance?range=all&from=2027-01-20&to=2026-12-22");
+  assert.equal(bad.status, 400);
+});
+
+test("V1.2.1 eating reasons: multi-value, custom, legacy read, no mixed", async () => {
+  const env = makeEnv();
+  const multi = await api(env, "POST", "/api/meals", {
+    type: "pre_meal", meal_slot: "lunch",
+    eating_reasons: ["گرسنگی جسمی", "استرس یا احساسات", "دلیل شخصی من"],
+  });
+  assert.equal(multi.status, 201, JSON.stringify(multi.json));
+  const legacy = await api(env, "POST", "/api/meals", {
+    type: "pre_meal", meal_slot: "dinner", eating_reason: "habit",
+  });
+  assert.equal(legacy.status, 201, JSON.stringify(legacy.json));
+  const mixed = await api(env, "POST", "/api/meals", {
+    type: "pre_meal", meal_slot: "snack", eating_reason: "mixed",
+  });
+  assert.equal(mixed.status, 201, JSON.stringify(mixed.json));
+  const list = await api(env, "GET", "/api/meals?limit=10");
+  const byId = (id: number) => list.json.items.find((x: any) => x.id === id);
+  assert.deepEqual(byId(multi.json.id).eating_reasons, ["گرسنگی جسمی", "استرس یا احساسات", "دلیل شخصی من"]);
+  assert.deepEqual(byId(legacy.json.id).eating_reasons, ["عادت و زمان غذا"]);
+  assert.deepEqual(byId(mixed.json.id).eating_reasons, []);
+  const edited = await api(env, "PATCH", `/api/meals/${multi.json.id}`, {
+    eating_reasons: ["میل به طعم خاص", "گرسنگی جسمی"],
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.json));
+  const ins = await api(env, "GET", "/api/meals/insights?days=30");
+  const counts = Object.fromEntries(ins.json.eating_reasons.map((x: any) => [x.reason, x.count]));
+  assert.equal(counts["گرسنگی جسمی"], 1);
+  assert.equal(counts["میل به طعم خاص"], 1);
+  assert.equal(counts["عادت و زمان غذا"], 1);
+});
+
+test("V1.2.1 nap edit: start/end/duration stay in sync", async () => {
+  const env = makeEnv();
+  const nap = await api(env, "POST", "/api/sleep/nap", {
+    started_at: "2026-12-29T04:00:00.000Z", ended_at: "2026-12-29T04:30:00.000Z",
+  });
+  assert.equal(nap.status, 201, JSON.stringify(nap.json));
+  const edited = await api(env, "PATCH", `/api/sleep/${nap.json.id}`, {
+    started_at: "2026-12-29T05:00:00.000Z", ended_at: "2026-12-29T05:45:00.000Z", duration_minutes: 45,
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.json));
+  assert.equal(edited.json.duration_minutes, 45);
+  assert.equal(edited.json.started_at, "2026-12-29T05:00:00.000Z");
+  const byDuration = await api(env, "PATCH", `/api/sleep/${nap.json.id}`, { duration_minutes: 20 });
+  assert.equal(byDuration.status, 200, JSON.stringify(byDuration.json));
+  assert.equal(byDuration.json.duration_minutes, 20);
+  assert.equal(byDuration.json.started_at, "2026-12-29T05:25:00.000Z");
+  const mismatch = await api(env, "PATCH", `/api/sleep/${nap.json.id}`, {
+    started_at: "2026-12-29T06:00:00.000Z", ended_at: "2026-12-29T06:30:00.000Z", duration_minutes: 45,
+  });
+  assert.equal(mismatch.status, 400);
+});

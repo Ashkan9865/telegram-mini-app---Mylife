@@ -431,9 +431,38 @@ export async function updateSleep(
     throw new AppError("رویا و بیداری فقط در ثبت بعد از خواب قابل ثبت است", 400, "VALIDATION_ERROR");
   }
 
-  const ts = body.timestamp ?? String(existing.timestamp);
-  const localDate = toLocalDate(ts, tz);
+  let ts = body.timestamp ?? String(existing.timestamp);
+  let localDate = toLocalDate(ts, tz);
   const now = nowIso();
+
+  // V1.2.1: a nap is fully editable — start, end and duration stay in sync.
+  const isNap = (body.sleep_kind ?? existing.sleep_kind) === "nap";
+  let napStartedAt: string | null = (existing.started_at as string | null) ?? null;
+  let napEndedAt: string | null = (existing.ended_at as string | null) ?? null;
+  if (isNap && (body.started_at !== undefined || body.ended_at !== undefined || body.duration_minutes !== undefined)) {
+    napStartedAt = body.started_at !== undefined ? body.started_at : napStartedAt;
+    napEndedAt = body.ended_at !== undefined ? body.ended_at : napEndedAt;
+    if (body.duration_minutes !== undefined && body.duration_minutes !== null) {
+      if (napEndedAt && body.started_at === undefined) {
+        napStartedAt = new Date(Date.parse(napEndedAt) - body.duration_minutes * 60_000).toISOString();
+      } else if (napStartedAt && body.ended_at === undefined) {
+        napEndedAt = new Date(Date.parse(napStartedAt) + body.duration_minutes * 60_000).toISOString();
+      }
+    }
+    if (!napStartedAt || !napEndedAt) {
+      throw new AppError("برای ویرایش چرت ساعت شروع و پایان هر دو لازم است", 400, "VALIDATION_ERROR");
+    }
+    const diff = diffMinutes(napStartedAt, napEndedAt);
+    if (diff === null || diff < 1 || diff > 720) {
+      throw new AppError("ساعت پایان چرت باید بعد از شروع و حداکثر ۱۲ ساعت بعد باشد", 400, "VALIDATION_ERROR");
+    }
+    if (body.duration_minutes !== undefined && body.duration_minutes !== null && Math.abs(body.duration_minutes - diff) > 1) {
+      throw new AppError("مدت چرت با ساعت شروع و پایان نمی‌خواند", 400, "VALIDATION_ERROR");
+    }
+    body.duration_minutes = diff;
+    ts = napEndedAt;
+    localDate = toLocalDate(ts, tz);
+  }
 
   // Child collections: explicit array replaces; legacy scalar replaces with
   // a single row; absent leaves children untouched.
@@ -576,7 +605,7 @@ export async function updateSleep(
        SET timestamp = ?, local_date = ?, energy_level = ?, stress_level = ?, quality_score = ?,
            duration_minutes = ?, wake_count = ?, caffeine_before = ?, screen_before = ?,
            mood_tags_json = ?, dream_text = ?, dream_mood = ?, awakenings_note = ?, note = ?,
-           sleep_kind = ?, latency_minutes = ?, time_in_bed_minutes = ?, ${journalSet}, updated_at = ?
+           sleep_kind = ?, started_at = ?, ended_at = ?, latency_minutes = ?, time_in_bed_minutes = ?, ${journalSet}, updated_at = ?
        WHERE id = ?`
     ).bind(
       ts,
@@ -598,6 +627,8 @@ export async function updateSleep(
       awakeningsNote,
       body.note ?? existing.note,
       body.sleep_kind ?? existing.sleep_kind ?? "night",
+      isNap ? napStartedAt : (existing.started_at ?? null),
+      isNap ? napEndedAt : (existing.ended_at ?? null),
       latency,
       tib,
       ...JOURNAL_KEYS.map((k) => journalBind(k, journal[k])),
@@ -617,7 +648,7 @@ export async function updateSleep(
   );
 
   await env.DB.batch(stmts);
-  return { ok: true, id, local_date: localDate, duration_minutes: isPost ? durationMinutes : null };
+  return { ok: true, id, local_date: localDate, duration_minutes: isPost ? durationMinutes : null, started_at: napStartedAt, ended_at: napEndedAt };
 }
 
 export async function deleteSleep(env: Env, idRaw: string | undefined) {

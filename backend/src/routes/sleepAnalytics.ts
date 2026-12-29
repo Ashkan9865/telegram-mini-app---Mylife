@@ -446,7 +446,7 @@ export async function getSleepAnalytics(request: Request, env: Env, tz: string) 
     .slice(0, 5);
   for (const p of strong) {
     insights.push({
-      text_fa: `در داده‌های ثبت‌شده، «${p.label_fa}» همراهی ${p.r! > 0 ? "مثبت" : "منفی"} نشان می‌دهد (r=${p.r}، ${p.n} شب). این همراهی است، نه علت و معلول.`,
+      text_fa: `در داده‌های ثبت‌شده، «${p.label_fa}» همراهی نشان می‌دهد: ${p.r! > 0 ? "با بیشتر شدن یکی، دیگری هم بیشتر دیده شده است" : "با بیشتر شدن یکی، دیگری کمتر دیده شده است"} (r=${p.r}، ${p.n} شب). این همراهی است، نه علت و معلول.`,
       n: p.n,
       range: p.range,
     });

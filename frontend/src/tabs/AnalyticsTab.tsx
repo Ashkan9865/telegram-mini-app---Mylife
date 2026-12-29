@@ -7,6 +7,7 @@ import { dayLabel, dayLabelGregorian, lastNDates, sum, tryGet } from "../lib/pha
 import { haptic } from "../lib/telegram";
 import { SectionTitle, SubmitButton } from "../components/ui";
 import { SleepAnalyticsPanel } from "../components/sleepJournal";
+import { EmotionInsightsPanel } from "../components/emotionInsights";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -359,6 +360,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         </div>
       </div>
       <SleepAnalyticsPanel onToast={onToast} />
+      <EmotionInsightsPanel onToast={onToast} full />
       {/* Gemini AI Pattern-Mining Panel */}
       <div className="card p-4 space-y-3 border-indigo-500/30">
         <SectionTitle

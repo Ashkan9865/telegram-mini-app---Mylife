@@ -76,6 +76,17 @@ import {
   listEmotionJournal,
   updateEmotionJournal,
 } from "./routes/emotion.ts";
+import { getEmotionInsights } from "./routes/emotionInsights.ts";
+import { routeFinanceJournal } from "./routes/financeJournal.ts";
+import {
+  createTradeScreenshot, createTradingSetup, createTradingStrategy,
+  deleteTradeScreenshot, deleteTradingSetup, deleteTradingStrategy,
+  exportTradingJournalCsv, getTradingJournalOverview, getTradingRiskLimits,
+  importTradingCsv, listTradeScreenshots, listTradingSetups,
+  listTradingSetupVersions, listTradingStrategies, listTradingStrategyVersions,
+  previewTradingImport, putTradingRiskLimits, updateTradeJournal,
+  updateTradingSetup, updateTradingStrategy,
+} from "./routes/tradingJournal.ts";
 import { restoreResource } from "./routes/restore.ts";
 import { createSleep, deleteSleep, listSleep, updateSleep } from "./routes/sleep.ts";
 import { getSleepAnalytics } from "./routes/sleepAnalytics.ts";
@@ -155,7 +166,7 @@ export default {
 
     // Public health check (no sensitive data)
     if (pathname === "/health" && method === "GET") {
-      return jsonResponse({ ok: true, service: "life-tracker-api", version: "1.1.8", previous_version: "1.1.7" }, cors);
+      return jsonResponse({ ok: true, service: "life-tracker-api", version: "1.2.0", previous_version: "1.1.9" }, cors);
     }
 
     // Telegram Bot Webhook (protected by X-Telegram-Bot-Api-Secret-Token + user allowlist)
@@ -305,6 +316,13 @@ export default {
         if (pathname === "/api/emotion-journal" && method === "GET") {
           return jsonResponse(await listEmotionJournal(request, env), cors);
         }
+        if (
+          (pathname === "/api/emotion-journal/insights" ||
+            pathname === "/api/emotion-journal/analytics") &&
+          method === "GET"
+        ) {
+          return jsonResponse(await getEmotionInsights(request, env, tz), cors);
+        }
         if (pathname === "/api/emotion-journal" && method === "POST") {
           return jsonResponse(
             await idempotent(request, env, "POST /api/emotion-journal", () =>
@@ -319,6 +337,54 @@ export default {
           if (method === "PATCH") return jsonResponse(await updateEmotionJournal(request, env, emotionId, tz), cors);
           if (method === "DELETE") return jsonResponse(await deleteEmotionJournal(env, emotionId), cors);
         }
+
+        // --- V1.2.0 Trading + Finance journals ---
+        if (pathname.startsWith("/api/finance-journal")) {
+          const fin = await routeFinanceJournal(request, env, tz);
+          if (fin) return "csv" in fin ? csvResponse(fin.csv, fin.filename, cors) : jsonResponse(fin.body, cors, fin.status);
+        }
+        if (pathname === "/api/trading-journal/overview" && method === "GET")
+          return jsonResponse(await getTradingJournalOverview(request, env, tz), cors);
+        if (pathname === "/api/trading-journal/strategies" && method === "GET")
+          return jsonResponse(await listTradingStrategies(env), cors);
+        if (pathname === "/api/trading-journal/strategies" && method === "POST")
+          return jsonResponse(await idempotent(request, env, "POST /api/trading-journal/strategies", () => createTradingStrategy(request, env)), cors, 201);
+        if (pathname === "/api/trading-journal/setups" && method === "GET")
+          return jsonResponse(await listTradingSetups(env), cors);
+        if (pathname === "/api/trading-journal/setups" && method === "POST")
+          return jsonResponse(await idempotent(request, env, "POST /api/trading-journal/setups", () => createTradingSetup(request, env)), cors, 201);
+        const stratVer = matchId(pathname, /^\/api\/trading-journal\/strategies\/([^/]+)\/versions$/);
+        if (stratVer && method === "GET") return jsonResponse(await listTradingStrategyVersions(env, stratVer), cors);
+        const setupVer = matchId(pathname, /^\/api\/trading-journal\/setups\/([^/]+)\/versions$/);
+        if (setupVer && method === "GET") return jsonResponse(await listTradingSetupVersions(env, setupVer), cors);
+        const stratId = matchId(pathname, /^\/api\/trading-journal\/strategies\/([^/]+)$/);
+        if (stratId) {
+          if (method === "PATCH") return jsonResponse(await updateTradingStrategy(request, env, stratId), cors);
+          if (method === "DELETE") return jsonResponse(await deleteTradingStrategy(env, stratId), cors);
+        }
+        const setupId = matchId(pathname, /^\/api\/trading-journal\/setups\/([^/]+)$/);
+        if (setupId) {
+          if (method === "PATCH") return jsonResponse(await updateTradingSetup(request, env, setupId), cors);
+          if (method === "DELETE") return jsonResponse(await deleteTradingSetup(env, setupId), cors);
+        }
+        const tjTrade = matchId(pathname, /^\/api\/trading-journal\/trades\/([^/]+)\/journal$/);
+        if (tjTrade && method === "PATCH") return jsonResponse(await updateTradeJournal(request, env, tjTrade), cors);
+        const tjShots = matchId(pathname, /^\/api\/trading-journal\/trades\/([^/]+)\/screenshots$/);
+        if (tjShots && method === "GET") return jsonResponse(await listTradeScreenshots(env, tjShots), cors);
+        if (tjShots && method === "POST")
+          return jsonResponse(await idempotent(request, env, `POST /api/trading-journal/trades/${tjShots}/screenshots`, () => createTradeScreenshot(request, env, tjShots)), cors, 201);
+        const tjShot = matchId(pathname, /^\/api\/trading-journal\/screenshots\/([^/]+)$/);
+        if (tjShot && method === "DELETE") return jsonResponse(await deleteTradeScreenshot(env, tjShot), cors);
+        if (pathname === "/api/trading-journal/risk-limits" && method === "GET")
+          return jsonResponse(await getTradingRiskLimits(request, env), cors);
+        if (pathname === "/api/trading-journal/risk-limits" && method === "PUT")
+          return jsonResponse(await putTradingRiskLimits(request, env), cors);
+        if (pathname === "/api/trading-journal/import/preview" && method === "POST")
+          return jsonResponse(await previewTradingImport(request, env), cors);
+        if (pathname === "/api/trading-journal/import" && method === "POST")
+          return jsonResponse(await idempotent(request, env, "POST /api/trading-journal/import", () => importTradingCsv(request, env, tz)), cors, 201);
+        if (pathname === "/api/trading-journal/export" && method === "GET")
+          return jsonResponse(await exportTradingJournalCsv(request, env), cors);
 
         // --- Tasks ---
         if (pathname === "/api/tasks" && method === "GET") {

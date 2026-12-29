@@ -439,6 +439,8 @@ export const updateSleepSchema = z
     duration_minutes: z.number().int().min(0).max(1440).optional().nullable(),
     wake_count: z.number().int().min(0).max(50).optional().nullable(),
     sleep_kind: z.enum(["night", "nap"]).optional(),
+    started_at: isoDateTimeSchema.optional().nullable(),
+    ended_at: isoDateTimeSchema.optional().nullable(),
     latency_minutes: z.number().int().min(0).max(600).optional().nullable(),
     time_in_bed_minutes: z.number().int().min(0).max(1440).optional().nullable(),
     caffeine_before: z.boolean().optional(),
@@ -458,6 +460,26 @@ export const updateSleepSchema = z
   );
 
 export type UpdateSleepBody = z.infer<typeof updateSleepSchema>;
+
+// Eating reasons are multi-value (V1.2.1). Legacy single codes are read
+// compatibly; the old "mixed" value is dropped because its components are
+// unknown and the option no longer exists.
+export const EATING_REASON_LABELS: Record<string,string> = {
+  physical: "گرسنگی جسمی", habit: "عادت و زمان غذا",
+  emotion: "استرس یا احساسات", stress_emotion: "استرس یا احساسات",
+  craving: "میل به طعم خاص",
+};
+export function normalizeEatingReasons(input: unknown, legacy?: unknown): string[] {
+  const raw: unknown[] = Array.isArray(input) && input.length ? input : input && !Array.isArray(input) ? [input] : legacy ? [legacy] : [];
+  const out: string[] = [];
+  for (const item of raw) {
+    let v = String(item ?? "").trim();
+    if (!v || v === "mixed" || v === "ترکیبی") continue;
+    v = EATING_REASON_LABELS[v] ?? v;
+    if (!out.includes(v)) out.push(v.slice(0,80));
+  }
+  return out.slice(0,15);
+}
 
 // --- Meals: pre/post questionnaires are separate (BE-03) ---
 // Irrelevant legacy fields are accepted but forced null/'' on storage:
@@ -486,7 +508,8 @@ const mealFields = {
   portion_size: z.string().trim().max(80).default(""),
   hunger_score: score10Schema.optional().nullable(),
   pre_emotions: z.array(z.string().trim().min(1).max(60)).max(15).default([]),
-  eating_reason: z.string().trim().max(80).default(""),
+  eating_reason: z.union([z.string().trim().max(80), z.array(z.string().trim().min(1).max(80)).max(15)]).default(""),
+  eating_reasons: z.array(z.string().trim().min(1).max(80)).max(15).default([]),
   mindfulness_score: score10Schema.optional().nullable(),
   eating_pace: z.enum(["", "very_fast", "medium", "slow", "very_slow"]).default(""),
   distraction_score: score10Schema.optional().nullable(),
@@ -548,7 +571,8 @@ export const updateMealSchema = z
     portion_size: z.string().trim().max(80).optional(),
     hunger_score: score10Schema.optional().nullable(),
     pre_emotions: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
-    eating_reason: z.string().trim().max(80).optional(),
+    eating_reason: z.union([z.string().trim().max(80), z.array(z.string().trim().min(1).max(80)).max(15)]).optional(),
+    eating_reasons: z.array(z.string().trim().min(1).max(80)).max(15).optional(),
     mindfulness_score: score10Schema.optional().nullable(),
     eating_pace: z.enum(["", "very_fast", "medium", "slow", "very_slow"]).optional(),
     distraction_score: score10Schema.optional().nullable(),
