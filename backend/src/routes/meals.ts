@@ -3,6 +3,7 @@ import { AppError, parseJsonSafe } from "../lib/errors.ts";
 import { diffMinutes, nowIso, toLocalDate } from "../lib/time.ts";
 import {
   createMealSchema,
+  normalizeEatingReasons,
   normalizeMealFields,
   parseBody,
   parsePositiveIntId,
@@ -31,6 +32,7 @@ export async function listMeals(request: Request, env: Env) {
       foods: parseJsonSafe<string[]>(r.foods_json as string, []),
       pre_emotions: parseJsonSafe<string[]>(r.pre_emotions_json as string, []),
       distraction_sources: parseJsonSafe<string[]>(r.distraction_sources_json as string, []),
+      eating_reasons: normalizeEatingReasons(parseJsonSafe<string[]>(r.eating_reasons_json as string, []), r.eating_reason),
     })),
     ...meta,
   };
@@ -87,9 +89,9 @@ export async function createMeal(request: Request, env: Env, tz: string) {
     `INSERT INTO meal_logs
       (pair_id, type, timestamp, local_date, meal_slot, meal_name, hunger_level, fullness_level,
        energy_level, quality_score, protein_g, carbs_g, fats_g, attention_level, distraction_level, satisfaction_level, intention, eating_speed, note, created_at, updated_at, symptoms_json,
-       foods_json, portion_size, hunger_score, pre_emotions_json, eating_reason, mindfulness_score, eating_pace,
+       foods_json, portion_size, hunger_score, pre_emotions_json, eating_reason, eating_reasons_json, mindfulness_score, eating_pace,
        distraction_score, distraction_sources_json, body_awareness_score, satiety_state, enjoyment_score, post_mood, noticed_satiety)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       pairId,
@@ -117,7 +119,8 @@ export async function createMeal(request: Request, env: Env, tz: string) {
       JSON.stringify(body.foods), body.portion_size,
       body.type === "pre_meal" ? (body.hunger_score ?? null) : null,
       JSON.stringify(body.type === "pre_meal" ? body.pre_emotions : []),
-      body.type === "pre_meal" ? body.eating_reason : "",
+      body.type === "pre_meal" ? (normalizeEatingReasons(body.eating_reasons, body.eating_reason)[0] ?? "") : "",
+      JSON.stringify(body.type === "pre_meal" ? normalizeEatingReasons(body.eating_reasons, body.eating_reason) : []),
       body.type === "post_meal" ? (body.mindfulness_score ?? null) : null,
       body.type === "post_meal" ? body.eating_pace : "",
       body.type === "post_meal" ? (body.distraction_score ?? null) : null,
@@ -163,7 +166,7 @@ export async function updateMeal(
          fullness_level = ?, energy_level = ?, quality_score = ?, protein_g = ?, carbs_g = ?,
          fats_g = ?, attention_level = ?, distraction_level = ?, satisfaction_level = ?,
          intention = ?, eating_speed = ?, note = ?, symptoms_json = ?, foods_json = ?, portion_size = ?,
-         hunger_score = ?, pre_emotions_json = ?, eating_reason = ?, mindfulness_score = ?, eating_pace = ?,
+         hunger_score = ?, pre_emotions_json = ?, eating_reason = ?, eating_reasons_json = ?, mindfulness_score = ?, eating_pace = ?,
          distraction_score = ?, distraction_sources_json = ?, body_awareness_score = ?, satiety_state = ?,
          enjoyment_score = ?, post_mood = ?, noticed_satiety = ?, updated_at = ?
      WHERE id = ?`
@@ -195,7 +198,10 @@ export async function updateMeal(
       body.portion_size ?? existing.portion_size,
       isPost ? null : pick(body.hunger_score, existing.hunger_score),
       isPost ? "[]" : body.pre_emotions !== undefined ? JSON.stringify(body.pre_emotions) : existing.pre_emotions_json,
-      isPost ? "" : (body.eating_reason ?? existing.eating_reason),
+      isPost ? "" : (normalizeEatingReasons(body.eating_reasons ?? body.eating_reason, body.eating_reasons === undefined && body.eating_reason === undefined ? existing.eating_reason : undefined)[0] ?? ""),
+      isPost ? "[]" : JSON.stringify(body.eating_reasons === undefined && body.eating_reason === undefined
+        ? normalizeEatingReasons(parseJsonSafe<string[]>(existing.eating_reasons_json as string, []), existing.eating_reason)
+        : normalizeEatingReasons(body.eating_reasons ?? body.eating_reason)),
       postOnly(body.mindfulness_score, existing.mindfulness_score),
       isPost ? (body.eating_pace ?? existing.eating_pace) : "",
       postOnly(body.distraction_score, existing.distraction_score),
@@ -247,7 +253,7 @@ export async function getMealInsights(request: Request, env: Env, tz: string) {
   const from = toLocalDate(new Date(Date.now() - (days - 1) * 86400000).toISOString(), tz);
   const [meals, sleeps, emotions] = await Promise.all([
     env.DB.prepare("SELECT * FROM meal_logs WHERE deleted_at IS NULL AND local_date >= ? ORDER BY timestamp ASC").bind(from).all<Record<string, unknown>>(),
-    env.DB.prepare("SELECT local_date, duration_minutes, quality_score, stress_level FROM sleep_logs WHERE deleted_at IS NULL AND type = 'post_sleep' AND local_date >= ?").bind(from).all<Record<string, unknown>>(),
+    env.DB.prepare("SELECT local_date, duration_minutes, quality_score, quality_overall_score, stress_level, stress_score FROM sleep_logs WHERE deleted_at IS NULL AND type = 'post_sleep' AND local_date >= ?").bind(from).all<Record<string, unknown>>(),
     env.DB.prepare("SELECT local_date, mood_score FROM emotion_journal_entries WHERE deleted_at IS NULL AND local_date >= ?").bind(from).all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
   ]);
   const rows = meals.results;
@@ -269,16 +275,33 @@ export async function getMealInsights(request: Request, env: Env, tz: string) {
     body_awareness: avgOf(rs.map((r) => r.body_awareness_score as number)),
     enjoyment: avgOf(rs.map((r) => r.enjoyment_score as number)),
   }));
+  // Temporal direction (V1.1.8 fix): a post_sleep row is dated by the
+  // wake-up morning D, so it precedes meals of day D itself — not D+1.
+  // (The old code looked up D-1, pairing meals with the night before last.)
   const sleepByDate = new Map(sleeps.results.map((r) => [String(r.local_date), r]));
-  const prevDate = (d: string) => new Date(new Date(`${d}T12:00:00Z`).getTime() - 86400000).toISOString().slice(0, 10);
+  const qualityOf = (r: Record<string, unknown> | undefined) =>
+    typeof r?.quality_overall_score === "number"
+      ? r.quality_overall_score
+      : typeof r?.quality_score === "number"
+        ? r.quality_score * 2
+        : null;
   const pair = (xs: [unknown, unknown][]) => xs.filter((p): p is [number, number] => typeof p[0] === "number" && typeof p[1] === "number");
   const correlations = {
-    sleep_duration_hunger: pearson(pair(pre.map((r) => [sleepByDate.get(prevDate(String(r.local_date)))?.duration_minutes, r.hunger_score]))),
-    sleep_quality_mindfulness: pearson(pair(post.map((r) => [sleepByDate.get(prevDate(String(r.local_date)))?.quality_score, r.mindfulness_score]))),
-    sleep_duration_distraction: pearson(pair(post.map((r) => [sleepByDate.get(prevDate(String(r.local_date)))?.duration_minutes, r.distraction_score]))),
+    sleep_duration_hunger: pearson(pair(pre.map((r) => [sleepByDate.get(String(r.local_date))?.duration_minutes, r.hunger_score]))),
+    sleep_quality_mindfulness: pearson(pair(post.map((r) => [qualityOf(sleepByDate.get(String(r.local_date))), r.mindfulness_score]))),
+    sleep_duration_distraction: pearson(pair(post.map((r) => [sleepByDate.get(String(r.local_date))?.duration_minutes, r.distraction_score]))),
     stress_pace: pearson(pair(post.map((r) => [sleepByDate.get(String(r.local_date))?.stress_level, paceScore(r.eating_pace)]))),
     emotion_mood_enjoyment: pearson(pair(post.map((r) => [emotions.results.find((e) => e.local_date === r.local_date)?.mood_score, r.enjoyment_score]))),
   };
+  const reasonCounts = new Map<string, number>();
+  for (const r of pre) {
+    for (const reason of normalizeEatingReasons(parseJsonSafe<string[]>(r.eating_reasons_json as string, []), r.eating_reason)) {
+      reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+    }
+  }
+  const eating_reasons = [...reasonCounts.entries()]
+    .map(([reason, count]) => ({ reason, count, pct_of_pre_meals: pre.length ? Math.round((count / pre.length) * 1000) / 10 : null }))
+    .sort((a, b) => b.count - a.count);
   const bySlot = ["breakfast", "lunch", "dinner", "snack"].map((slot) => {
     const rs = post.filter((r) => r.meal_slot === slot);
     return { slot, count: rs.length, mindfulness: avgOf(rs.map((r) => r.mindfulness_score as number)), distraction: avgOf(rs.map((r) => r.distraction_score as number)) };
@@ -289,7 +312,7 @@ export async function getMealInsights(request: Request, env: Env, tz: string) {
     overall_formula: "میانگین چهار شاخص ذهن‌آگاهی، سرعت، آگاهی بدن و لذت؛ فقط شاخص‌های ثبت‌شده",
     hunger: avgOf(pre.map((r) => r.hunger_score as number)),
     distraction: avgOf(post.map((r) => r.distraction_score as number)),
-    trend, by_slot: bySlot, correlations,
+    trend, by_slot: bySlot, correlations, eating_reasons,
     note: "همبستگی یعنی همراهی در داده‌ها، نه علت و معلول. داده ثبت‌نشده صفر حساب نشده است.",
     enough_data: post.length >= 5,
   };

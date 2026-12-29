@@ -15,3 +15,5 @@
 - [فاز ۱۴ — محاسبه ریسک، نماد به تفکیک بازار، تشخیص migration](CHANGES-phase14-risk-symbols.md)
 - [فاز ۱۵ — موج اصلاح باگ‌ها: ژورنال احساسی، ساعت چرت، دکمه +، کیبورد شیت خروج](CHANGES-phase15-bugs-emotion-nap.md)
 - [فاز ۱۶ — یادآوری چک‌این و قرص، اصلاح باگ قرص، خلوت‌کردن گزینه‌ها](CHANGES-phase16-reminders-pill-fix.md)
+- [فاز ۱۷ — باگ‌های تلگرام + تکمیل Food Journal (V1.1.7)](CHANGES-phase17-bugs-food-journal.md)
+- [V1.1.8 — ژورنال خواب](CHANGES-v1.1.8-sleep-journal.md) • [تحلیل شکاف خواب](SLEEP-JOURNAL-GAP-ANALYSIS-v1.1.8-fa.md) • [رودمپ ماژول‌ها](ROADMAP-v1.1.8-fa.md)

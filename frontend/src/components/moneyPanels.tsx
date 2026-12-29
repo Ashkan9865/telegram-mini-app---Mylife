@@ -422,32 +422,80 @@ export function FinanceInsights({ items, onToast, onChanged }: { items: FinanceL
   );
 }
 
-import { JALALI_MONTHS, jalaliParts } from "../lib/format";
+import { JALALI_MONTHS, formatDateShort, jalaliMonthDays, jalaliParts, jalaliToIso } from "../lib/format";
 
-/** Blu-style monthly report: Jalali month, total, daily/weekly bars, category share. */
-export function FinanceMonthlyReport({ items }: { items: FinanceLog[] }) {
+/**
+ * Blu-style monthly report (اشکان, 2026-12-29, from Blu Bank screenshots):
+ * expense/income tabs, Jalali month switcher, month total, daily/weekly
+ * bars, category share with drill-down, and #hashtags from notes.
+ * Fetches the whole target month itself (from/to window, cursor pages) —
+ * never just the 30 rows the transaction list happens to have loaded.
+ * Toman only; transfers between own accounts are excluded, matching totals.
+ */
+export function FinanceMonthlyReport({ items: _listItems }: { items: FinanceLog[] }) {
   const nowJ = jalaliParts();
   const [kind, setKind] = useState<"expense" | "income">("expense");
   const [offset, setOffset] = useState(0);
   const [mode, setMode] = useState<"daily" | "weekly">("daily");
+  const [rowsAll, setRowsAll] = useState<FinanceLog[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState("");
+  const [openCat, setOpenCat] = useState<string | null>(null);
   const target = (() => { let y = nowJ.y, m = nowJ.m + offset; while (m < 1) { m += 12; y--; } while (m > 12) { m -= 12; y++; } return { y, m }; })();
-  const rows = items.filter((i) => i.kind === kind && i.currency === "IRT" && (() => { const j = jalaliParts(i.local_date); return j.y === target.y && j.m === target.m; })());
+  const monthDays = jalaliMonthDays(target.y, target.m);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true); setLoadErr(""); setOpenCat(null);
+    (async () => {
+      const from = jalaliToIso(target.y, target.m, 1);
+      const to = jalaliToIso(target.y, target.m, monthDays);
+      const all: FinanceLog[] = [];
+      let beforeId: number | null = null;
+      for (let page = 0; page < 20; page++) {
+        const qs: string = `range=all&currency=IRT&limit=200&from=${from}&to=${to}${beforeId ? `&before_id=${beforeId}` : ""}`;
+        const r: { ok: true; items: FinanceLog[]; has_more?: boolean; next_before_id?: number | null } =
+          await api.get(`/api/finance?${qs}`);
+        all.push(...(r.items ?? []));
+        if (!r.has_more || !r.next_before_id) break;
+        beforeId = r.next_before_id;
+      }
+      if (!cancelled) { setRowsAll(all); setLoading(false); }
+    })().catch((e) => { if (!cancelled) { setLoadErr(e instanceof Error ? e.message : "خطا در بارگذاری گزارش ماه"); setLoading(false); } });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target.y, target.m]);
+
+  const rows = rowsAll.filter((i) => i.kind === kind && !i.is_transfer);
   const total = sum(rows.map((r) => r.amount));
   const byDay = new Map<number, number>();
   for (const r of rows) { const d = jalaliParts(r.local_date).d; byDay.set(d, (byDay.get(d) ?? 0) + r.amount); }
   const bars = mode === "daily"
-    ? [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([d, v]) => ({ label: String(d), value: v }))
-    : [1, 8, 15, 22, 29].map((start) => ({ label: `${start} تا ${Math.min(31, start + 6)}`, value: sum([...byDay.entries()].filter(([d]) => d >= start && d < start + 7).map(([, v]) => v)) }));
+    ? Array.from({ length: monthDays }, (_, i) => ({ label: String(i + 1), value: byDay.get(i + 1) ?? 0 }))
+    : [1, 8, 15, 22, 29].filter((s) => s <= monthDays).map((start) => ({
+        label: `${start} تا ${Math.min(monthDays, start + 6)}`,
+        value: sum([...byDay.entries()].filter(([d]) => d >= start && d < start + 7).map(([, v]) => v)),
+      }));
   const max = Math.max(1, ...bars.map((b) => b.value));
-  const byCat = new Map<string, number>();
-  for (const r of rows) byCat.set(r.category, (byCat.get(r.category) ?? 0) + r.amount);
-  const cats = [...byCat.entries()].sort((a, b) => b[1] - a[1]);
+  const byCat = new Map<string, FinanceLog[]>();
+  for (const r of rows) byCat.set(r.category, [...(byCat.get(r.category) ?? []), r]);
+  const cats = [...byCat.entries()]
+    .map(([cat, xs]) => ({ cat, xs, v: sum(xs.map((x) => x.amount)) }))
+    .sort((a, b) => b.v - a.v);
+  const byTag = new Map<string, number>();
+  for (const r of rows) {
+    for (const tag of new Set((r.note || "").match(/#[^\s#]+/g) ?? [])) {
+      byTag.set(tag, (byTag.get(tag) ?? 0) + r.amount);
+    }
+  }
+  const tags = [...byTag.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+
   return (
     <div className="card p-4 space-y-3">
       <SectionTitle>گزارش مالی ماهانه</SectionTitle>
       <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="هزینه یا درآمد">
         {([["expense", "هزینه‌ها"], ["income", "درآمدها"]] as const).map(([k, l]) => (
-          <button key={k} type="button" aria-pressed={kind === k} onClick={() => setKind(k)}
+          <button key={k} type="button" aria-pressed={kind === k} onClick={() => { setKind(k); setOpenCat(null); }}
             className={`min-h-11 rounded-xl text-xs font-bold border ${kind === k ? "bg-indigo-600/30 border-indigo-400 text-indigo-100" : "border-zinc-700 text-zinc-300"}`}>{l}</button>
         ))}
       </div>
@@ -456,36 +504,71 @@ export function FinanceMonthlyReport({ items }: { items: FinanceLog[] }) {
         <b className="text-sm">{JALALI_MONTHS[target.m - 1]} {target.y}</b>
         <button type="button" disabled={offset >= 0} onClick={() => setOffset(offset + 1)} className="min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold disabled:opacity-40">ماه بعد</button>
       </div>
-      <div>
-        <div dir="ltr" className="text-xl font-extrabold tabular-nums text-right">{formatMoney(total, "IRT")}</div>
-        <div className="text-[11px] text-zinc-400">مجموع {kind === "expense" ? "هزینه" : "درآمد"} ماه (تومان، از تراکنش‌های بارگذاری‌شده)</div>
-      </div>
-      <div className="flex gap-1.5" role="group" aria-label="نمودار روزانه یا هفتگی">
-        {([["daily", "روزانه"], ["weekly", "هفتگی"]] as const).map(([k, l]) => (
-          <button key={k} type="button" aria-pressed={mode === k} onClick={() => setMode(k)}
-            className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${mode === k ? "bg-sky-600/25 border-sky-400 text-sky-100" : "border-zinc-700 text-zinc-300"}`}>{l}</button>
-        ))}
-      </div>
-      {bars.length === 0 || total === 0 ? <p className="text-xs text-zinc-400">در این ماه تراکنش تومانی ثبت نشده است.</p> : (
-        <div className="flex items-end gap-1 h-24" dir="ltr">
-          {bars.map((b) => (
-            <div key={b.label} className="flex-1 flex flex-col items-center gap-1 min-w-0">
-              <div title={`${b.label}: ${formatMoney(b.value, "IRT")}`} className="w-full rounded-t bg-sky-500/80" style={{ height: `${Math.max(3, (b.value / max) * 80)}px` }} />
-              <span className="text-[10px] text-zinc-400 tabular-nums">{b.label}</span>
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="space-y-2 border-t border-zinc-800 pt-3">
-        <div className="text-[11px] font-semibold text-zinc-400">دسته‌بندی</div>
-        {cats.map(([cat, v]) => (
-          <div key={cat} className="space-y-1">
-            <div className="flex justify-between gap-2 text-xs"><span className="truncate">{cat}</span>
-              <span dir="ltr" className="tabular-nums font-semibold">{formatMoney(v, "IRT")} • {total ? Math.round((v / total) * 100) : 0}٪</span></div>
-            <div className="progress"><i style={{ width: `${total ? (v / total) * 100 : 0}%` }} /></div>
+      {loadErr ? <p className="text-xs text-rose-300">{loadErr}</p> : loading ? (
+        <div className="skeleton h-24 rounded-3xl" aria-label="در حال بارگذاری گزارش ماه" />
+      ) : (
+        <>
+          <div>
+            <div dir="ltr" className="text-xl font-extrabold tabular-nums text-right">{formatMoney(total, "IRT")}</div>
+            <div className="text-[11px] text-zinc-400">مجموع {kind === "expense" ? "هزینه" : "درآمد"} ماه (تومان، {rows.length} تراکنش)</div>
           </div>
-        ))}
-      </div>
+          <div className="flex gap-1.5" role="group" aria-label="نمودار روزانه یا هفتگی">
+            {([["daily", "روزانه"], ["weekly", "هفتگی"]] as const).map(([k, l]) => (
+              <button key={k} type="button" aria-pressed={mode === k} onClick={() => setMode(k)}
+                className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${mode === k ? "bg-sky-600/25 border-sky-400 text-sky-100" : "border-zinc-700 text-zinc-300"}`}>{l}</button>
+            ))}
+          </div>
+          {total === 0 ? <p className="text-xs text-zinc-400">در این ماه تراکنش تومانی ثبت نشده است.</p> : (
+            <div className="flex items-end gap-1 h-24" dir="ltr">
+              {bars.map((b, i) => (
+                <div key={b.label} className="flex-1 flex flex-col items-center gap-1 min-w-0">
+                  <div title={`${b.label}: ${formatMoney(b.value, "IRT")}`} className="w-full rounded-t bg-sky-500/80"
+                    style={{ height: `${b.value === 0 ? 2 : Math.max(3, (b.value / max) * 80)}px`, opacity: b.value === 0 ? 0.25 : 1 }} />
+                  <span className="text-[10px] text-zinc-400 tabular-nums">
+                    {mode === "weekly" || i === 0 || (i + 1) % 7 === 0 || i === bars.length - 1 ? b.label : ""}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="space-y-2 border-t border-zinc-800 pt-3">
+            <div className="text-[11px] font-semibold text-zinc-400">دسته‌بندی</div>
+            {cats.length === 0 && <p className="text-xs text-zinc-400">دسته‌ای نیست.</p>}
+            {cats.map(({ cat, xs, v }) => (
+              <div key={cat} className="space-y-1">
+                <button type="button" aria-expanded={openCat === cat}
+                  onClick={() => setOpenCat(openCat === cat ? null : cat)}
+                  className="w-full min-h-11 flex items-center justify-between gap-2 text-xs text-right">
+                  <span className="truncate">{cat} <span className="text-zinc-400">({xs.length}) {openCat === cat ? "▾" : "‹"}</span></span>
+                  <span dir="ltr" className="tabular-nums font-semibold shrink-0">{formatMoney(v, "IRT")} • {total ? Math.round((v / total) * 100) : 0}٪</span>
+                </button>
+                <div className="progress"><i style={{ width: `${total ? (v / total) * 100 : 0}%` }} /></div>
+                {openCat === cat && (
+                  <div className="space-y-1 pt-1">
+                    {[...xs].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).map((x) => (
+                      <div key={x.id} className="flex items-center justify-between gap-2 text-[11px] glass-row rounded-xl px-3 py-2">
+                        <span className="min-w-0 truncate">{formatDateShort(x.local_date)}{x.note ? ` • ${x.note}` : ""}</span>
+                        <span dir="ltr" className="tabular-nums font-semibold shrink-0">{formatMoney(x.amount, "IRT")}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="space-y-2 border-t border-zinc-800 pt-3">
+            <div className="text-[11px] font-semibold text-zinc-400">هشتگ‌ها</div>
+            {tags.length === 0
+              ? <p className="text-xs text-zinc-400">هشتگی نیست؛ توی یادداشت تراکنش #هشتگ بزن تا اینجا جمع شود.</p>
+              : tags.map(([tag, v]) => (
+                <div key={tag} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate">{tag}</span>
+                  <span dir="ltr" className="tabular-nums font-semibold shrink-0">{formatMoney(v, "IRT")} • {total ? Math.round((v / total) * 100) : 0}٪</span>
+                </div>
+              ))}
+          </div>
+        </>
+      )}
     </div>
   );
 }

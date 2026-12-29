@@ -30,6 +30,11 @@ export interface Phase13Settings {
   };
   dashboard: { layout: string; widgets: string[] };
   sleep_target_minutes: number;
+  /** V1.1.8: baseline window (days) sleep analytics compare against. */
+  sleep_baseline_days: number;
+  /** V1.1.8: optional target clocks "HH:MM" for consistency deviation. */
+  sleep_target_bedtime: string | null;
+  sleep_target_wake_time: string | null;
 }
 
 export const CHECKIN_SLOTS = [
@@ -64,6 +69,9 @@ export const DEFAULT_PHASE13_SETTINGS: Phase13Settings = {
   },
   dashboard: { layout: "A", widgets: [] },
   sleep_target_minutes: 480,
+  sleep_baseline_days: 28,
+  sleep_target_bedtime: null,
+  sleep_target_wake_time: null,
 };
 
 function mergeSettings(stored: Partial<Phase13Settings>): Phase13Settings {
@@ -91,6 +99,13 @@ function mergeSettings(stored: Partial<Phase13Settings>): Phase13Settings {
   merged.holidays = Array.isArray(merged.holidays)
     ? merged.holidays.filter((h) => typeof h === "string" && isValidIsoDateString(h))
     : [];
+  if (!Number.isInteger(merged.sleep_baseline_days) || merged.sleep_baseline_days < 7 || merged.sleep_baseline_days > 180) {
+    merged.sleep_baseline_days = DEFAULT_PHASE13_SETTINGS.sleep_baseline_days;
+  }
+  for (const k of ["sleep_target_bedtime", "sleep_target_wake_time"] as const) {
+    const v = merged[k];
+    merged[k] = typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : null;
+  }
   merged.weekend_days = Array.isArray(merged.weekend_days)
     ? merged.weekend_days.filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
     : [5];

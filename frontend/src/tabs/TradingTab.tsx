@@ -9,6 +9,7 @@ import { BottomSheet, ChipMultiSelect, LiveClock, ScorePicker, SectionTitle, Sub
 import { SectionSettings } from "../components/SectionSettings";
 import { PositionCalculator } from "../components/PositionCalculator";
 import { TradingInsights, tradeScore } from "../components/moneyPanels";
+import { TradingJournalPanel } from "../components/tradingJournal";
 import { normalizeNumericText, numberOrNull, optionalNumber, requiredNumber } from "../lib/numbers";
 import { calcPositionRisk, symbolsForMarket, type MarketType } from "../lib/positionRisk";
 
@@ -1440,6 +1441,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           </div>
 
           <TradingInsights trades={trades} stats={stats} onToast={onToast} onChanged={load} />
+          <TradingJournalPanel onToast={onToast} />
           <SectionTitle>ژورنال پوزیشن‌ها ({trades.length})</SectionTitle>
           <div className="card p-3 space-y-2">
             <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="فیلتر وضعیت پوزیشن">

@@ -8,6 +8,7 @@ import type { FinanceLog } from "../types";
 import { DraftIndicator, JalaliDateInput, LiveClock, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
 import { FinanceInsights, FinanceMonthlyReport } from "../components/moneyPanels";
+import { FinanceJournalPanel } from "../components/financeJournal";
 import { normalizeNumericText, requiredNumber } from "../lib/numbers";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
@@ -303,6 +304,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
 
       <FinanceMonthlyReport items={items} />
       <FinanceInsights items={items} onToast={onToast} onChanged={load} />
+      <FinanceJournalPanel onToast={onToast} onChanged={load} />
 
       {/* Add / edit transaction form */}
       <form ref={formRef} onSubmit={submit} className="card p-4 space-y-3 scroll-mt-4">

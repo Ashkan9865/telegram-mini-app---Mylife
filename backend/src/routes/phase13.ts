@@ -91,6 +91,9 @@ const phase13PatchSchema = z
       .strict()
       .optional(),
     sleep_target_minutes: z.number().int().min(120).max(960).optional(),
+    sleep_baseline_days: z.number().int().min(7).max(180).optional(),
+    sleep_target_bedtime: clockSchema.optional().nullable(),
+    sleep_target_wake_time: clockSchema.optional().nullable(),
   })
   .strict();
 
@@ -108,158 +111,47 @@ export async function setPhase13Settings(request: Request, env: Env) {
 }
 
 // --- Sleep stats: efficiency / regularity / naps ---
+/**
+ * Legacy shape, V1.1.8 math: delegates to the sleep journal analytics so
+ * stats and dashboard can never disagree (and missing is never zero).
+ */
 export async function getSleepStats(request: Request, env: Env, tz: string) {
-  const days = daysParam(request, 30);
-  const today = toLocalDate(new Date(), tz);
-  const from = addDaysToLocalDate(today, -days + 1);
-  const [logs, awakenings, settings] = await Promise.all([
-    env.DB.prepare(
-      `SELECT pair_id, type, timestamp, local_date, duration_minutes, quality_score,
-              energy_level, sleep_kind, latency_minutes, time_in_bed_minutes, wake_count
-       FROM sleep_logs
-       WHERE deleted_at IS NULL AND local_date >= ?
-       ORDER BY timestamp ASC`
-    )
-      .bind(addDaysToLocalDate(from, -1))
-      .all<Record<string, unknown>>(),
-    env.DB.prepare(
-      `SELECT s.pair_id, COALESCE(SUM(a.duration_minutes), 0) AS awake_min, COUNT(*) AS cnt
-       FROM sleep_awakenings a JOIN sleep_logs s ON s.id = a.sleep_log_id
-       WHERE s.deleted_at IS NULL AND s.local_date >= ?
-       GROUP BY s.pair_id`
-    )
-      .bind(addDaysToLocalDate(from, -1))
-      .all<Record<string, unknown>>()
-      .catch(() => ({ results: [] as Record<string, unknown>[] })),
-    readPhase13Settings(env),
-  ]);
-  const awakeByPair = new Map(
-    awakenings.results.map((r) => [String(r.pair_id), Number(r.awake_min)])
-  );
-  const preByPair = new Map<string, Record<string, unknown>>();
-  for (const r of logs.results) {
-    if (r.type === "pre_sleep") preByPair.set(String(r.pair_id), r);
-  }
-
-  interface Night {
-    date: string;
-    duration: number | null;
-    efficiency: number | null;
-    bedMin: number | null;
-    wakeMin: number | null;
-    midpoint: number | null;
-    quality: number | null;
-  }
-  const nights: Night[] = [];
-  const naps: { date: string; duration: number | null }[] = [];
-  for (const r of logs.results) {
-    if (r.type !== "post_sleep" || String(r.local_date) < from) continue;
-    const duration = r.duration_minutes != null ? Number(r.duration_minutes) : null;
-    if (r.sleep_kind === "nap") {
-      naps.push({ date: String(r.local_date), duration });
-      continue;
-    }
-    const pre = preByPair.get(String(r.pair_id));
-    const awake = awakeByPair.get(String(r.pair_id)) ?? 0;
-    const tib =
-      r.time_in_bed_minutes != null
-        ? Number(r.time_in_bed_minutes)
-        : duration !== null
-          ? duration + Number(r.latency_minutes ?? 0) + awake
-          : null;
-    const bedMin = pre ? localMinutesOfDay(String(pre.timestamp), tz) : null;
-    const wakeMin = localMinutesOfDay(String(r.timestamp), tz);
-    let midpoint: number | null = null;
-    if (bedMin !== null) {
-      let span = wakeMin - bedMin;
-      if (span < 0) span += 1440;
-      midpoint = (bedMin + span / 2) % 1440;
-    }
-    nights.push({
-      date: String(r.local_date),
-      duration,
-      efficiency:
-        duration !== null && tib && tib > 0 ? round((duration / tib) * 100, 1) : null,
-      bedMin,
-      wakeMin,
-      midpoint,
-      quality: r.quality_score != null ? Number(r.quality_score) : null,
-    });
-  }
-
-  const durations = nights.map((n) => n.duration).filter((v): v is number => v !== null);
-  const bedMins = nights.map((n) => n.bedMin).filter((v): v is number => v !== null);
-  const wakeMins = nights.map((n) => n.wakeMin).filter((v): v is number => v !== null);
-  const midpoints = nights.map((n) => n.midpoint).filter((v): v is number => v !== null);
-  const weekendMid = nights
-    .filter((n) => settings.weekend_days.includes(weekdayOf(n.date)))
-    .map((n) => n.midpoint)
-    .filter((v): v is number => v !== null);
-  const weekdayMid = nights
-    .filter((n) => !settings.weekend_days.includes(weekdayOf(n.date)))
-    .map((n) => n.midpoint)
-    .filter((v): v is number => v !== null);
-  const jetlag =
-    weekendMid.length && weekdayMid.length
-      ? round(
-          Math.abs(
-            ((circularMeanMinutes(weekendMid)! - circularMeanMinutes(weekdayMid)! + 720) %
-              1440) -
-              720
-          ),
-          0
-        )
-      : null;
-  const target = settings.sleep_target_minutes;
-
+  const { getSleepAnalytics } = await import("./sleepAnalytics.ts");
+  const a = await getSleepAnalytics(request, env, tz);
   return {
     ok: true,
-    range: { from, to: today, days },
-    nights_count: nights.length,
-    avg_duration_minutes: durations.length ? Math.round(avg(durations)!) : null,
-    avg_efficiency_pct: (() => {
-      const eff = nights.map((n) => n.efficiency).filter((v): v is number => v !== null);
-      return eff.length ? round(avg(eff)!, 1) : null;
-    })(),
-    avg_quality: (() => {
-      const q = nights.map((n) => n.quality).filter((v): v is number => v !== null);
-      return q.length ? round(avg(q)!, 2) : null;
-    })(),
+    range: a.range,
+    nights_count: a.nights_complete,
+    avg_duration_minutes: a.summary.tst_minutes.avg,
+    avg_efficiency_pct: a.summary.efficiency_pct.avg,
+    avg_quality: a.summary.legacy_quality_1_5.avg,
+    avg_quality_overall_1_10: a.summary.quality_overall.avg,
     regularity: {
-      bedtime_mean: minutesToClock(circularMeanMinutes(bedMins)),
-      bedtime_stddev_minutes:
-        circularStddevMinutes(bedMins) === null
-          ? null
-          : Math.round(circularStddevMinutes(bedMins)!),
-      wake_mean: minutesToClock(circularMeanMinutes(wakeMins)),
-      wake_stddev_minutes:
-        circularStddevMinutes(wakeMins) === null
-          ? null
-          : Math.round(circularStddevMinutes(wakeMins)!),
-      midpoint_mean: minutesToClock(circularMeanMinutes(midpoints)),
-      midpoint_stddev_minutes:
-        circularStddevMinutes(midpoints) === null
-          ? null
-          : Math.round(circularStddevMinutes(midpoints)!),
-      social_jetlag_minutes: jetlag,
+      bedtime_mean: a.consistency.bedtime_mean,
+      bedtime_stddev_minutes: a.consistency.bedtime_stddev_minutes,
+      wake_mean: a.consistency.wake_mean,
+      wake_stddev_minutes: a.consistency.wake_stddev_minutes,
+      midpoint_mean: a.consistency.midpoint_mean,
+      midpoint_stddev_minutes: a.consistency.midpoint_stddev_minutes,
+      social_jetlag_minutes: a.consistency.social_jetlag_minutes,
     },
-    sleep_debt_minutes: durations.length
-      ? Math.round(durations.reduce((a, d) => a + (target - d), 0))
-      : null,
-    target_minutes: target,
+    sleep_debt_minutes:
+      a.debt.total_balance_minutes === null ? null : -a.debt.total_balance_minutes,
+    target_minutes: a.debt.target_minutes,
     naps: {
-      count: naps.length,
-      total_minutes: naps.reduce((a, n) => a + (n.duration ?? 0), 0),
-      avg_minutes: naps.length
-        ? Math.round(naps.reduce((a, n) => a + (n.duration ?? 0), 0) / naps.length)
-        : null,
+      count: a.naps.count,
+      total_minutes: a.naps.total_minutes ?? 0,
+      avg_minutes: a.naps.avg_minutes,
     },
-    series: nights.map((n) => ({
-      date: n.date,
-      duration_minutes: n.duration,
-      efficiency_pct: n.efficiency,
-      quality: n.quality,
-    })),
+    series: a.trends.daily
+      .filter((d) => d.tst_minutes !== null || d.quality_overall !== null)
+      .map((d) => ({
+        date: d.date,
+        duration_minutes: d.tst_minutes,
+        efficiency_pct: d.efficiency_pct,
+        quality: d.quality_overall,
+      })),
+    analytics: a,
   };
 }
 
