@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play, Plus, Square, Timer, Trash2 } from "lucide-react";
 import { api, wasQueued } from "../lib/api";
-import { formatDuration, formatNum, toLocalDateString } from "../lib/format";
+import { formatDateDayMonth, formatDuration, formatNum, toLocalDateString } from "../lib/format";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 import { arr, lastNDates, sum, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
@@ -12,6 +12,37 @@ import { Field, SectionTitle, SubmitButton, SuggestionInput } from "./ui";
 
 export interface ActivityLog { id: number; title: string; category?: string; duration_minutes: number | null; note?: string; timestamp?: string; local_date?: string }
 export const ACTIVITY_CATEGORIES = ["مطالعه", "ترید", "پژوهش", "برنامه‌نویسی", "ورزش", "خانواده/دوستان", "استراحت", "سایر"];
+
+/** Phase 17: default titles for typing suggestions. Phase 16 removed the
+ *  ready-made chip walls above/below the timer (as asked) but the typing
+ *  suggestions were bound only to the user's custom preset list, which is
+ *  empty until he fills it — so effectively all three modes were gone.
+ *  Suggestions now merge these defaults + his custom presets + titles he
+ *  actually logged before; they still appear only while typing. */
+export const DEFAULT_ACTIVITY_TITLES = [
+  "مطالعه فیزیولوژی", "مطالعه آناتومی", "مطالعه بیوشیمی", "زبان تخصصی",
+  "تحلیل ترید", "تمرین ترید", "پژوهش", "برنامه‌نویسی", "باشگاه",
+  "دوره شریفی زارچی", "استراحت", "خانواده/دوستان",
+];
+
+export function mergeActivitySuggestions(
+  custom: { value: string; label?: string }[],
+  pastTitles: string[],
+): { value: string; label?: string }[] {
+  const seen = new Set<string>();
+  const out: { value: string; label?: string }[] = [];
+  const push = (value: string, label?: string) => {
+    const key = value.trim().toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(label ? { value, label } : { value });
+  };
+  // His own presets and history first, defaults fill the rest.
+  custom.forEach((x) => push(x.value, x.label));
+  pastTitles.forEach((t) => push(t));
+  DEFAULT_ACTIVITY_TITLES.forEach((t) => push(t));
+  return out;
+}
 
 const TIMER_KEY = "mylife-activity-timer-v1";
 interface TimerState { title: string; category: string; startedAt: number; accumulatedSec: number; running: boolean }
@@ -111,7 +142,8 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
         </div>
       ) : (
         <div className="space-y-2">
-          <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت تایمر" placeholder="مثلاً مطالعه فیزیولوژی" onlyWhileTyping value={title} onChange={setTitle} suggestions={suggestions} /></Field>
+          <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت تایمر" placeholder="تایپ کن؛ پیشنهادها هنگام تایپ می‌آیند" onlyWhileTyping value={title} onChange={setTitle}
+            suggestions={mergeActivitySuggestions(suggestions, weekActs.map((a) => a.title))} /></Field>
           <Field label="دسته (اختیاری)"><SuggestionInput ariaLabel="دسته فعالیت" placeholder="تایپ کن؛ مثلاً مطالعه" onlyWhileTyping value={category} onChange={setCategory}
             suggestions={ACTIVITY_CATEGORIES.map((c) => ({ value: c }))} /></Field>
           <SubmitButton disabled={!title.trim()} onClick={start}><span className="inline-flex items-center justify-center gap-1"><Play className="w-4 h-4" /> شروع تایمر</span></SubmitButton>
@@ -122,7 +154,7 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
         <div className="glass-row rounded-2xl p-2.5"><div className="text-[11px] text-zinc-400">رشته عادت</div><div className="text-sm font-bold tabular-nums">{weekly.streak} روز 🔥</div></div>
         <div className="glass-row rounded-2xl p-2.5"><div className="text-[11px] text-zinc-400">میانگین روزانه</div><div className="text-sm font-bold tabular-nums">{formatDuration(Math.round(weekly.total / 7))}</div></div>
       </div>
-      <BarChart points={weekly.days.map((d, i) => ({ label: d.slice(5), value: weekly.perDay[i] ?? 0 }))} format={(v) => `${v}د`} />
+      <BarChart points={weekly.days.map((d, i) => ({ label: formatDateDayMonth(d), value: weekly.perDay[i] ?? 0 }))} format={(v) => `${v}د`} />
       {weekly.byCat.length > 0 && (
         <div className="space-y-1">
           <div className="text-[11px] font-semibold text-zinc-400">دسته‌های هفته</div>

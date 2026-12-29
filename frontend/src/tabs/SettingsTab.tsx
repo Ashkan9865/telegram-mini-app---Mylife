@@ -3,6 +3,7 @@ import { Dumbbell, CandlestickChart, Wallet, HeartPulse, CalendarCheck2, Chevron
 import { api } from "../lib/api";
 import { DEFAULT_TIMEZONE, getAppTimezone, setAppTimezone } from "../lib/format";
 import { LiveClock, SectionTitle } from "../components/ui";
+import { CheckinReminderSettings } from "../components/healthPanels";
 import { BackupPanel } from "../components/backupSearch";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
@@ -38,13 +39,10 @@ function tzPreview(tz: string, now: Date): string {
     const jalali = new Intl.DateTimeFormat("fa-IR", {
       timeZone: tz, weekday: "long", day: "numeric", month: "long", year: "numeric",
     }).format(now);
-    const greg = new Intl.DateTimeFormat("en-GB", {
-      timeZone: tz, day: "numeric", month: "short", year: "numeric",
-    }).format(now);
     const time = new Intl.DateTimeFormat("fa-IR", {
       timeZone: tz, hour: "2-digit", minute: "2-digit",
     }).format(now);
-    return `${jalali} • ${greg} • ساعت ${time}`;
+    return `${jalali} • ساعت ${time}`;
   } catch {
     return "منطقه زمانی نامعتبر";
   }
@@ -170,6 +168,8 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
         در بخش گزارش‌ها پیش‌نمایش و تأیید می‌خواهد.
       </p>
     </div>
+
+    <CheckinReminderSettings onToast={onToast} />
 
     {/* Backup (moved from گزارش‌ها) */}
     <BackupPanel onToast={onToast} />

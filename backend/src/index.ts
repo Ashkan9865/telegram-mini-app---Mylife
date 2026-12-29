@@ -69,7 +69,7 @@ import {
   stopActivityTimer,
 } from "./routes/phase13.ts";
 import { handleMuseRequest } from "./routes/muse.ts";
-import { createMeal, deleteMeal, listMeals, updateMeal } from "./routes/meals.ts";
+import { createMeal, deleteMeal, getMealInsights, listMeals, updateMeal } from "./routes/meals.ts";
 import {
   createEmotionJournal,
   deleteEmotionJournal,
@@ -385,6 +385,9 @@ export default {
             cors,
             201
           );
+        }
+        if (pathname === "/api/meals/insights" && method === "GET") {
+          return jsonResponse(await getMealInsights(request, env, tz), cors);
         }
         if (pathname === "/api/meals/stats" && method === "GET") {
           return jsonResponse(await getMealStats(request, env, tz), cors);

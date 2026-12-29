@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { CheckCircle2, ChevronDown, ChevronUp, Circle, Clock, Pencil, Plus, Repeat, Settings2, Trash2, X } from "lucide-react";
 import { api, wasQueued } from "../lib/api";
-import { datetimeLocalValue, formatDateShort, formatDuration, formatMoney, formatNum, formatTime, fromDatetimeLocal, toLocalDateString } from "../lib/format";
+import { datetimeLocalValue, formatDateShort, formatDateToday, formatDuration, formatMoney, formatNum, formatTime, fromDatetimeLocal, toLocalDateString } from "../lib/format";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
-import { arr, dayLabel, hourInAppTz, lastNDates, loadDefaults, minutesOfDayInAppTz, num, saveDefaults, sum, tryGet } from "../lib/phase13";
+import { arr, dayLabel, dayLabelGregorian, hourInAppTz, lastNDates, loadDefaults, minutesOfDayInAppTz, num, saveDefaults, sum, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
 import { useFormDraft } from "../lib/draft";
 import type { DailyTask, FinanceLog, SleepLog, TabId, TaskCategory, TaskPriority, TaskRecurrence, TodaySummary, Trade } from "../types";
@@ -12,7 +12,7 @@ import { ActivityPanel, type ActivityLog } from "../components/activityGymPanels
 import { MiniTrend } from "../components/charts";
 import { MedicationPanel } from "../components/healthPanels";
 import { EmotionJournalPanel } from "../components/emotionJournal";
-import { BottomSheet, DraftIndicator, EmptyState, ErrorCard, Field, SectionTitle, Skeleton, SubmitButton, SuggestionInput } from "../components/ui";
+import { BottomSheet, DraftIndicator, EmptyState, ErrorCard, Field, JalaliDateInput, SectionTitle, Skeleton, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
 
 type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
@@ -57,12 +57,21 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
   const [submitting, setSubmitting] = useState(false);
   const [actSaving, setActSaving] = useState(false);
   const today = toLocalDateString();
+  const activitySuggestions = (() => {
+    const seen = new Set<string>(); const out: { value: string; label?: string }[] = [];
+    const push = (v: string, label?: string) => { const t = v.trim(); if (t && !seen.has(t)) { seen.add(t); out.push({ value: t, label }); } };
+    for (const a of activities) push(a.title);
+    for (const x of lists.activity_preset ?? []) push(String(x.value), x.label);
+    for (const v of ["مطالعه", "مطالعه فیزیولوژی", "ترید", "پژوهش", "برنامه‌نویسی", "ورزش", "استراحت"]) push(v);
+    return out;
+  })();
 
   const [title, setTitle] = useState("");
   const [priority, setPriority] = useState<TaskPriority>("medium");
   const [category, setCategory] = useState<TaskCategory>("personal");
   const [recurrence, setRecurrence] = useState<TaskRecurrence>("none");
   const [dueTime, setDueTime] = useState("");
+  const [dueDate, setDueDate] = useState("");
   const [editingTask, setEditingTask] = useState<DailyTask | null>(null);
   const [actTitle, setActTitle] = useState("");
   const [actMins, setActMins] = useState("");
@@ -73,13 +82,14 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
   const [expCategory, setExpCategory] = useState("");
   const [expCurrency, setExpCurrency] = useState<"IRT" | "USD" | "USDT">("IRT");
 
-  const taskDraft = useFormDraft("today-task", { title, priority, category, recurrence, dueTime },
+  const taskDraft = useFormDraft("today-task", { title, priority, category, recurrence, dueTime, dueDate },
     title.trim() !== "", (d) => {
       if (typeof d.title === "string") setTitle(d.title);
       if (typeof d.priority === "string") setPriority(d.priority as TaskPriority);
       if (typeof d.category === "string") setCategory(d.category as TaskCategory);
       if (typeof d.recurrence === "string") setRecurrence(d.recurrence as TaskRecurrence);
       if (typeof d.dueTime === "string") setDueTime(d.dueTime);
+      if (typeof d.dueDate === "string") setDueDate(d.dueDate);
     }, { paused: editingTask !== null });
   const activityDraft = useFormDraft("today-activity", { actTitle, actMins, actNote, actTime },
     actTitle.trim() !== "" || actNote.trim() !== "" || actTime !== "", (d) => {
@@ -171,7 +181,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
     if (!title.trim()) return;
     setSubmitting(true);
     try {
-      const payload = { title: title.trim(), priority, category, recurrence, due_time: dueTime || null };
+      const payload = { title: title.trim(), priority, category, recurrence, due_time: dueTime || null, ...(dueDate ? { local_date: dueDate } : {}) };
       if (editingTask) {
         await api.patch(`/api/tasks/${editingTask.id}`, payload);
         setEditingTask(null); onToast("تسک ویرایش شد");
@@ -179,14 +189,14 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
         const res = await api.post("/api/tasks", payload);
         taskDraft(); onToast(wasQueued(res) ? "آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند" : "تسک ثبت شد");
       }
-      haptic("success"); setTitle(""); setDueTime(""); setQuickOpen(false);
+      haptic("success"); setTitle(""); setDueTime(""); setDueDate(""); setQuickOpen(false);
       await loadAll();
     } catch (err) { haptic("error"); onToast(err instanceof Error ? err.message : "خطا در ثبت تسک", true); }
     finally { setSubmitting(false); }
   }
   function startEditTask(task: DailyTask) {
     setEditingTask(task); setTitle(task.title); setPriority(task.priority);
-    setCategory(task.category); setRecurrence(task.recurrence); setDueTime(task.due_time ?? "");
+    setCategory(task.category); setRecurrence(task.recurrence); setDueTime(task.due_time ?? ""); setDueDate(task.local_date);
     setQuickKind("task"); setQuickOpen(true);
   }
   async function toggleTask(task: DailyTask) {
@@ -291,7 +301,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
       const s = sleeps.find((x) => x.type === "post_sleep" && x.local_date === d && x.duration_minutes);
       return { label: dayLabel(d), value: s?.duration_minutes ? Math.round((s.duration_minutes / 60) * 10) / 10 : null };
     });
-    const pnlPts = days.map((d) => ({ label: dayLabel(d), value: Math.round(sum(trades.filter((t) => t.entry_local_date === d).map((t) => t.total_net_pnl_usdt)) * 100) / 100 }));
+    const pnlPts = days.map((d) => ({ label: dayLabelGregorian(d), value: Math.round(sum(trades.filter((t) => t.entry_local_date === d).map((t) => t.total_net_pnl_usdt)) * 100) / 100 }));
     const spendPts = days.map((d) => ({ label: dayLabel(d), value: sum(finance.filter((f) => f.kind === "expense" && f.currency === "IRT" && f.local_date === d).map((f) => f.amount)) }));
     const actPts = days.map((d) => ({ label: dayLabel(d), value: sum(activities.filter((a) => (a.local_date || (a.timestamp ? toLocalDateString(a.timestamp) : "")) === d).map((a) => a.duration_minutes ?? 0)) }));
     return { sleepPts, pnlPts, spendPts, actPts };
@@ -429,7 +439,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
       );
       case "activity": return (
         <ActivityPanel key={id} activities={activities} onToast={onToast} onChanged={loadAll}
-          suggestions={(lists.activity_preset ?? []).map((x: any) => ({ value: x.value, label: x.label }))} />
+          suggestions={activitySuggestions} />
       );
     }
   };
@@ -437,7 +447,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-base font-extrabold">☀️ امروز</h2>
+        <div><h2 className="text-base font-extrabold">☀️ امروز</h2><div className="text-[11px] text-zinc-400">{formatDateToday(today)}</div></div>
         <div className="flex gap-1.5">
           <button type="button" onClick={() => setCustomizeOpen(true)}
             className="glass-btn inline-flex items-center gap-1.5 min-h-11 px-3.5 rounded-2xl text-xs font-semibold text-indigo-200">
@@ -499,12 +509,19 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
               <Field label="تکرار"><select className="input-base text-sm" value={recurrence} onChange={(e) => setRecurrence(e.target.value as TaskRecurrence)}>
                 <option value="none">یک‌بار</option><option value="daily">روزانه</option><option value="weekdays">روزهای کاری</option><option value="weekly">هفتگی</option></select></Field>
             </div>
-            <Field label="ساعت سررسید (اختیاری)"><input type="time" dir="ltr" className="input-base w-36" value={dueTime} onChange={(e) => setDueTime(e.target.value)} /></Field>
+            <Field label="تاریخ سررسید (شمسی)"><JalaliDateInput ariaLabel="تاریخ سررسید شمسی" value={dueDate || today} onChange={setDueDate} /></Field>
+            <div className="flex flex-wrap gap-1.5">
+              {([["امروز", today], ["فردا", toLocalDateString(new Date(Date.now() + 86400000))]] as [string, string][]).map(([l, v]) => (
+                <button key={l} type="button" aria-pressed={dueDate === v} onClick={() => setDueDate(v)}
+                  className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${dueDate === v ? "bg-indigo-600/30 border-indigo-400 text-indigo-100" : "border-zinc-700 text-zinc-200"}`}>{l}</button>
+              ))}
+            </div>
+            <Field label="ساعت سررسید (اختیاری)"><input type="time" dir="ltr" className="input-base w-full" value={dueTime} onChange={(e) => setDueTime(e.target.value)} /></Field>
             {!editingTask && <DraftIndicator dirty={taskDraft.dirty} restored={taskDraft.restored} />}
             <SubmitButton type="submit" loading={submitting} disabled={!title.trim()}>
               {editingTask ? "ذخیره ویرایش تسک" : "افزودن تسک"}
             </SubmitButton>
-            {editingTask && <button type="button" onClick={() => { setEditingTask(null); setTitle(""); setDueTime(""); }}
+            {editingTask && <button type="button" onClick={() => { setEditingTask(null); setTitle(""); setDueTime(""); setDueDate(""); }}
               className="w-full min-h-11 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center justify-center gap-1"><X className="w-4 h-4" /> لغو ویرایش</button>}
           </form>
         )}
@@ -512,7 +529,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
         {quickKind === "activity" && (
           <div className="space-y-2.5">
             <Field label="فعالیت"><SuggestionInput ariaLabel="فعالیت" placeholder="مثلاً مطالعه فیزیولوژی" onlyWhileTyping value={actTitle} onChange={setActTitle}
-              suggestions={(lists.activity_preset ?? []).map((x: any) => ({ value: x.value, label: x.label }))} /></Field>
+              suggestions={activitySuggestions} /></Field>
             <Field label="مدت (دقیقه) — خالی یعنی نامشخص">
               <input dir="ltr" inputMode="numeric" className="input-base tabular-nums" placeholder="مثلاً ۲۵" value={actMins}
                 onChange={(e) => setActMins(normalizeNumericText(e.target.value))} />
@@ -530,7 +547,7 @@ export function TodayTab({ onToast, onNavigate }: { onToast: Toast; onNavigate?:
             ) : (
               <Field label="زمان فعالیت">
                 <div className="flex gap-2">
-                  <input type="datetime-local" dir="ltr" className="input-base flex-1" value={actTime} onChange={(e) => setActTime(e.target.value)} aria-label="زمان فعالیت" />
+                  <JalaliDateInput withTime ariaLabel="زمان فعالیت شمسی" value={actTime || datetimeLocalValue()} onChange={setActTime} />
                   <button type="button" onClick={() => setActTime("")} className="shrink-0 min-h-11 px-3.5 rounded-xl border border-zinc-700 text-xs font-semibold">الان</button>
                 </div>
               </Field>

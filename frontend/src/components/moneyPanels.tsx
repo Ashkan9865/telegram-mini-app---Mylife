@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ExternalLink, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, ExternalLink, Pencil, Plus, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
-import { formatMoney, formatNum, toLocalDateString } from "../lib/format";
+import { formatDateGregorian, formatMoney, formatNum, toLocalDateString } from "../lib/format";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 import { arr, avg, lastNDates, loadDefaults, num, saveDefaults, sum } from "../lib/phase13";
 import type { FinanceLog, Trade } from "../types";
@@ -226,7 +226,7 @@ export function TradingInsights({ trades, stats, onToast, onChanged }: {
           return (
             <div key={t.id} className="glass-row rounded-xl px-3 py-2 space-y-1.5 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium">{t.symbol} <span className="text-zinc-400">{t.side} • {t.entry_local_date}</span></span>
+                <span className="font-medium">{t.symbol} <span className="text-zinc-400">{t.side} • {formatDateGregorian(t.entry_local_date)}</span></span>
                 <span className="tabular-nums shrink-0">امتیاز: <b>{score === null ? "—" : `${score}/۱۰۰`}</b></span>
               </div>
               <div className="flex gap-1.5">
@@ -264,6 +264,7 @@ export function FinanceInsights({ items, onToast, onChanged }: { items: FinanceL
   const [budget, setBudget] = useState(""); const [goal, setGoal] = useState(""); const [goalSaved, setGoalSaved] = useState("");
   const [fx, setFx] = useState(""); const [saving, setSaving] = useState(false);
   const [rec, setRec] = useState({ kind: "expense" as FinanceLog["kind"], currency: "IRT" as FinanceLog["currency"], amount: "", category: "", payment: "", day: "" });
+  const [editingRecId, setEditingRecId] = useState<string | null>(null);
 
   const loadDefs = useCallback(() => loadDefaults().then((d) => {
     setDefaults(d);
@@ -333,8 +334,8 @@ export function FinanceInsights({ items, onToast, onChanged }: { items: FinanceL
     };
     setSaving(true);
     try {
-      setDefaults(await saveDefaults({ finance_recurring: [...recurring, item] }));
-      setRec({ ...rec, amount: "", category: "" }); onToast("تراکنش تکرارشونده اضافه شد");
+      setDefaults(await saveDefaults({ finance_recurring: editingRecId ? recurring.map((r) => r.id === editingRecId ? { ...item, id: editingRecId } : r) : [...recurring, item] }));
+      setRec({ ...rec, amount: "", category: "" }); setEditingRecId(null); onToast(editingRecId ? "تراکنش تکرارشونده ویرایش شد" : "تراکنش تکرارشونده اضافه شد");
     } catch (e) { onToast(e instanceof Error ? e.message : "خطا در افزودن تکرارشونده", true); }
     finally { setSaving(false); }
   }
@@ -387,10 +388,16 @@ export function FinanceInsights({ items, onToast, onChanged }: { items: FinanceL
       <div className="space-y-2 border-t border-zinc-800 pt-3">
         <div className="text-xs font-semibold text-zinc-200">تراکنش‌های تکرارشونده</div>
         {recurring.map((r) => (
-          <div key={r.id} className="flex items-center gap-2 text-xs glass-row rounded-xl px-3 py-2">
-            <span className="flex-1 min-w-0 truncate">{r.category} • روز {r.day} ماه • <span dir="ltr" className="tabular-nums">{formatMoney(r.amount, r.currency)}</span></span>
-            <button type="button" disabled={saving} onClick={() => postRecurring(r)} className="min-h-11 px-3 rounded-xl bg-indigo-600/25 border border-indigo-500/50 text-indigo-100 font-semibold disabled:opacity-50 shrink-0">ثبت این ماه</button>
-            <button type="button" aria-label={`حذف تکرارشونده ${r.category}`} onClick={() => removeRecurring(r.id)} className="min-w-11 min-h-11 rounded-xl border border-rose-500/40 text-rose-200 grid place-items-center shrink-0"><Trash2 className="w-4 h-4" /></button>
+          <div key={r.id} className="space-y-2 text-xs glass-row rounded-2xl p-3">
+            <div className="font-semibold break-words">{r.category} • روز {r.day} ماه</div>
+            <div dir="ltr" className="tabular-nums text-sm font-bold text-right">{formatMoney(r.amount, r.currency)}</div>
+            <div className="flex gap-1.5">
+              <button type="button" disabled={saving} onClick={() => postRecurring(r)} className="flex-1 min-h-11 px-3 rounded-xl bg-indigo-600/25 border border-indigo-500/50 text-indigo-100 font-semibold disabled:opacity-50">ثبت این ماه</button>
+              <button type="button" aria-label={`ویرایش تکرارشونده ${r.category}`}
+                onClick={() => { setEditingRecId(r.id); setRec({ kind: r.kind, currency: r.currency, amount: String(r.amount), category: r.category, payment: r.payment_method || "", day: String(r.day) }); }}
+                className="flex-1 min-h-11 px-3 rounded-xl border border-indigo-500/40 text-indigo-100 font-semibold inline-flex items-center justify-center gap-1"><Pencil className="w-4 h-4" /> ویرایش</button>
+              <button type="button" aria-label={`حذف تکرارشونده ${r.category}`} onClick={() => removeRecurring(r.id)} className="min-w-11 min-h-11 rounded-xl border border-rose-500/40 text-rose-200 grid place-items-center shrink-0"><Trash2 className="w-4 h-4" /></button>
+            </div>
           </div>
         ))}
         {detected.length > 0 && (
@@ -407,7 +414,77 @@ export function FinanceInsights({ items, onToast, onChanged }: { items: FinanceL
           <Field label="حساب/روش پرداخت"><input className="input-base" placeholder="اختیاری" value={rec.payment} onChange={(e) => setRec({ ...rec, payment: e.target.value })} /></Field>
         </div>
         <button type="button" disabled={saving} onClick={addRecurring}
-          className="w-full min-h-11 rounded-xl border border-dashed border-zinc-600 text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"><Plus className="w-4 h-4" /> افزودن تکرارشونده</button>
+          className="w-full min-h-11 rounded-xl border border-dashed border-zinc-600 text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"><Plus className="w-4 h-4" /> {editingRecId ? "ذخیره ویرایش تکرارشونده" : "افزودن تکرارشونده"}</button>
+        {editingRecId && <button type="button" onClick={() => { setEditingRecId(null); setRec({ ...rec, amount: "", category: "" }); }}
+          className="w-full min-h-11 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold inline-flex items-center justify-center gap-1"><X className="w-4 h-4" /> لغو ویرایش تکرارشونده</button>}
+      </div>
+    </div>
+  );
+}
+
+import { JALALI_MONTHS, jalaliParts } from "../lib/format";
+
+/** Blu-style monthly report: Jalali month, total, daily/weekly bars, category share. */
+export function FinanceMonthlyReport({ items }: { items: FinanceLog[] }) {
+  const nowJ = jalaliParts();
+  const [kind, setKind] = useState<"expense" | "income">("expense");
+  const [offset, setOffset] = useState(0);
+  const [mode, setMode] = useState<"daily" | "weekly">("daily");
+  const target = (() => { let y = nowJ.y, m = nowJ.m + offset; while (m < 1) { m += 12; y--; } while (m > 12) { m -= 12; y++; } return { y, m }; })();
+  const rows = items.filter((i) => i.kind === kind && i.currency === "IRT" && (() => { const j = jalaliParts(i.local_date); return j.y === target.y && j.m === target.m; })());
+  const total = sum(rows.map((r) => r.amount));
+  const byDay = new Map<number, number>();
+  for (const r of rows) { const d = jalaliParts(r.local_date).d; byDay.set(d, (byDay.get(d) ?? 0) + r.amount); }
+  const bars = mode === "daily"
+    ? [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([d, v]) => ({ label: String(d), value: v }))
+    : [1, 8, 15, 22, 29].map((start) => ({ label: `${start} تا ${Math.min(31, start + 6)}`, value: sum([...byDay.entries()].filter(([d]) => d >= start && d < start + 7).map(([, v]) => v)) }));
+  const max = Math.max(1, ...bars.map((b) => b.value));
+  const byCat = new Map<string, number>();
+  for (const r of rows) byCat.set(r.category, (byCat.get(r.category) ?? 0) + r.amount);
+  const cats = [...byCat.entries()].sort((a, b) => b[1] - a[1]);
+  return (
+    <div className="card p-4 space-y-3">
+      <SectionTitle>گزارش مالی ماهانه</SectionTitle>
+      <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="هزینه یا درآمد">
+        {([["expense", "هزینه‌ها"], ["income", "درآمدها"]] as const).map(([k, l]) => (
+          <button key={k} type="button" aria-pressed={kind === k} onClick={() => setKind(k)}
+            className={`min-h-11 rounded-xl text-xs font-bold border ${kind === k ? "bg-indigo-600/30 border-indigo-400 text-indigo-100" : "border-zinc-700 text-zinc-300"}`}>{l}</button>
+        ))}
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <button type="button" onClick={() => setOffset(offset - 1)} className="min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold">ماه قبل</button>
+        <b className="text-sm">{JALALI_MONTHS[target.m - 1]} {target.y}</b>
+        <button type="button" disabled={offset >= 0} onClick={() => setOffset(offset + 1)} className="min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold disabled:opacity-40">ماه بعد</button>
+      </div>
+      <div>
+        <div dir="ltr" className="text-xl font-extrabold tabular-nums text-right">{formatMoney(total, "IRT")}</div>
+        <div className="text-[11px] text-zinc-400">مجموع {kind === "expense" ? "هزینه" : "درآمد"} ماه (تومان، از تراکنش‌های بارگذاری‌شده)</div>
+      </div>
+      <div className="flex gap-1.5" role="group" aria-label="نمودار روزانه یا هفتگی">
+        {([["daily", "روزانه"], ["weekly", "هفتگی"]] as const).map(([k, l]) => (
+          <button key={k} type="button" aria-pressed={mode === k} onClick={() => setMode(k)}
+            className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${mode === k ? "bg-sky-600/25 border-sky-400 text-sky-100" : "border-zinc-700 text-zinc-300"}`}>{l}</button>
+        ))}
+      </div>
+      {bars.length === 0 || total === 0 ? <p className="text-xs text-zinc-400">در این ماه تراکنش تومانی ثبت نشده است.</p> : (
+        <div className="flex items-end gap-1 h-24" dir="ltr">
+          {bars.map((b) => (
+            <div key={b.label} className="flex-1 flex flex-col items-center gap-1 min-w-0">
+              <div title={`${b.label}: ${formatMoney(b.value, "IRT")}`} className="w-full rounded-t bg-sky-500/80" style={{ height: `${Math.max(3, (b.value / max) * 80)}px` }} />
+              <span className="text-[10px] text-zinc-400 tabular-nums">{b.label}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="space-y-2 border-t border-zinc-800 pt-3">
+        <div className="text-[11px] font-semibold text-zinc-400">دسته‌بندی</div>
+        {cats.map(([cat, v]) => (
+          <div key={cat} className="space-y-1">
+            <div className="flex justify-between gap-2 text-xs"><span className="truncate">{cat}</span>
+              <span dir="ltr" className="tabular-nums font-semibold">{formatMoney(v, "IRT")} • {total ? Math.round((v / total) * 100) : 0}٪</span></div>
+            <div className="progress"><i style={{ width: `${total ? (v / total) * 100 : 0}%` }} /></div>
+          </div>
+        ))}
       </div>
     </div>
   );

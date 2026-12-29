@@ -3,7 +3,7 @@ import { Sparkles, AlertTriangle, CheckCircle2, Trash2, Eye, ShieldCheck } from 
 import { api } from "../lib/api";
 import { formatDateShort, formatMoney, formatNum, formatTime } from "../lib/format";
 import { BarChart, Sparkline, type ChartPoint } from "../components/charts";
-import { dayLabel, lastNDates, sum, tryGet } from "../lib/phase13";
+import { dayLabel, dayLabelGregorian, lastNDates, sum, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
 import { SectionTitle, SubmitButton } from "../components/ui";
 
@@ -137,7 +137,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
       const finItems = fin.status === "fulfilled" ? (fin.value.items ?? []) : [];
       setChartData({
         sleep: dates.map((dt) => ({ label: dayLabel(dt), value: byDate.get(dt)?.sleep?.duration_minutes ? Math.round((byDate.get(dt)!.sleep!.duration_minutes! / 60) * 10) / 10 : null })),
-        equity: dates.map((dt) => { run += sum(tradeItems.filter((t) => t.entry_local_date === dt).map((t) => t.total_net_pnl_usdt ?? 0)); return { label: dayLabel(dt), value: Math.round(run * 100) / 100 }; }),
+        equity: dates.map((dt) => { run += sum(tradeItems.filter((t) => t.entry_local_date === dt).map((t) => t.total_net_pnl_usdt ?? 0)); return { label: dayLabelGregorian(dt), value: Math.round(run * 100) / 100 }; }),
         spending: dates.map((dt) => ({ label: dayLabel(dt), value: sum(finItems.filter((f) => f.kind === "expense" && f.currency === "IRT" && f.local_date === dt).map((f) => f.amount ?? 0)) })),
       });
     }
