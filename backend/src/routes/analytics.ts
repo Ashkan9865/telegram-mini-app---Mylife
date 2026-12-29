@@ -149,7 +149,7 @@ export async function buildAiDailyDigest(
         .bind(fromDate, toDate)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT pair_id, timestamp, local_date, type, energy_level, stress_level, quality_score, duration_minutes, caffeine_before, screen_before, mood_tags_json, note FROM sleep_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
+        "SELECT pair_id, timestamp, local_date, type, energy_level, stress_level, quality_score, duration_minutes, caffeine_before, screen_before, mood_tags_json, note, quality_overall_score, morning_energy_score, stress_score, caffeine_mg, screen_minutes_before_bed FROM sleep_logs WHERE local_date BETWEEN ? AND ? AND deleted_at IS NULL"
       )
         .bind(sleepFrom, sleepTo)
         .all<Record<string, unknown>>(),
@@ -302,16 +302,24 @@ export async function buildAiDailyDigest(
       ? {
           duration_minutes: avg(nums(postSleep, "duration_minutes")),
           quality_score: avg(nums(postSleep, "quality_score")),
+          // V1.1.8 journal scores alongside the legacy 1-5 ones.
+          quality_overall_1_10: avg(nums(postSleep, "quality_overall_score")),
           morning_energy: avg(nums(postSleep, "energy_level")),
+          morning_energy_1_10: avg(nums(postSleep, "morning_energy_score")),
           pre_sleep_stress: avg(nums(preSleep, "stress_level")),
+          pre_sleep_stress_1_10: avg(nums([...preSleep, ...postSleep], "stress_score")),
           caffeine_before: preSleep.some((s) => s.caffeine_before === 1),
+          caffeine_mg: avg(nums([...preSleep, ...postSleep], "caffeine_mg")),
           screen_before: preSleep.some((s) => s.screen_before === 1),
+          screen_minutes_before_bed: avg(nums([...preSleep, ...postSleep], "screen_minutes_before_bed")),
           dreams_count: dayDreams.length,
           awakenings_count: dayAwakenings.length,
-          awakenings_total_minutes: dayAwakenings.reduce(
-            (acc, a) => acc + (typeof a.duration_minutes === "number" ? a.duration_minutes : 0),
-            0
-          ),
+          // Missing awakening durations make the total unknown, not zero.
+          awakenings_total_minutes:
+            dayAwakenings.length > 0 &&
+            dayAwakenings.every((a) => typeof a.duration_minutes === "number")
+              ? dayAwakenings.reduce((acc, a) => acc + Number(a.duration_minutes), 0)
+              : null,
           ...(level >= 2
             ? {
                 mood_tags: uniq(

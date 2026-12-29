@@ -58,6 +58,43 @@ CREATE TABLE IF NOT EXISTS sleep_logs (
   ended_at TEXT,
   latency_minutes INTEGER CHECK(latency_minutes IS NULL OR latency_minutes BETWEEN 0 AND 600),
   time_in_bed_minutes INTEGER CHECK(time_in_bed_minutes IS NULL OR time_in_bed_minutes BETWEEN 0 AND 1440),
+  -- V1.1.8 sleep journal (parity with migration 0012)
+  bedtime_at TEXT,
+  sleep_onset_at TEXT,
+  wake_at TEXT,
+  out_of_bed_at TEXT,
+  sleep_timezone TEXT,
+  quality_overall_score INTEGER CHECK(quality_overall_score IS NULL OR quality_overall_score BETWEEN 1 AND 10),
+  quality_satisfaction_score INTEGER CHECK(quality_satisfaction_score IS NULL OR quality_satisfaction_score BETWEEN 1 AND 10),
+  restfulness_score INTEGER CHECK(restfulness_score IS NULL OR restfulness_score BETWEEN 1 AND 10),
+  morning_energy_score INTEGER CHECK(morning_energy_score IS NULL OR morning_energy_score BETWEEN 1 AND 10),
+  morning_sleepiness_score INTEGER CHECK(morning_sleepiness_score IS NULL OR morning_sleepiness_score BETWEEN 1 AND 10),
+  physical_fatigue_score INTEGER CHECK(physical_fatigue_score IS NULL OR physical_fatigue_score BETWEEN 1 AND 10),
+  mental_fatigue_score INTEGER CHECK(mental_fatigue_score IS NULL OR mental_fatigue_score BETWEEN 1 AND 10),
+  concentration_score INTEGER CHECK(concentration_score IS NULL OR concentration_score BETWEEN 1 AND 10),
+  morning_mood_score INTEGER CHECK(morning_mood_score IS NULL OR morning_mood_score BETWEEN 1 AND 10),
+  motivation_score INTEGER CHECK(motivation_score IS NULL OR motivation_score BETWEEN 1 AND 10),
+  caffeine_mg REAL CHECK(caffeine_mg IS NULL OR caffeine_mg >= 0),
+  caffeine_last_at TEXT,
+  alcohol_units REAL CHECK(alcohol_units IS NULL OR alcohol_units >= 0),
+  alcohol_last_at TEXT,
+  exercise_minutes INTEGER CHECK(exercise_minutes IS NULL OR exercise_minutes BETWEEN 0 AND 1440),
+  exercise_last_at TEXT,
+  exercise_intensity_score INTEGER CHECK(exercise_intensity_score IS NULL OR exercise_intensity_score BETWEEN 1 AND 10),
+  nap_minutes_daytime INTEGER CHECK(nap_minutes_daytime IS NULL OR nap_minutes_daytime BETWEEN 0 AND 720),
+  stress_score INTEGER CHECK(stress_score IS NULL OR stress_score BETWEEN 1 AND 10),
+  evening_mood_score INTEGER CHECK(evening_mood_score IS NULL OR evening_mood_score BETWEEN 1 AND 10),
+  screen_minutes_before_bed INTEGER CHECK(screen_minutes_before_bed IS NULL OR screen_minutes_before_bed BETWEEN 0 AND 1440),
+  last_meal_at TEXT,
+  last_meal_note TEXT NOT NULL DEFAULT '',
+  medication_status TEXT NOT NULL DEFAULT '' CHECK(medication_status IN ('', 'none', 'taken')),
+  medications_json TEXT NOT NULL DEFAULT '[]',
+  medication_note TEXT NOT NULL DEFAULT '',
+  environment_noise TEXT NOT NULL DEFAULT '' CHECK(environment_noise IN ('', 'quiet', 'moderate', 'noisy')),
+  environment_light TEXT NOT NULL DEFAULT '' CHECK(environment_light IN ('', 'dark', 'dim', 'bright')),
+  environment_temperature TEXT NOT NULL DEFAULT '' CHECK(environment_temperature IN ('', 'cold', 'comfortable', 'warm', 'hot')),
+  environment_note TEXT NOT NULL DEFAULT '',
+  factors_note TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -747,3 +784,7 @@ CREATE TABLE IF NOT EXISTS emotion_journal_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_emotion_journal_date
   ON emotion_journal_entries(local_date, deleted_at);
+
+-- V1.1.8 parity with migration 0012 (columns are inline in sleep_logs above).
+INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
+  ('0012_v1_1_8_sleep_journal', datetime('now'));

@@ -9,6 +9,12 @@ import { DraftIndicator, EmptyState, ErrorCard, Field, JalaliDateInput, ScorePic
 import { SectionSettings } from "../components/SectionSettings";
 import { FoodInsightsPanel, MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
 import { EmotionJournalPanel } from "../components/emotionJournal";
+import {
+  SleepAnalyticsPanel, SleepFactorFields, SleepMorningFields,
+  emptySleepFactors, emptySleepMorning, hasFactorDetail, hasMorningDetail,
+  sleepFactorPayload, sleepFactorsFromLog, sleepMorningFromLog, sleepMorningPayload,
+  type SleepFactorState, type SleepMorningState,
+} from "../components/sleepJournal";
 import { normalizeNumericText, optionalNumber } from "../lib/numbers";
 
 type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
@@ -147,6 +153,9 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   const [preMoods, setPreMoods] = useState<string[]>([]);
   const [preNote, setPreNote] = useState("");
   const [preTime, setPreTime] = useState("");
+  /* V1.1.8 detailed journal (all optional; quick entry unchanged) */
+  const [preFactors, setPreFactors] = useState<SleepFactorState>(emptySleepFactors);
+  const [showPreDetail, setShowPreDetail] = useState(false);
 
   /* ---- بعد خواب (بیداری) ---- */
   const [postQuality, setPostQuality] = useState<number | null>(null);
@@ -157,6 +166,10 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   const [awakenings, setAwakenings] = useState<AwakeningRow[]>([]);
   const [postNote, setPostNote] = useState("");
   const [postTime, setPostTime] = useState("");
+  const [postFactors, setPostFactors] = useState<SleepFactorState>(emptySleepFactors);
+  const [postMorning, setPostMorning] = useState<SleepMorningState>(emptySleepMorning);
+  const [showPostDetail, setShowPostDetail] = useState(false);
+  const [sleepRefreshKey, setSleepRefreshKey] = useState(0);
 
   /* ---- قبل غذا ---- */
   const [preSlot, setPreSlot] = useState<MealSlot>("lunch");
@@ -247,12 +260,12 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
 
 
   /* ---- اعمال پیش‌نویس / پاک‌کردن هر پرسشنامه (لغو ویرایش، C3) ---- */
-  const applyPreSleep = (d: any) => { setPreEnergy(scoreOrNull(d.preEnergy)); setPreStress(scoreOrNull(d.preStress)); setCaffeine(d.caffeine === true); setScreen(d.screen === true); setPreMoods(strArr(d.preMoods)); if (typeof d.preNote === "string") setPreNote(d.preNote); if (typeof d.preTime === "string") setPreTime(d.preTime); };
-  const applyPostSleep = (d: any) => { setPostQuality(scoreOrNull(d.postQuality)); setPostEnergy(scoreOrNull(d.postEnergy)); setPostStress(scoreOrNull(d.postStress)); setPostMoods(strArr(d.postMoods)); if (Array.isArray(d.dreams)) setDreams(withDreamIds(d.dreams)); if (Array.isArray(d.awakenings)) setAwakenings(withAwakeningIds(d.awakenings)); if (typeof d.postNote === "string") setPostNote(d.postNote); if (typeof d.postTime === "string") setPostTime(d.postTime); };
+  const applyPreSleep = (d: any) => { setPreEnergy(scoreOrNull(d.preEnergy)); setPreStress(scoreOrNull(d.preStress)); setCaffeine(d.caffeine === true); setScreen(d.screen === true); setPreMoods(strArr(d.preMoods)); if (typeof d.preNote === "string") setPreNote(d.preNote); if (typeof d.preTime === "string") setPreTime(d.preTime); if (d.preFactors && typeof d.preFactors === "object") { const f = { ...emptySleepFactors(), ...d.preFactors }; setPreFactors(f); if (hasFactorDetail(f)) setShowPreDetail(true); } };
+  const applyPostSleep = (d: any) => { setPostQuality(scoreOrNull(d.postQuality)); setPostEnergy(scoreOrNull(d.postEnergy)); setPostStress(scoreOrNull(d.postStress)); setPostMoods(strArr(d.postMoods)); if (Array.isArray(d.dreams)) setDreams(withDreamIds(d.dreams)); if (Array.isArray(d.awakenings)) setAwakenings(withAwakeningIds(d.awakenings)); if (typeof d.postNote === "string") setPostNote(d.postNote); if (typeof d.postTime === "string") setPostTime(d.postTime); if (d.postFactors && typeof d.postFactors === "object") setPostFactors({ ...emptySleepFactors(), ...d.postFactors }); if (d.postMorning && typeof d.postMorning === "object") { const m = { ...emptySleepMorning(), ...d.postMorning }; setPostMorning(m); if (hasMorningDetail(m)) setShowPostDetail(true); } };
   const applyPreMeal = (d: any) => { if (typeof d.preSlot === "string") setPreSlot(d.preSlot as MealSlot); if (typeof d.preMealName === "string") setPreMealName(d.preMealName); setHunger(scoreOrNull(d.hunger)); setPreMealEnergy(scoreOrNull(d.preMealEnergy)); if (typeof d.intention === "string") setIntention(d.intention); if (typeof d.preMealNote === "string") setPreMealNote(d.preMealNote); if (typeof d.preMealTime === "string") setPreMealTime(d.preMealTime); setHungerScore(score10OrNull(d.hungerScore)); setPreEmotions(strArr(d.preEmotions)); if (typeof d.eatingReason === "string") setEatingReason(d.eatingReason); setPreFoods(strArr(d.preFoods)); if (typeof d.prePortion === "string") setPrePortion(d.prePortion); };
   const applyPostMeal = (d: any) => { if (typeof d.postSlot === "string") setPostSlot(d.postSlot as MealSlot); if (typeof d.postMealName === "string") setPostMealName(d.postMealName); setFullness(scoreOrNull(d.fullness)); setAttention(scoreOrNull(d.attention)); setDistraction(scoreOrNull(d.distraction)); setSpeed(scoreOrNull(d.speed)); setSatisfaction(scoreOrNull(d.satisfaction)); setMealQuality(scoreOrNull(d.mealQuality)); setPostMealEnergy(scoreOrNull(d.postMealEnergy)); if (typeof d.postMealNote === "string") setPostMealNote(d.postMealNote); if (typeof d.postMealTime === "string") setPostMealTime(d.postMealTime); setMindfulness(score10OrNull(d.mindfulness)); if (typeof d.pace === "string") setPace(d.pace); setDistractionScore(score10OrNull(d.distractionScore)); setDistractionSources(strArr(d.distractionSources)); setBodyAwareness(score10OrNull(d.bodyAwareness)); if (typeof d.satietyState === "string") setSatietyState(d.satietyState); setEnjoyment(score10OrNull(d.enjoyment)); if (typeof d.postMood === "string") setPostMood(d.postMood); if (typeof d.noticedSatiety === "string") setNoticedSatiety(d.noticedSatiety); setSymptoms(strArr(d.symptoms)); setPostFoods(strArr(d.postFoods)); if (typeof d.postPortion === "string") setPostPortion(d.postPortion); };
-  const resetPreSleep = () => { setPreEnergy(null); setPreStress(null); setCaffeine(false); setScreen(false); setPreMoods([]); setPreNote(""); setPreTime(""); };
-  const resetPostSleep = () => { setPostQuality(null); setPostEnergy(null); setPostStress(null); setPostMoods([]); setDreams([]); setAwakenings([]); setPostNote(""); setPostTime(""); };
+  const resetPreSleep = () => { setPreEnergy(null); setPreStress(null); setCaffeine(false); setScreen(false); setPreMoods([]); setPreNote(""); setPreTime(""); setPreFactors(emptySleepFactors()); setShowPreDetail(false); };
+  const resetPostSleep = () => { setPostQuality(null); setPostEnergy(null); setPostStress(null); setPostMoods([]); setDreams([]); setAwakenings([]); setPostNote(""); setPostTime(""); setPostFactors(emptySleepFactors()); setPostMorning(emptySleepMorning()); setShowPostDetail(false); };
   const resetPreMeal = () => { setPreMealName(""); setHunger(null); setPreMealEnergy(null); setIntention(""); setPreMealNote(""); setPreMealTime(""); setHungerScore(null); setPreEmotions([]); setEatingReason(""); setPreFoods([]); setPrePortion(""); };
   const resetPostMeal = () => { setPostMealName(""); setFullness(null); setAttention(null); setDistraction(null); setSpeed(null); setSatisfaction(null); setMealQuality(null); setPostMealEnergy(null); setPostMealNote(""); setPostMealTime(""); setMindfulness(null); setPace(""); setDistractionScore(null); setDistractionSources([]); setBodyAwareness(null); setSatietyState(""); setEnjoyment(null); setPostMood(""); setNoticedSatiety(""); setSymptoms([]); setPostFoods([]); setPostPortion(""); };
   /** Cancel edit (C3): edited record values must not stay as a new entry.
@@ -272,14 +285,14 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
 
   /* ---- پیش‌نویس کامل هر پرسشنامه (در حالت ویرایش متوقف) ---- */
   const preSleepDraft = useFormDraft("checkin-pre-sleep",
-    { preEnergy, preStress, caffeine, screen, preMoods, preNote, preTime },
-    preEnergy !== null || preStress !== null || caffeine || screen || preMoods.length > 0 || preNote.trim() !== "" || preTime !== "",
+    { preEnergy, preStress, caffeine, screen, preMoods, preNote, preTime, preFactors },
+    preEnergy !== null || preStress !== null || caffeine || screen || preMoods.length > 0 || preNote.trim() !== "" || preTime !== "" || hasFactorDetail(preFactors),
     applyPreSleep,
     { paused: editingSleep?.type === "pre_sleep" });
 
   const postSleepDraft = useFormDraft("checkin-post-sleep",
-    { postQuality, postEnergy, postStress, postMoods, dreams, awakenings, postNote, postTime },
-    postQuality !== null || postEnergy !== null || postStress !== null || postMoods.length > 0 || dreams.length > 0 || awakenings.length > 0 || postNote.trim() !== "" || postTime !== "",
+    { postQuality, postEnergy, postStress, postMoods, dreams, awakenings, postNote, postTime, postFactors, postMorning },
+    postQuality !== null || postEnergy !== null || postStress !== null || postMoods.length > 0 || dreams.length > 0 || awakenings.length > 0 || postNote.trim() !== "" || postTime !== "" || hasFactorDetail(postFactors) || hasMorningDetail(postMorning),
     applyPostSleep,
     { paused: editingSleep?.type === "post_sleep" });
 
@@ -321,12 +334,16 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
       if (!mins.ok) return onToast(mins.error, true);
       cleanAwakenings.push({ time: a.time || null, duration_minutes: mins.value, note: a.note.trim() });
     }
+    // V1.1.8 detailed journal payload (optional; validated numbers).
+    const factorResult = sleepFactorPayload(sleepMode === "pre_sleep" ? preFactors : postFactors);
+    if (!factorResult.ok) return onToast(factorResult.error, true);
     // فقط فیلدهای همان لحظه؛ رویا/بیداری هرگز روی قبل خواب نمی‌نشینند.
     const payload: Record<string, unknown> = sleepMode === "pre_sleep"
-      ? { energy_level: preEnergy, stress_level: preStress, caffeine_before: caffeine, screen_before: screen, mood_tags: preMoods, note: preNote.trim(), ...tsPayload(preTime) }
+      ? { energy_level: preEnergy, stress_level: preStress, caffeine_before: caffeine, screen_before: screen, mood_tags: preMoods, note: preNote.trim(), ...factorResult.payload, ...tsPayload(preTime) }
       : { quality_score: postQuality, energy_level: postEnergy, stress_level: postStress, mood_tags: postMoods,
           wake_count: cleanAwakenings.length > 0 ? cleanAwakenings.length : null,
-          dreams: cleanDreams, awakenings: cleanAwakenings, note: postNote.trim(), ...tsPayload(postTime) };
+          dreams: cleanDreams, awakenings: cleanAwakenings, note: postNote.trim(),
+          ...factorResult.payload, ...sleepMorningPayload(postMorning), ...tsPayload(postTime) };
     setSaving(true);
     try {
       const res = editingSleep
@@ -339,6 +356,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
       setEditingSleep(null);
       if (wasQueued(res)) onToast("آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند");
       else onToast(wasEditing ? "ویرایش خواب ذخیره شد" : sleepMode === "pre_sleep" ? "چک‌این قبل خواب ثبت شد" : `چک‌این بیداری ثبت شد${res.duration_minutes ? ` (${formatDuration(res.duration_minutes)})` : ""}`);
+      setSleepRefreshKey((k) => k + 1);
       await loadSleep();
     } catch (err) {
       haptic("error");
@@ -375,7 +393,11 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     if (s.type === "pre_sleep") {
       setPreEnergy(s.energy_level); setPreStress(s.stress_level); setCaffeine(!!s.caffeine_before);
       setScreen(!!s.screen_before); setPreMoods(s.mood_tags ?? []); setPreNote(s.note ?? ""); setPreTime(datetimeLocalValue(s.timestamp));
+      const f = sleepFactorsFromLog(s); setPreFactors(f); setShowPreDetail(hasFactorDetail(f));
     } else {
+      const f = sleepFactorsFromLog(s); setPostFactors(f);
+      const m = sleepMorningFromLog(s); setPostMorning(m);
+      setShowPostDetail(hasFactorDetail(f) || hasMorningDetail(m));
       setPostQuality(s.quality_score); setPostEnergy(s.energy_level); setPostStress(s.stress_level);
       setPostMoods(s.mood_tags ?? []); setPostNote(s.note ?? ""); setPostTime(datetimeLocalValue(s.timestamp));
       setDreams(s.dreams?.length ? withDreamIds(s.dreams)
@@ -542,6 +564,15 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <Field label="نیت / یادداشت کوتاه">
                 <input className="input-base" placeholder="مثلاً فردا ۷ بیدار می‌شم" value={preNote} onChange={(e) => setPreNote(e.target.value)} />
               </Field>
+              <button type="button" aria-expanded={showPreDetail} onClick={() => setShowPreDetail(!showPreDetail)}
+                className="w-full min-h-11 rounded-xl border border-zinc-700 text-zinc-100 text-xs font-bold">
+                {showPreDetail ? "بستن جزئیات عامل‌های امشب" : "جزئیات بیشتر: عامل‌های امشب (اختیاری)"}
+              </button>
+              {showPreDetail && (
+                <div className="border-t border-zinc-800 pt-3">
+                  <SleepFactorFields value={preFactors} onChange={setPreFactors} />
+                </div>
+              )}
               <CustomTime value={preTime} onChange={setPreTime} />
               <DraftIndicator dirty={preSleepDraft.dirty} restored={preSleepDraft.restored} />
               {submitRow("ثبت قبل خواب", "primary", submitSleep, editingSleep?.type === "pre_sleep", cancelSleepEdit)}
@@ -615,13 +646,28 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <Field label="یادداشت بیداری">
                 <input className="input-base" placeholder="اختیاری" value={postNote} onChange={(e) => setPostNote(e.target.value)} />
               </Field>
+              <button type="button" aria-expanded={showPostDetail} onClick={() => setShowPostDetail(!showPostDetail)}
+                className="w-full min-h-11 rounded-xl border border-zinc-700 text-zinc-100 text-xs font-bold">
+                {showPostDetail ? "بستن جزئیات خواب و وضعیت صبح" : "جزئیات بیشتر: ساعت‌ها، کیفیت ۱ تا ۱۰ و وضعیت صبح (اختیاری)"}
+              </button>
+              {showPostDetail && (
+                <div className="border-t border-zinc-800 pt-3 space-y-4">
+                  <SleepMorningFields value={postMorning} onChange={setPostMorning} />
+                  <div className="border-t border-zinc-800 pt-3">
+                    <div className="text-xs font-semibold text-zinc-200 mb-2">عامل‌های دیشب (اگر قبل خواب ثبت نشده)</div>
+                    <SleepFactorFields value={postFactors} onChange={setPostFactors} />
+                  </div>
+                </div>
+              )}
               <CustomTime value={postTime} onChange={setPostTime} />
               <DraftIndicator dirty={postSleepDraft.dirty} restored={postSleepDraft.restored} />
               {submitRow("ثبت بیداری", "sky", submitSleep, editingSleep?.type === "post_sleep", cancelSleepEdit)}
             </div>
           )}
 
-          <SleepInsights logs={sleepLogs} onToast={onToast} onChanged={() => loadSleep()} />
+          <SleepAnalyticsPanel onToast={onToast} refreshKey={sleepRefreshKey}
+            onEditLog={(id) => { const rec = sleepLogs.find((x) => x.id === id); if (rec) editSleep(rec); else onToast("این رکورد در فهرست فعلی نیست؛ از تاریخچه پایین پیداش کن", true); }} />
+          <SleepInsights logs={sleepLogs} onToast={onToast} onChanged={() => { setSleepRefreshKey((k) => k + 1); void loadSleep(); }} />
           <div className="space-y-2">
             <SectionTitle>آخرین لاگ‌های خواب</SectionTitle>
             {sleepState.loading && sleepLogs.length === 0 ? <Skeleton rows={3} />
@@ -639,8 +685,11 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
                     <div className="text-xs text-zinc-300 mt-1 tabular-nums leading-6">
                       انرژی: {s.energy_level ?? "—"}/5 • استرس: {s.stress_level ?? "—"}/5
                       {s.quality_score ? ` • کیفیت: ${s.quality_score}/5` : ""}
+                      {s.quality_overall_score ? ` • کیفیت کلی: ${s.quality_overall_score}/10` : ""}
                       {s.duration_minutes ? ` • مدت: ${formatDuration(s.duration_minutes)}` : ""}
-                      {s.wake_count ? ` • بیداری: ${s.wake_count}` : ""}
+                      {s.efficiency_pct ? ` • بازده: ${s.efficiency_pct}٪` : ""}
+                      {s.awakenings_count ? ` • بیداری: ${s.awakenings_count}` : s.wake_count ? ` • بیداری: ${s.wake_count}` : ""}
+                      {s.awakenings_total_minutes ? ` (${s.awakenings_total_minutes} دقیقه)` : ""}
                     </div>
                     {(s.dreams?.length ? s.dreams.map((d) => d.text).filter(Boolean).join("؛ ") : s.dream_text) && (
                       <div className="text-xs text-zinc-400 mt-0.5 leading-6">رویا: {s.dreams?.length ? s.dreams.map((d) => d.text).filter(Boolean).join("؛ ") : s.dream_text}</div>

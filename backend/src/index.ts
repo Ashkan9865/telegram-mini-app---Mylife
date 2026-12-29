@@ -78,6 +78,7 @@ import {
 } from "./routes/emotion.ts";
 import { restoreResource } from "./routes/restore.ts";
 import { createSleep, deleteSleep, listSleep, updateSleep } from "./routes/sleep.ts";
+import { getSleepAnalytics } from "./routes/sleepAnalytics.ts";
 import {
   createTask,
   deleteTask,
@@ -154,7 +155,7 @@ export default {
 
     // Public health check (no sensitive data)
     if (pathname === "/health" && method === "GET") {
-      return jsonResponse({ ok: true, service: "life-tracker-api", version: "2.0.0" }, cors);
+      return jsonResponse({ ok: true, service: "life-tracker-api", version: "1.1.8", previous_version: "1.1.7" }, cors);
     }
 
     // Telegram Bot Webhook (protected by X-Telegram-Bot-Api-Secret-Token + user allowlist)
@@ -365,6 +366,9 @@ export default {
             cors,
             201
           );
+        }
+        if (pathname === "/api/sleep/analytics" && method === "GET") {
+          return jsonResponse(await getSleepAnalytics(request, env, tz), cors);
         }
         if (pathname === "/api/sleep/stats" && method === "GET") {
           return jsonResponse(await getSleepStats(request, env, tz), cors);

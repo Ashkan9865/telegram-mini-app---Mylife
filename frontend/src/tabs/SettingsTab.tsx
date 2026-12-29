@@ -5,6 +5,7 @@ import { DEFAULT_TIMEZONE, getAppTimezone, setAppTimezone } from "../lib/format"
 import { LiveClock, SectionTitle } from "../components/ui";
 import { CheckinReminderSettings } from "../components/healthPanels";
 import { BackupPanel } from "../components/backupSearch";
+import { APP_VERSION, PREVIOUS_APP_VERSION } from "../lib/version";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -166,6 +167,14 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
       <p className="text-[11px] text-zinc-400 leading-5">
         پیش‌فرض سطح ۲ است: فقط برچسب و آمار، نه متن خام. سطح ۳ متن کامل می‌فرستد و قبل از هر تحلیل،
         در بخش گزارش‌ها پیش‌نمایش و تأیید می‌خواهد.
+      </p>
+    </div>
+
+    <div className="glass p-4 space-y-1">
+      <SectionTitle>نسخه برنامه</SectionTitle>
+      <p className="text-xs text-zinc-300 leading-6">
+        نسخه فعلی: <b dir="ltr" className="tabular-nums">V{APP_VERSION}</b> (ژورنال خواب)
+        {" • "}نسخه قبلی: <span dir="ltr" className="tabular-nums">V{PREVIOUS_APP_VERSION}</span> (فاز ۱۷، ژورنال غذا)
       </p>
     </div>
 

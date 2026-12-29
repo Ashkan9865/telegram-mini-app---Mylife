@@ -36,6 +36,48 @@ export interface SleepLog {
   sleep_kind?: "night" | "nap";
   started_at?: string | null;
   ended_at?: string | null;
+  latency_minutes?: number | null;
+  time_in_bed_minutes?: number | null;
+  // V1.1.8 sleep journal (all optional; null = not recorded, never zero)
+  bedtime_at?: string | null;
+  sleep_onset_at?: string | null;
+  wake_at?: string | null;
+  out_of_bed_at?: string | null;
+  sleep_timezone?: string | null;
+  quality_overall_score?: number | null;
+  quality_satisfaction_score?: number | null;
+  restfulness_score?: number | null;
+  morning_energy_score?: number | null;
+  morning_sleepiness_score?: number | null;
+  physical_fatigue_score?: number | null;
+  mental_fatigue_score?: number | null;
+  concentration_score?: number | null;
+  morning_mood_score?: number | null;
+  motivation_score?: number | null;
+  caffeine_mg?: number | null;
+  caffeine_last_at?: string | null;
+  alcohol_units?: number | null;
+  alcohol_last_at?: string | null;
+  exercise_minutes?: number | null;
+  exercise_last_at?: string | null;
+  exercise_intensity_score?: number | null;
+  nap_minutes_daytime?: number | null;
+  stress_score?: number | null;
+  evening_mood_score?: number | null;
+  screen_minutes_before_bed?: number | null;
+  last_meal_at?: string | null;
+  last_meal_note?: string;
+  medication_status?: string;
+  medications?: string[];
+  medication_note?: string;
+  environment_noise?: string;
+  environment_light?: string;
+  environment_temperature?: string;
+  environment_note?: string;
+  factors_note?: string;
+  efficiency_pct?: number | null;
+  awakenings_count?: number | null;
+  awakenings_total_minutes?: number | null;
   note: string;
 }
 
@@ -198,6 +240,7 @@ export interface FinanceLog {
   amount: number;
   payment_method: string;
   note: string;
+  is_transfer?: boolean;
 }
 
 export interface TodaySummary {

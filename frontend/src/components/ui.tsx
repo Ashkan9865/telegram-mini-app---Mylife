@@ -576,8 +576,10 @@ export function JalaliDateInput({ value, onChange, withTime = false, ariaLabel }
 }
 
 /** 0–10 slider, null = not answered (never a fake default). */
-export function Slider10({ label, value, onChange, lowLabel, highLabel }: {
+export function Slider10({ label, value, onChange, lowLabel, highLabel, min = 0 }: {
   label: string; value: number | null; onChange: (v: number | null) => void; lowLabel?: string; highLabel?: string;
+  /** Sleep journal scores are 1-10 (min=1); food scores stay 0-10. */
+  min?: 0 | 1;
 }) {
   return (
     <div className="space-y-1.5">
@@ -585,13 +587,13 @@ export function Slider10({ label, value, onChange, lowLabel, highLabel }: {
         <span>{label}</span>
         <span className="tabular-nums font-semibold">{value === null ? "ثبت نشده" : `${value} از ۱۰`}</span>
       </div>
-      <input type="range" min={0} max={10} step={1} dir="ltr" aria-label={label}
-        className="w-full accent-indigo-500 min-h-11" value={value ?? 5}
+      <input type="range" min={min} max={10} step={1} dir="ltr" aria-label={label}
+        className="w-full accent-indigo-500 min-h-11" value={value ?? (min === 1 ? 5 : 5)}
         onChange={(e) => onChange(Number(e.target.value))} />
       <div className="flex justify-between text-[11px] text-zinc-400">
         <span>{highLabel || "۱۰"}</span>
         {value !== null && <button type="button" onClick={() => onChange(null)} className="min-h-11 px-2 text-zinc-300 font-semibold">پاک‌کردن</button>}
-        <span>{lowLabel || "۰"}</span>
+        <span>{lowLabel || (min === 1 ? "۱" : "۰")}</span>
       </div>
     </div>
   );

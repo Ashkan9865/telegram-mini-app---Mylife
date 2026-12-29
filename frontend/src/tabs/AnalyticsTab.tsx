@@ -6,6 +6,7 @@ import { BarChart, Sparkline, type ChartPoint } from "../components/charts";
 import { dayLabel, dayLabelGregorian, lastNDates, sum, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
 import { SectionTitle, SubmitButton } from "../components/ui";
+import { SleepAnalyticsPanel } from "../components/sleepJournal";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -357,6 +358,7 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
           <BarChart points={chartData?.spending ?? []} color="#F59E0B" format={(v) => formatMoney(v, "IRT")} />
         </div>
       </div>
+      <SleepAnalyticsPanel onToast={onToast} />
       {/* Gemini AI Pattern-Mining Panel */}
       <div className="card p-4 space-y-3 border-indigo-500/30">
         <SectionTitle

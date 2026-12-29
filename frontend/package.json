@@ -1,6 +1,6 @@
 {
   "name": "life-tracker-frontend",
-  "version": "2.0.0",
+  "version": "1.1.8",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/queuePolicy.test.ts tests/numbers.test.ts tests/positionRisk.test.ts tests/jalali.test.ts"
+    "test": "node --test tests/queuePolicy.test.ts tests/numbers.test.ts tests/positionRisk.test.ts tests/jalali.test.ts tests/sleepJournal.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.487.0",

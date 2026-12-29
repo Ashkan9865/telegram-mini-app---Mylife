@@ -277,34 +277,15 @@ function MedPlanSheet({ kind, item, onToast, onClose, onSaved }: {
   );
 }
 
-/** Sleep efficiency / regularity / nap / reminder setting from sleep logs. */
+/**
+ * Nap logging only (V1.1.8): efficiency/regularity now come from the
+ * server sleep-journal analytics (SleepAnalyticsPanel) — the old local
+ * estimate used device time and treated missing awakenings as zero.
+ */
 export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; onToast: Toast; onChanged: () => void }) {
   const [napStart, setNapStart] = useState(() => datetimeLocalValue(new Date(Date.now() - 30 * 60000)));
   const [napEnd, setNapEnd] = useState(() => datetimeLocalValue());
   const [saving, setSaving] = useState(false);
-
-  const stats = useMemo(() => {
-    const isNap = (s: SleepLog) => s.sleep_kind === "nap" || (s.note || "").includes("چرت");
-    const posts = logs.filter((s) => s.type === "post_sleep" && s.duration_minutes && !isNap(s));
-    const pres = logs.filter((s) => s.type === "pre_sleep");
-    // Efficiency: asleep / time-in-bed, awake minutes from awakenings when present.
-    const effs: number[] = [];
-    for (const p of posts as (SleepLog & { awakenings?: { duration_minutes?: number | null }[] })[]) {
-      const awake = (p.awakenings ?? []).reduce((s, a) => s + (a.duration_minutes ?? 0), 0);
-      const inBed = (p.duration_minutes ?? 0) + awake;
-      if (inBed > 0) effs.push(Math.min(100, ((p.duration_minutes ?? 0) / inBed) * 100));
-    }
-    const toMins = (ts: string) => { const d = new Date(ts); return d.getHours() * 60 + d.getMinutes(); };
-    const bed = pres.map((s) => { const m = toMins(s.timestamp); return m < 720 ? m + 1440 : m; });
-    const wake = posts.map((s) => toMins(s.timestamp));
-    const fmtClock = (m: number | null) => m === null ? "—" : `${String(Math.floor((m % 1440) / 60)).padStart(2, "0")}:${String(Math.round(m % 60)).padStart(2, "0")}`;
-    return {
-      efficiency: avg(effs), effN: effs.length,
-      bedAvg: avg(bed), bedSd: stddev(bed), wakeAvg: avg(wake), wakeSd: stddev(wake),
-      durationAvg: avg(posts.map((s) => s.duration_minutes!)), fmtClock,
-      naps: logs.filter(isNap).length,
-    };
-  }, [logs]);
 
   async function postNap(payload: Record<string, unknown>, label: string) {
     setSaving(true);
@@ -337,26 +318,11 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
     .filter((s) => s.sleep_kind === "nap" || (s.note || "").includes("چرت"))
     .slice(0, 5);
 
-  const cell = (label: string, value: string, hint?: string) => (
-    <div className="glass-row rounded-2xl p-2.5 text-center">
-      <div className="text-[11px] text-zinc-400">{label}</div>
-      <div dir="ltr" className="text-sm font-bold tabular-nums mt-0.5">{value}</div>
-      {hint && <div className="text-[10px] text-zinc-400">{hint}</div>}
-    </div>
-  );
   return (
     <div className="card p-4 space-y-3">
-      <SectionTitle>کیفیت و نظم خواب</SectionTitle>
-      <div className="grid grid-cols-3 gap-2">
-        {cell("بازده خواب", stats.efficiency === null ? "—" : `${formatNum(stats.efficiency, 0)}٪`, stats.effN ? `از ${stats.effN} شب` : "بیداری وسط خواب ثبت نشده")}
-        {cell("میانگین مدت", stats.durationAvg === null ? "—" : formatDuration(Math.round(stats.durationAvg)))}
-        {cell("چرت‌های ثبت‌شده", String(stats.naps))}
-        {cell("میانگین خوابیدن", stats.fmtClock(stats.bedAvg), stats.bedSd === null ? undefined : `پراکندگی ±${formatNum(stats.bedSd, 0)} دقیقه`)}
-        {cell("میانگین بیداری", stats.fmtClock(stats.wakeAvg), stats.wakeSd === null ? undefined : `پراکندگی ±${formatNum(stats.wakeSd, 0)} دقیقه`)}
-        {cell("نظم خواب", stats.bedSd === null && stats.wakeSd === null ? "—" : formatNum(100 - Math.min(100, ((stats.bedSd ?? 0) + (stats.wakeSd ?? 0)) / 2), 0), "۱۰۰ = کاملاً منظم")}
-      </div>
-      <div className="space-y-2 border-t border-zinc-800 pt-3">
-        <div className="text-xs font-medium text-zinc-300">ثبت چرت — با ساعت شروع و پایان</div>
+      <SectionTitle>ثبت چرت</SectionTitle>
+      <div className="space-y-2">
+        <div className="text-xs font-medium text-zinc-300">با ساعت شروع و پایان</div>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="چرت سریع، پایانش الان">
           {[20, 30, 45, 60, 90].map((m) => (
             <button key={m} type="button" disabled={saving} onClick={() => quickNap(m)}

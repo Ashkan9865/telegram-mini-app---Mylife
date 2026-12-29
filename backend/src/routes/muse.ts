@@ -252,6 +252,8 @@ async function museMorningCheckin(request: Request, env: Env, tz: string) {
   }
   // sleep_logs.energy_level is a 1-5 score; keep the exact 0-10 value (and
   // the reported times) in the note so nothing is silently rounded away.
+  // V1.1.8: an integer 1-10 energy also lands in morning_energy_score and
+  // wake_at is stored structurally.
   const energyLevel = Math.min(5, Math.max(1, Math.round(body.energy / 2)));
   const noteLines = [
     `[Muse morning check-in] energy ${body.energy}/10`,
@@ -267,6 +269,10 @@ async function museMorningCheckin(request: Request, env: Env, tz: string) {
       timestamp: wakeAt,
       energy_level: energyLevel,
       ...(durationMinutes !== undefined ? { duration_minutes: durationMinutes } : {}),
+      ...(body.wake_at ? { wake_at: body.wake_at } : {}),
+      ...(Number.isInteger(body.energy) && body.energy >= 1 && body.energy <= 10
+        ? { morning_energy_score: body.energy }
+        : {}),
       note: noteLines.join("\n").slice(0, 1000),
     }),
   });

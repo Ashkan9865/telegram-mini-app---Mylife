@@ -247,7 +247,7 @@ export async function getMealInsights(request: Request, env: Env, tz: string) {
   const from = toLocalDate(new Date(Date.now() - (days - 1) * 86400000).toISOString(), tz);
   const [meals, sleeps, emotions] = await Promise.all([
     env.DB.prepare("SELECT * FROM meal_logs WHERE deleted_at IS NULL AND local_date >= ? ORDER BY timestamp ASC").bind(from).all<Record<string, unknown>>(),
-    env.DB.prepare("SELECT local_date, duration_minutes, quality_score, stress_level FROM sleep_logs WHERE deleted_at IS NULL AND type = 'post_sleep' AND local_date >= ?").bind(from).all<Record<string, unknown>>(),
+    env.DB.prepare("SELECT local_date, duration_minutes, quality_score, quality_overall_score, stress_level, stress_score FROM sleep_logs WHERE deleted_at IS NULL AND type = 'post_sleep' AND local_date >= ?").bind(from).all<Record<string, unknown>>(),
     env.DB.prepare("SELECT local_date, mood_score FROM emotion_journal_entries WHERE deleted_at IS NULL AND local_date >= ?").bind(from).all<Record<string, unknown>>().catch(() => ({ results: [] as Record<string, unknown>[] })),
   ]);
   const rows = meals.results;
@@ -269,13 +269,21 @@ export async function getMealInsights(request: Request, env: Env, tz: string) {
     body_awareness: avgOf(rs.map((r) => r.body_awareness_score as number)),
     enjoyment: avgOf(rs.map((r) => r.enjoyment_score as number)),
   }));
+  // Temporal direction (V1.1.8 fix): a post_sleep row is dated by the
+  // wake-up morning D, so it precedes meals of day D itself — not D+1.
+  // (The old code looked up D-1, pairing meals with the night before last.)
   const sleepByDate = new Map(sleeps.results.map((r) => [String(r.local_date), r]));
-  const prevDate = (d: string) => new Date(new Date(`${d}T12:00:00Z`).getTime() - 86400000).toISOString().slice(0, 10);
+  const qualityOf = (r: Record<string, unknown> | undefined) =>
+    typeof r?.quality_overall_score === "number"
+      ? r.quality_overall_score
+      : typeof r?.quality_score === "number"
+        ? r.quality_score * 2
+        : null;
   const pair = (xs: [unknown, unknown][]) => xs.filter((p): p is [number, number] => typeof p[0] === "number" && typeof p[1] === "number");
   const correlations = {
-    sleep_duration_hunger: pearson(pair(pre.map((r) => [sleepByDate.get(prevDate(String(r.local_date)))?.duration_minutes, r.hunger_score]))),
-    sleep_quality_mindfulness: pearson(pair(post.map((r) => [sleepByDate.get(prevDate(String(r.local_date)))?.quality_score, r.mindfulness_score]))),
-    sleep_duration_distraction: pearson(pair(post.map((r) => [sleepByDate.get(prevDate(String(r.local_date)))?.duration_minutes, r.distraction_score]))),
+    sleep_duration_hunger: pearson(pair(pre.map((r) => [sleepByDate.get(String(r.local_date))?.duration_minutes, r.hunger_score]))),
+    sleep_quality_mindfulness: pearson(pair(post.map((r) => [qualityOf(sleepByDate.get(String(r.local_date))), r.mindfulness_score]))),
+    sleep_duration_distraction: pearson(pair(post.map((r) => [sleepByDate.get(String(r.local_date))?.duration_minutes, r.distraction_score]))),
     stress_pace: pearson(pair(post.map((r) => [sleepByDate.get(String(r.local_date))?.stress_level, paceScore(r.eating_pace)]))),
     emotion_mood_enjoyment: pearson(pair(post.map((r) => [emotions.results.find((e) => e.local_date === r.local_date)?.mood_score, r.enjoyment_score]))),
   };

@@ -5,6 +5,8 @@ import { hasNonLatinDigits, normalizeDateTimeStrings, normalizeDigits, parseLoca
 
 const scoreSchema = z.number().int().min(1).max(5);
 const score10Schema = z.number().int().min(0).max(10);
+/** Sleep journal 1-10 scores (V1.1.8): 1 is the floor, null = not recorded. */
+const score1to10Schema = z.number().int().min(1).max(10);
 
 
 const isoDateSchema = z
@@ -226,7 +228,99 @@ export const awakeningSchema = z
 export type DreamInput = z.infer<typeof dreamSchema>;
 export type AwakeningInput = z.infer<typeof awakeningSchema>;
 
+
+/**
+ * Sleep journal fields (V1.1.8). All optional; null/'' = not recorded
+ * (never zero). Factors are accepted on both pre and post (evening entry
+ * or morning recall; post wins when merging a session). Quality/morning
+ * scores and onset/wake/out-of-bed are post-only and nulled on pre.
+ * bedtime_at is accepted on both. Explicit 0 for caffeine_mg /
+ * alcohol_units / exercise_minutes / nap_minutes_daytime /
+ * screen_minutes_before_bed means "none", distinct from missing.
+ */
+const sleepJournalFields = {
+  bedtime_at: isoDateTimeSchema.optional().nullable(),
+  sleep_onset_at: isoDateTimeSchema.optional().nullable(),
+  wake_at: isoDateTimeSchema.optional().nullable(),
+  out_of_bed_at: isoDateTimeSchema.optional().nullable(),
+  sleep_timezone: timezoneSchema.optional().nullable(),
+  // Quality 1-10, separate dimensions (post only)
+  quality_overall_score: score1to10Schema.optional().nullable(),
+  quality_satisfaction_score: score1to10Schema.optional().nullable(),
+  restfulness_score: score1to10Schema.optional().nullable(),
+  morning_energy_score: score1to10Schema.optional().nullable(),
+  // Morning condition 1-10 (post only; energy is morning_energy_score)
+  morning_sleepiness_score: score1to10Schema.optional().nullable(),
+  physical_fatigue_score: score1to10Schema.optional().nullable(),
+  mental_fatigue_score: score1to10Schema.optional().nullable(),
+  concentration_score: score1to10Schema.optional().nullable(),
+  morning_mood_score: score1to10Schema.optional().nullable(),
+  motivation_score: score1to10Schema.optional().nullable(),
+  // Evening factors (pre or post recall)
+  caffeine_mg: z.number().min(0).max(2000).optional().nullable(),
+  caffeine_last_at: isoDateTimeSchema.optional().nullable(),
+  alcohol_units: z.number().min(0).max(30).optional().nullable(),
+  alcohol_last_at: isoDateTimeSchema.optional().nullable(),
+  exercise_minutes: z.number().int().min(0).max(1440).optional().nullable(),
+  exercise_last_at: isoDateTimeSchema.optional().nullable(),
+  exercise_intensity_score: score1to10Schema.optional().nullable(),
+  nap_minutes_daytime: z.number().int().min(0).max(720).optional().nullable(),
+  stress_score: score1to10Schema.optional().nullable(),
+  evening_mood_score: score1to10Schema.optional().nullable(),
+  screen_minutes_before_bed: z.number().int().min(0).max(1440).optional().nullable(),
+  last_meal_at: isoDateTimeSchema.optional().nullable(),
+  last_meal_note: z.string().max(300).default(""),
+  medication_status: z.enum(["", "none", "taken"]).default(""),
+  medications: z.array(z.string().trim().min(1).max(80)).max(20).default([]),
+  medication_note: z.string().max(500).default(""),
+  environment_noise: z.enum(["", "quiet", "moderate", "noisy"]).default(""),
+  environment_light: z.enum(["", "dark", "dim", "bright"]).default(""),
+  environment_temperature: z.enum(["", "cold", "comfortable", "warm", "hot"]).default(""),
+  environment_note: z.string().max(500).default(""),
+  factors_note: z.string().max(1000).default(""),
+};
+export const SLEEP_JOURNAL_KEYS = Object.keys(sleepJournalFields) as (keyof typeof sleepJournalFields)[];
+const SLEEP_POST_ONLY_JOURNAL_KEYS = [
+  "sleep_onset_at", "wake_at", "out_of_bed_at",
+  "quality_overall_score", "quality_satisfaction_score", "restfulness_score",
+  "morning_energy_score", "morning_sleepiness_score", "physical_fatigue_score",
+  "mental_fatigue_score", "concentration_score", "morning_mood_score",
+  "motivation_score",
+] as const;
+
+/** Ordered-timestamp sanity for a sleep session (cross-midnight is fine:
+ *  these are absolute UTC instants, so order is plain comparison). */
+function checkSleepTimestampOrder(
+  body: Record<string, unknown>,
+  ctx: z.RefinementCtx
+) {
+  const chain: [string, string][] = [
+    ["bedtime_at", "sleep_onset_at"],
+    ["sleep_onset_at", "wake_at"],
+    ["wake_at", "out_of_bed_at"],
+    ["bedtime_at", "wake_at"],
+    ["bedtime_at", "out_of_bed_at"],
+  ];
+  for (const [a, b] of chain) {
+    const va = body[a] as string | null | undefined;
+    const vb = body[b] as string | null | undefined;
+    if (va && vb && Date.parse(vb) < Date.parse(va)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [b],
+        message: `زمان ${b} نمی‌تواند قبل از ${a} باشد`,
+      });
+    }
+  }
+  const bed = body.bedtime_at as string | null | undefined;
+  const out = body.out_of_bed_at as string | null | undefined;
+  if (bed && out && Date.parse(out) - Date.parse(bed) > 24 * 3600000) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["out_of_bed_at"], message: "فاصله رفتن به تخت تا بیرون‌آمدن بیش از ۲۴ ساعت است" });
+  }
+}
+
 const sleepFields = {
+  ...sleepJournalFields,
   pair_id: z.string().max(80).optional(),
   timestamp: isoDateTimeSchema.optional(),
   energy_level: scoreSchema.optional().nullable(),
@@ -254,6 +348,7 @@ export const createSleepSchema = z
   .object({ type: z.enum(["pre_sleep", "post_sleep"]), ...sleepFields })
   .strict()
   .superRefine((body, ctx) => {
+    checkSleepTimestampOrder(body as unknown as Record<string, unknown>, ctx);
     if (body.type === "pre_sleep") {
       if (body.dreams && body.dreams.length > 0) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["dreams"], message: "رویا فقط در ثبت بعد از خواب قابل ثبت است" });
@@ -282,14 +377,37 @@ export function normalizeSleepFields(body: CreateSleepBody) {
         ? [{ time: null, duration_minutes: null, note: body.awakenings_note }]
         : [])
     : [];
+  const journal: Record<string, unknown> = {};
+  for (const k of SLEEP_JOURNAL_KEYS) {
+    const v = (body as unknown as Record<string, unknown>)[k];
+    if (!isPost && (SLEEP_POST_ONLY_JOURNAL_KEYS as readonly string[]).includes(k)) {
+      journal[k] = null;
+    } else if (k === "medications") {
+      journal[k] = Array.isArray(v) ? v : [];
+    } else {
+      journal[k] = v ?? (typeof v === "string" ? "" : null);
+    }
+  }
+  // Legacy booleans stay in sync with structured factors on pre rows.
+  const caffeineBefore = isPost
+    ? false
+    : body.caffeine_before ||
+      (typeof journal.caffeine_mg === "number" && journal.caffeine_mg > 0) ||
+      Boolean(journal.caffeine_last_at);
+  const screenBefore = isPost
+    ? false
+    : body.screen_before ||
+      (typeof journal.screen_minutes_before_bed === "number" &&
+        journal.screen_minutes_before_bed > 0);
   return {
+    ...journal,
     energy_level: body.energy_level ?? null,
     stress_level: body.stress_level ?? null,
     quality_score: isPost ? (body.quality_score ?? null) : null,
     duration_minutes: isPost ? (body.duration_minutes ?? null) : null,
     wake_count: isPost ? (body.wake_count ?? null) : null,
-    caffeine_before: isPost ? false : body.caffeine_before,
-    screen_before: isPost ? false : body.screen_before,
+    caffeine_before: caffeineBefore,
+    screen_before: screenBefore,
     mood_tags: body.mood_tags,
     // Legacy columns mirror the first dream / joined notes for old readers.
     dream_text: isPost ? (dreams[0]?.text ?? "") : "",
@@ -303,8 +421,17 @@ export function normalizeSleepFields(body: CreateSleepBody) {
   };
 }
 
+const sleepJournalUpdateFields = Object.fromEntries(
+  Object.entries(sleepJournalFields).map(([k, v]) => [
+    k,
+    // Strip create-time defaults: on PATCH, absent must mean untouched.
+    ((v as z.ZodDefault<z.ZodTypeAny>).removeDefault?.() ?? v).optional(),
+  ])
+) as { [K in keyof typeof sleepJournalFields]: z.ZodOptional<(typeof sleepJournalFields)[K]> };
+
 export const updateSleepSchema = z
   .object({
+    ...sleepJournalUpdateFields,
     timestamp: isoDateTimeSchema.optional(),
     energy_level: scoreSchema.optional().nullable(),
     stress_level: scoreSchema.optional().nullable(),
@@ -325,7 +452,10 @@ export const updateSleepSchema = z
     awakenings: z.array(awakeningSchema).max(30).optional(),
     note: z.string().max(1000).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((body, ctx) =>
+    checkSleepTimestampOrder(body as unknown as Record<string, unknown>, ctx)
+  );
 
 export type UpdateSleepBody = z.infer<typeof updateSleepSchema>;
 
