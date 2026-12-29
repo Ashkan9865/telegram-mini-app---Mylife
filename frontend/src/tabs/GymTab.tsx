@@ -7,6 +7,7 @@ import { useFormDraft } from "../lib/draft";
 import type { WorkoutExercise, WorkoutSession } from "../types";
 import { BottomSheet, JalaliDateInput, ScorePicker, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { GymInsights } from "../components/activityGymPanels";
+import { GymWeeklyPlan } from "../components/gymWeeklyPlan";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 import { SectionSettings } from "../components/SectionSettings";
 
@@ -386,6 +387,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
       <SectionSettings title="باشگاه" onToast={onToast} onChanged={load}
         groups={[{title:`حرکات ${gymNames.push}`,source:"app",kind:"exercise_push"},{title:`حرکات ${gymNames.pull}`,source:"app",kind:"exercise_pull"},{title:`حرکات ${gymNames.legs}`,source:"app",kind:"exercise_legs"}]}
         defaults={[{key:"default_sets",label:"ست پیش‌فرض"},{key:"default_reps",label:"تکرار پیش‌فرض"},{key:"gym_push_name",label:"نام دسته اول تمرین",type:"text"},{key:"gym_pull_name",label:"نام دسته دوم تمرین",type:"text"},{key:"gym_legs_name",label:"نام دسته سوم تمرین",type:"text"}]} /></div>
+      <GymWeeklyPlan onToast={onToast} onChanged={load} />
       {loadErr && <div className="glass p-4 text-xs text-rose-200 flex items-center justify-between gap-2"><span>{loadErr}</span><button type="button" className="min-h-11 px-4 rounded-xl bg-rose-600 text-white font-bold" onClick={() => { setLoadErr(""); setLoading(true); load(); }}>تلاش دوباره</button></div>}
       {!active ? (
         <div className="card p-4 space-y-3.5">
