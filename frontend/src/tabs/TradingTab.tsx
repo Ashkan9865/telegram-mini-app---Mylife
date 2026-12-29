@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Calculator, Download, Plus, ArrowLeftRight, Brain, CheckSquare, Trash2, LogOut, Pencil, ChevronDown, Clock } from "lucide-react";
 import { api } from "../lib/api";
-import { datetimeLocalValue, formatDateFull, formatDateShort, formatDuration, formatNum, formatTime, fromDatetimeLocal, getAppTimezone, timezoneLabel } from "../lib/format";
+import { datetimeLocalValue, formatDateFullGregorian, formatDateGregorian, formatDuration, formatNum, formatTime, fromDatetimeLocal, getAppTimezone, timezoneLabel } from "../lib/format";
 import { haptic, setBackButtonHandler } from "../lib/telegram";
 import { loadDraft, useFormDraft } from "../lib/draft";
 import type { Trade, TradingVariable } from "../types";
@@ -140,9 +140,9 @@ const TRADES_PAGE = 30;
 const JOURNAL_PAGE = 20;
 
 /** Readable date+time in the app timezone (format.ts contract). */
-const dtLabel = (iso?: string | null) => (iso ? `${formatDateShort(iso)} • ${formatTime(iso)}` : "—");
+const dtLabel = (iso?: string | null) => (iso ? `${formatDateGregorian(iso)} • ${formatTime(iso)}` : "—");
 /** local_date is a bare YYYY-MM-DD; anchor at noon UTC so no tz shifts the day. */
-const dateOnlyLabel = (d?: string | null) => (d ? formatDateShort(d) : "—");
+const dateOnlyLabel = (d?: string | null) => (d ? formatDateGregorian(d) : "—");
 
 
 export function TradingTab({ onToast }: { onToast: ToastFn }) {
@@ -1164,10 +1164,10 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                   <Clock className="w-4 h-4 mt-1 shrink-0 text-sky-300" />
                   <span>
                     {entryIsoPreview ? (
-                      <>زمان ورود انتخابی: <b>{formatDateFull(entryIsoPreview)}</b> • ساعت <b className="tabular-nums">{formatTime(entryIsoPreview)}</b> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
+                      <>زمان ورود انتخابی: <b>{formatDateFullGregorian(entryIsoPreview)}</b> • ساعت <b className="tabular-nums">{formatTime(entryIsoPreview)}</b> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
                     ) : (
                       <>ثبت خودکار هنگام ارسال: <LiveClock intervalMs={1000}>{(now) => (
-                        <><b>{formatDateFull(now.toISOString())}</b> • ساعت <b className="tabular-nums">{formatTime(now.toISOString())}</b></>
+                        <><b>{formatDateFullGregorian(now.toISOString())}</b> • ساعت <b className="tabular-nums">{formatTime(now.toISOString())}</b></>
                       )}</LiveClock> <span className="text-zinc-400">({timezoneLabel(tz)})</span></>
                     )}
                   </span>

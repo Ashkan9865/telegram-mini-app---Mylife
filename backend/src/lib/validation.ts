@@ -4,6 +4,7 @@ import { isValidIsoDateString, isValidTimeZone } from "./time.ts";
 import { hasNonLatinDigits, normalizeDateTimeStrings, normalizeDigits, parseLocalizedNumber } from "./digits.ts";
 
 const scoreSchema = z.number().int().min(1).max(5);
+const score10Schema = z.number().int().min(0).max(10);
 
 
 const isoDateSchema = z
@@ -351,6 +352,20 @@ const mealFields = {
   satisfaction_level: scoreSchema.optional().nullable(),
   intention: z.string().trim().max(300).default(""),
   eating_speed: scoreSchema.optional().nullable(),
+  foods: z.array(z.string().trim().min(1).max(80)).max(30).default([]),
+  portion_size: z.string().trim().max(80).default(""),
+  hunger_score: score10Schema.optional().nullable(),
+  pre_emotions: z.array(z.string().trim().min(1).max(60)).max(15).default([]),
+  eating_reason: z.string().trim().max(80).default(""),
+  mindfulness_score: score10Schema.optional().nullable(),
+  eating_pace: z.enum(["", "very_fast", "medium", "slow", "very_slow"]).default(""),
+  distraction_score: score10Schema.optional().nullable(),
+  distraction_sources: z.array(z.string().trim().min(1).max(60)).max(15).default([]),
+  body_awareness_score: score10Schema.optional().nullable(),
+  satiety_state: z.enum(["", "still_hungry", "enough", "too_full", "heavy"]).default(""),
+  enjoyment_score: score10Schema.optional().nullable(),
+  post_mood: z.string().trim().max(80).default(""),
+  noticed_satiety: z.enum(["", "yes", "no", "unsure"]).default(""),
   symptoms: z.array(z.string().trim().min(1).max(60)).max(15).default([]),
   note: z.string().max(1000).default(""),
 };
@@ -399,6 +414,20 @@ export const updateMealSchema = z
     satisfaction_level: scoreSchema.optional().nullable(),
     intention: z.string().trim().max(300).optional(),
     eating_speed: scoreSchema.optional().nullable(),
+    foods: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+    portion_size: z.string().trim().max(80).optional(),
+    hunger_score: score10Schema.optional().nullable(),
+    pre_emotions: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
+    eating_reason: z.string().trim().max(80).optional(),
+    mindfulness_score: score10Schema.optional().nullable(),
+    eating_pace: z.enum(["", "very_fast", "medium", "slow", "very_slow"]).optional(),
+    distraction_score: score10Schema.optional().nullable(),
+    distraction_sources: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
+    body_awareness_score: score10Schema.optional().nullable(),
+    satiety_state: z.enum(["", "still_hungry", "enough", "too_full", "heavy"]).optional(),
+    enjoyment_score: score10Schema.optional().nullable(),
+    post_mood: z.string().trim().max(80).optional(),
+    noticed_satiety: z.enum(["", "yes", "no", "unsure"]).optional(),
     symptoms: z.array(z.string().trim().min(1).max(60)).max(15).optional(),
     note: z.string().max(1000).optional(),
   })

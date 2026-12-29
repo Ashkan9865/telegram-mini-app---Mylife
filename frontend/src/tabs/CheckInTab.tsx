@@ -5,9 +5,9 @@ import { datetimeLocalValue, formatDateShort, formatDuration, formatTime, fromDa
 import { haptic } from "../lib/telegram";
 import { loadDraft, useFormDraft } from "../lib/draft";
 import type { MealLog, SleepLog } from "../types";
-import { DraftIndicator, EmptyState, ErrorCard, Field, ScorePicker, SectionTitle, Segmented, Skeleton, SubmitButton, SuggestionInput } from "../components/ui";
+import { DraftIndicator, EmptyState, ErrorCard, Field, JalaliDateInput, ScorePicker, SectionTitle, Segmented, Skeleton, Slider10, SubmitButton, SuggestionInput, TypingMultiInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
-import { CheckinReminderSettings, MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
+import { FoodInsightsPanel, MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
 import { EmotionJournalPanel } from "../components/emotionJournal";
 import { normalizeNumericText, optionalNumber } from "../lib/numbers";
 
@@ -103,6 +103,7 @@ const slotLabel = (v: string) => MEAL_SLOTS.find((s) => s.value === v)?.label ??
 
 const PAGE = 10;
 const scoreOrNull = (v: unknown): number | null => (typeof v === "number" && v >= 1 && v <= 5 ? v : null);
+const score10OrNull = (v: unknown): number | null => (typeof v === "number" && v >= 0 && v <= 10 ? v : null);
 const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
 /** «زمان دیگر» — default is automatic now; expand only for past entries. */
@@ -119,9 +120,8 @@ function CustomTime({ value, onChange }: { value: string; onChange: (v: string) 
   }
   return (
     <Field label="زمان ثبت" hint="پیش‌فرض «الان» است؛ فقط برای ثبت دیرهنگام عوضش کن.">
-      <div className="flex gap-2">
-        <input type="datetime-local" dir="ltr" className="input-base flex-1" value={value}
-          onChange={(e) => onChange(e.target.value)} aria-label="زمان ثبت" />
+      <div className="space-y-2">
+        <JalaliDateInput withTime ariaLabel="زمان ثبت شمسی" value={value} onChange={onChange} />
         <button type="button" onClick={() => { onChange(""); setOpen(false); }}
           className="shrink-0 min-h-11 px-3.5 rounded-xl border border-zinc-700 text-zinc-200 text-xs font-semibold">
           الان
@@ -166,6 +166,11 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   const [intention, setIntention] = useState("");
   const [preMealNote, setPreMealNote] = useState("");
   const [preMealTime, setPreMealTime] = useState("");
+  const [hungerScore, setHungerScore] = useState<number | null>(null);
+  const [preEmotions, setPreEmotions] = useState<string[]>([]);
+  const [eatingReason, setEatingReason] = useState("");
+  const [preFoods, setPreFoods] = useState<string[]>([]);
+  const [prePortion, setPrePortion] = useState("");
 
   /* ---- بعد غذا ---- */
   const [postSlot, setPostSlot] = useState<MealSlot>("lunch");
@@ -179,6 +184,18 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   const [postMealEnergy, setPostMealEnergy] = useState<number | null>(null);
   const [postMealNote, setPostMealNote] = useState("");
   const [postMealTime, setPostMealTime] = useState("");
+  const [mindfulness, setMindfulness] = useState<number | null>(null);
+  const [pace, setPace] = useState("");
+  const [distractionScore, setDistractionScore] = useState<number | null>(null);
+  const [distractionSources, setDistractionSources] = useState<string[]>([]);
+  const [bodyAwareness, setBodyAwareness] = useState<number | null>(null);
+  const [satietyState, setSatietyState] = useState("");
+  const [enjoyment, setEnjoyment] = useState<number | null>(null);
+  const [postMood, setPostMood] = useState("");
+  const [noticedSatiety, setNoticedSatiety] = useState("");
+  const [symptoms, setSymptoms] = useState<string[]>([]);
+  const [postFoods, setPostFoods] = useState<string[]>([]);
+  const [postPortion, setPostPortion] = useState("");
 
   const [saving, setSaving] = useState(false);
   const [editingSleep, setEditingSleep] = useState<SleepRecord | null>(null);
@@ -232,12 +249,12 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   /* ---- اعمال پیش‌نویس / پاک‌کردن هر پرسشنامه (لغو ویرایش، C3) ---- */
   const applyPreSleep = (d: any) => { setPreEnergy(scoreOrNull(d.preEnergy)); setPreStress(scoreOrNull(d.preStress)); setCaffeine(d.caffeine === true); setScreen(d.screen === true); setPreMoods(strArr(d.preMoods)); if (typeof d.preNote === "string") setPreNote(d.preNote); if (typeof d.preTime === "string") setPreTime(d.preTime); };
   const applyPostSleep = (d: any) => { setPostQuality(scoreOrNull(d.postQuality)); setPostEnergy(scoreOrNull(d.postEnergy)); setPostStress(scoreOrNull(d.postStress)); setPostMoods(strArr(d.postMoods)); if (Array.isArray(d.dreams)) setDreams(withDreamIds(d.dreams)); if (Array.isArray(d.awakenings)) setAwakenings(withAwakeningIds(d.awakenings)); if (typeof d.postNote === "string") setPostNote(d.postNote); if (typeof d.postTime === "string") setPostTime(d.postTime); };
-  const applyPreMeal = (d: any) => { if (typeof d.preSlot === "string") setPreSlot(d.preSlot as MealSlot); if (typeof d.preMealName === "string") setPreMealName(d.preMealName); setHunger(scoreOrNull(d.hunger)); setPreMealEnergy(scoreOrNull(d.preMealEnergy)); if (typeof d.intention === "string") setIntention(d.intention); if (typeof d.preMealNote === "string") setPreMealNote(d.preMealNote); if (typeof d.preMealTime === "string") setPreMealTime(d.preMealTime); };
-  const applyPostMeal = (d: any) => { if (typeof d.postSlot === "string") setPostSlot(d.postSlot as MealSlot); if (typeof d.postMealName === "string") setPostMealName(d.postMealName); setFullness(scoreOrNull(d.fullness)); setAttention(scoreOrNull(d.attention)); setDistraction(scoreOrNull(d.distraction)); setSpeed(scoreOrNull(d.speed)); setSatisfaction(scoreOrNull(d.satisfaction)); setMealQuality(scoreOrNull(d.mealQuality)); setPostMealEnergy(scoreOrNull(d.postMealEnergy)); if (typeof d.postMealNote === "string") setPostMealNote(d.postMealNote); if (typeof d.postMealTime === "string") setPostMealTime(d.postMealTime); };
+  const applyPreMeal = (d: any) => { if (typeof d.preSlot === "string") setPreSlot(d.preSlot as MealSlot); if (typeof d.preMealName === "string") setPreMealName(d.preMealName); setHunger(scoreOrNull(d.hunger)); setPreMealEnergy(scoreOrNull(d.preMealEnergy)); if (typeof d.intention === "string") setIntention(d.intention); if (typeof d.preMealNote === "string") setPreMealNote(d.preMealNote); if (typeof d.preMealTime === "string") setPreMealTime(d.preMealTime); setHungerScore(score10OrNull(d.hungerScore)); setPreEmotions(strArr(d.preEmotions)); if (typeof d.eatingReason === "string") setEatingReason(d.eatingReason); setPreFoods(strArr(d.preFoods)); if (typeof d.prePortion === "string") setPrePortion(d.prePortion); };
+  const applyPostMeal = (d: any) => { if (typeof d.postSlot === "string") setPostSlot(d.postSlot as MealSlot); if (typeof d.postMealName === "string") setPostMealName(d.postMealName); setFullness(scoreOrNull(d.fullness)); setAttention(scoreOrNull(d.attention)); setDistraction(scoreOrNull(d.distraction)); setSpeed(scoreOrNull(d.speed)); setSatisfaction(scoreOrNull(d.satisfaction)); setMealQuality(scoreOrNull(d.mealQuality)); setPostMealEnergy(scoreOrNull(d.postMealEnergy)); if (typeof d.postMealNote === "string") setPostMealNote(d.postMealNote); if (typeof d.postMealTime === "string") setPostMealTime(d.postMealTime); setMindfulness(score10OrNull(d.mindfulness)); if (typeof d.pace === "string") setPace(d.pace); setDistractionScore(score10OrNull(d.distractionScore)); setDistractionSources(strArr(d.distractionSources)); setBodyAwareness(score10OrNull(d.bodyAwareness)); if (typeof d.satietyState === "string") setSatietyState(d.satietyState); setEnjoyment(score10OrNull(d.enjoyment)); if (typeof d.postMood === "string") setPostMood(d.postMood); if (typeof d.noticedSatiety === "string") setNoticedSatiety(d.noticedSatiety); setSymptoms(strArr(d.symptoms)); setPostFoods(strArr(d.postFoods)); if (typeof d.postPortion === "string") setPostPortion(d.postPortion); };
   const resetPreSleep = () => { setPreEnergy(null); setPreStress(null); setCaffeine(false); setScreen(false); setPreMoods([]); setPreNote(""); setPreTime(""); };
   const resetPostSleep = () => { setPostQuality(null); setPostEnergy(null); setPostStress(null); setPostMoods([]); setDreams([]); setAwakenings([]); setPostNote(""); setPostTime(""); };
-  const resetPreMeal = () => { setPreMealName(""); setHunger(null); setPreMealEnergy(null); setIntention(""); setPreMealNote(""); setPreMealTime(""); };
-  const resetPostMeal = () => { setPostMealName(""); setFullness(null); setAttention(null); setDistraction(null); setSpeed(null); setSatisfaction(null); setMealQuality(null); setPostMealEnergy(null); setPostMealNote(""); setPostMealTime(""); };
+  const resetPreMeal = () => { setPreMealName(""); setHunger(null); setPreMealEnergy(null); setIntention(""); setPreMealNote(""); setPreMealTime(""); setHungerScore(null); setPreEmotions([]); setEatingReason(""); setPreFoods([]); setPrePortion(""); };
+  const resetPostMeal = () => { setPostMealName(""); setFullness(null); setAttention(null); setDistraction(null); setSpeed(null); setSatisfaction(null); setMealQuality(null); setPostMealEnergy(null); setPostMealNote(""); setPostMealTime(""); setMindfulness(null); setPace(""); setDistractionScore(null); setDistractionSources([]); setBodyAwareness(null); setSatietyState(""); setEnjoyment(null); setPostMood(""); setNoticedSatiety(""); setSymptoms([]); setPostFoods([]); setPostPortion(""); };
   /** Cancel edit (C3): edited record values must not stay as a new entry.
    *  Clear the form, then restore the untouched new-entry draft if any. */
   function cancelSleepEdit() {
@@ -267,13 +284,13 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     { paused: editingSleep?.type === "post_sleep" });
 
   const preMealDraft = useFormDraft("checkin-pre-meal",
-    { preSlot, preMealName, hunger, preMealEnergy, intention, preMealNote, preMealTime },
+    { preSlot, preMealName, hunger, preMealEnergy, intention, preMealNote, preMealTime, hungerScore, preEmotions, eatingReason, preFoods, prePortion },
     preMealName.trim() !== "" || hunger !== null || preMealEnergy !== null || intention.trim() !== "" || preMealNote.trim() !== "" || preMealTime !== "",
     applyPreMeal,
     { paused: editingMeal?.type === "pre_meal" });
 
   const postMealDraft = useFormDraft("checkin-post-meal",
-    { postSlot, postMealName, fullness, attention, distraction, speed, satisfaction, mealQuality, postMealEnergy, postMealNote, postMealTime },
+    { postSlot, postMealName, fullness, attention, distraction, speed, satisfaction, mealQuality, postMealEnergy, postMealNote, postMealTime, mindfulness, pace, distractionScore, distractionSources, bodyAwareness, satietyState, enjoyment, postMood, noticedSatiety, symptoms, postFoods, postPortion },
     postMealName.trim() !== "" || fullness !== null || attention !== null || distraction !== null || speed !== null || satisfaction !== null || mealQuality !== null || postMealEnergy !== null || postMealNote.trim() !== "" || postMealTime !== "",
     applyPostMeal,
     { paused: editingMeal?.type === "post_meal" });
@@ -330,13 +347,10 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   }
 
   async function submitMeal(skipScores = false) {
-    if (!skipScores) {
-      if (mealMode === "pre_meal" && hunger === null) return onToast("میزان گرسنگی را انتخاب کن، یا «بدون امتیاز» را بزن", true);
-      if (mealMode === "post_meal" && fullness === null) return onToast("میزان سیری را انتخاب کن، یا «بدون امتیاز» را بزن", true);
-    }
+    void skipScores; // Phase 17: partial meal entries are valid.
     const payload: Record<string, unknown> = mealMode === "pre_meal"
-      ? { meal_slot: preSlot, meal_name: preMealName.trim(), hunger_level: hunger, energy_level: preMealEnergy, intention: intention.trim(), note: preMealNote.trim(), ...tsPayload(preMealTime) }
-      : { meal_slot: postSlot, meal_name: postMealName.trim(), fullness_level: fullness, attention_level: attention, distraction_level: distraction, eating_speed: speed, satisfaction_level: satisfaction, quality_score: mealQuality, energy_level: postMealEnergy, note: postMealNote.trim(), ...tsPayload(postMealTime) };
+      ? { meal_slot: preSlot, meal_name: preMealName.trim(), hunger_level: hunger, energy_level: preMealEnergy, intention: intention.trim(), note: preMealNote.trim(), hunger_score: hungerScore, pre_emotions: preEmotions, eating_reason: eatingReason, foods: preFoods, portion_size: prePortion.trim(), ...tsPayload(preMealTime) }
+      : { meal_slot: postSlot, meal_name: postMealName.trim(), fullness_level: fullness, attention_level: attention, distraction_level: distraction, eating_speed: speed, satisfaction_level: satisfaction, quality_score: mealQuality, energy_level: postMealEnergy, note: postMealNote.trim(), mindfulness_score: mindfulness, eating_pace: pace, distraction_score: distractionScore, distraction_sources: distractionSources, body_awareness_score: bodyAwareness, satiety_state: satietyState, enjoyment_score: enjoyment, post_mood: postMood, noticed_satiety: noticedSatiety, symptoms, foods: postFoods, portion_size: postPortion.trim(), ...tsPayload(postMealTime) };
     setSaving(true);
     try {
       const res = editingMeal
@@ -378,11 +392,16 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
     if (m.type === "pre_meal") {
       setPreSlot(slot); setPreMealName(m.meal_name ?? ""); setHunger(m.hunger_level);
       setPreMealEnergy(m.energy_level); setIntention(m.intention ?? ""); setPreMealNote(m.note ?? ""); setPreMealTime(datetimeLocalValue(m.timestamp));
+      setHungerScore(m.hunger_score ?? null); setPreEmotions(m.pre_emotions ?? []); setEatingReason(m.eating_reason ?? ""); setPreFoods(m.foods ?? []); setPrePortion(m.portion_size ?? "");
     } else {
       setPostSlot(slot); setPostMealName(m.meal_name ?? ""); setFullness(m.fullness_level);
       setAttention(m.attention_level ?? null); setDistraction(m.distraction_level ?? null); setSpeed(m.eating_speed ?? null);
       setSatisfaction(m.satisfaction_level ?? null); setMealQuality(m.quality_score); setPostMealEnergy(m.energy_level);
       setPostMealNote(m.note ?? ""); setPostMealTime(datetimeLocalValue(m.timestamp));
+      setMindfulness(m.mindfulness_score ?? null); setPace(m.eating_pace ?? ""); setDistractionScore(m.distraction_score ?? null);
+      setDistractionSources(m.distraction_sources ?? []); setBodyAwareness(m.body_awareness_score ?? null); setSatietyState(m.satiety_state ?? "");
+      setEnjoyment(m.enjoyment_score ?? null); setPostMood(m.post_mood ?? ""); setNoticedSatiety(m.noticed_satiety ?? "");
+      setSymptoms(m.symptoms ?? []); setPostFoods(m.foods ?? []); setPostPortion(m.portion_size ?? "");
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -426,6 +445,18 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
             className={`min-h-11 rounded-xl text-xs font-semibold border ${value === slot.value ? "bg-amber-600/25 border-amber-400 text-amber-100" : "bg-zinc-950/60 border-zinc-700/80 text-zinc-300"}`}>
             {slot.label}
           </button>
+        ))}
+      </div>
+    </div>
+  );
+
+  const choiceRow = (label: string, value: string, set: (v: string) => void, options: [string, string][]) => (
+    <div className="space-y-1.5">
+      <div className="text-xs font-medium text-zinc-300">{label}</div>
+      <div className="flex flex-wrap gap-1.5">
+        {options.map(([v, l]) => (
+          <button key={v} type="button" aria-pressed={value === v} onClick={() => set(value === v ? "" : v)}
+            className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${value === v ? "bg-amber-600/25 border-amber-400 text-amber-100" : "bg-zinc-950/60 border-zinc-700/80 text-zinc-300"}`}>{l}</button>
         ))}
       </div>
     </div>
@@ -479,7 +510,6 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
       {section === "meds" && (
         <>
           <MedicationPanel key={medsKey} onToast={onToast} />
-          <CheckinReminderSettings onToast={onToast} />
         </>
       )}
       {section === "emotion" && <EmotionJournalPanel onToast={onToast} />}
@@ -643,12 +673,19 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <Field label="نام غذا">
                 <input className="input-base" placeholder="مثلاً مرغ و برنج" value={preMealName} onChange={(e) => setPreMealName(e.target.value)} />
               </Field>
-              <ScorePicker label="میزان گرسنگی" required value={hunger} onChange={setHunger} onClear={() => setHunger(null)} color="amber" />
+              <Slider10 label="گرسنگی جسمی" value={hungerScore} onChange={setHungerScore} lowLabel="اصلاً گرسنه نیستم" highLabel="بسیار گرسنه‌ام" />
+              <TypingMultiInput label="احساس فعلی" selected={preEmotions} onChange={setPreEmotions}
+                suggestions={["آرامش", "استرس", "اضطراب", "خستگی", "بی‌حوصلگی", "ناراحتی", "عصبانیت", "خوشحالی", "هیجان"]} placeholder="تایپ کن؛ مثلاً استرس" />
+              {choiceRow("دلیل تمایل به غذا", eatingReason, setEatingReason, [["physical", "گرسنگی جسمی"], ["habit", "عادت و زمان غذا"], ["emotion", "استرس یا احساسات"], ["craving", "میل به طعم خاص"], ["mixed", "ترکیبی"]])}
+              <TypingMultiInput label="مواد غذایی (اختیاری)" selected={preFoods} onChange={setPreFoods}
+                suggestions={["برنج", "مرغ", "نان", "تخم‌مرغ", "سالاد", "ماست", "سوپ", "میوه"]} placeholder="تایپ کن و اضافه کن" />
+              <Field label="حجم تقریبی (اختیاری)"><input className="input-base" placeholder="مثلاً یک بشقاب متوسط" value={prePortion} onChange={(e) => setPrePortion(e.target.value)} /></Field>
               <ScorePicker label="سطح انرژی فعلی" value={preMealEnergy} onChange={setPreMealEnergy} onClear={() => setPreMealEnergy(null)} color="indigo" />
-              <MealExtras logs={mealLogs} note={preMealNote} setNote={setPreMealNote}
+              <MealExtras logs={mealLogs}
                 onRepeat={(m) => { setPreMealName(m.meal_name || ""); setPreSlot((m.meal_slot === "other" ? "lunch" : m.meal_slot) as MealSlot); onToast("غذای قبلی تکرار شد"); }} />
               <Field label="نیت قبل غذا">
-                <input className="input-base" placeholder="چرا و چقدر می‌خواهم بخورم؟" value={intention} onChange={(e) => setIntention(e.target.value)} />
+                <SuggestionInput ariaLabel="نیت قبل غذا" onlyWhileTyping placeholder="تایپ کن؛ یا نیت شخصی بنویس" value={intention} onChange={setIntention}
+                  suggestions={["قرار نیست عجله کنم", "به طعم و بو و بافت غذا توجه می‌کنم", "بین لقمه‌ها مکث می‌کنم", "به نشانه‌های سیری بدنم توجه می‌کنم", "قرار نیست تمام بشقاب را بخورم"].map((x) => ({ value: x }))} />
               </Field>
               <Field label="یادداشت">
                 <input className="input-base" placeholder="اختیاری" value={preMealNote} onChange={(e) => setPreMealNote(e.target.value)} />
@@ -668,14 +705,22 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <Field label="نام غذا">
                 <input className="input-base" placeholder="مثلاً مرغ و برنج" value={postMealName} onChange={(e) => setPostMealName(e.target.value)} />
               </Field>
-              <ScorePicker label="میزان سیری" required value={fullness} onChange={setFullness} onClear={() => setFullness(null)} color="emerald" />
-              <ScorePicker label="توجه به طعم و بدن هنگام غذا" value={attention} onChange={setAttention} onClear={() => setAttention(null)} color="emerald" />
-              <ScorePicker label="حواس‌پرتی (گوشی، فکر، عجله)" value={distraction} onChange={setDistraction} onClear={() => setDistraction(null)} color="rose" />
-              <ScorePicker label="سرعت خوردن (۵ = خیلی سریع)" value={speed} onChange={setSpeed} onClear={() => setSpeed(null)} color="amber" />
-              <ScorePicker label="رضایت بعد غذا" value={satisfaction} onChange={setSatisfaction} onClear={() => setSatisfaction(null)} color="sky" />
+              <Slider10 label="آگاهی هنگام غذا خوردن" value={mindfulness} onChange={setMindfulness} lowLabel="بدون حضور ذهن" highLabel="کاملاً حاضر" />
+              {choiceRow("سرعت غذا خوردن", pace, setPace, [["very_fast", "خیلی سریع و با عجله"], ["medium", "متوسط"], ["slow", "آرام و با مکث"], ["very_slow", "بسیار آرام"]])}
+              <Slider10 label="میزان حواس‌پرتی" value={distractionScore} onChange={setDistractionScore} lowLabel="بدون حواس‌پرتی" highLabel="حواس‌پرتی بسیار زیاد" />
+              <TypingMultiInput label="عوامل حواس‌پرتی" selected={distractionSources} onChange={setDistractionSources}
+                suggestions={["موبایل", "تلویزیون یا فیلم", "فکر و خیال", "صحبت با دیگران", "عجله و مشغله ذهنی", "سایر", "هیچ‌کدام"]} placeholder="تایپ کن؛ مثلاً موبایل" />
+              <Slider10 label="آگاهی از نشانه‌های بدن" value={bodyAwareness} onChange={setBodyAwareness} lowLabel="کم" highLabel="زیاد" />
+              {choiceRow("وضعیت سیری", satietyState, setSatietyState, [["still_hungry", "هنوز گرسنه‌ام"], ["enough", "به‌اندازه کافی سیرم"], ["too_full", "بیش از حد سیرم"], ["heavy", "احساس سنگینی دارم"]])}
+              <Slider10 label="لذت از غذا" value={enjoyment} onChange={setEnjoyment} lowLabel="کم" highLabel="زیاد" />
+              {choiceRow("احساس بعد غذا", postMood, setPostMood, [["calm", "رضایت و آرامش"], ["sleepy", "سنگینی و خواب‌آلودگی"], ["guilt", "احساس گناه"], ["still_craving", "هنوز میل به خوردن دارم"], ["neutral", "خنثی و معمولی"], ["other", "سایر"]])}
+              {choiceRow("لحظه سیری را متوجه شدم؟", noticedSatiety, setNoticedSatiety, [["yes", "بله"], ["no", "خیر"], ["unsure", "مطمئن نیستم"]])}
+              <TypingMultiInput label="مواد غذایی (اختیاری)" selected={postFoods} onChange={setPostFoods}
+                suggestions={["برنج", "مرغ", "نان", "تخم‌مرغ", "سالاد", "ماست", "سوپ", "میوه"]} placeholder="تایپ کن و اضافه کن" />
+              <Field label="حجم تقریبی (اختیاری)"><input className="input-base" placeholder="مثلاً یک بشقاب متوسط" value={postPortion} onChange={(e) => setPostPortion(e.target.value)} /></Field>
               <ScorePicker label="کیفیت / سلامت وعده" value={mealQuality} onChange={setMealQuality} onClear={() => setMealQuality(null)} color="sky" />
               <ScorePicker label="انرژی بعد غذا" value={postMealEnergy} onChange={setPostMealEnergy} onClear={() => setPostMealEnergy(null)} color="indigo" />
-              <MealExtras logs={mealLogs} note={postMealNote} setNote={setPostMealNote}
+              <MealExtras logs={mealLogs} symptoms={symptoms} setSymptoms={setSymptoms}
                 onRepeat={(m) => { setPostMealName(m.meal_name || ""); setPostSlot((m.meal_slot === "other" ? "lunch" : m.meal_slot) as MealSlot); onToast("غذای قبلی تکرار شد؛ امتیازها را تازه انتخاب کن"); }} />
               <Field label="یادداشت">
                 <input className="input-base" placeholder="اختیاری" value={postMealNote} onChange={(e) => setPostMealNote(e.target.value)} />
@@ -686,6 +731,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
             </div>
           )}
 
+          <FoodInsightsPanel />
           <div className="space-y-2">
             <SectionTitle>آخرین لاگ‌های تغذیه</SectionTitle>
             {mealState.loading && mealLogs.length === 0 ? <Skeleton rows={3} />

@@ -5,7 +5,7 @@ import { datetimeLocalValue, formatDateShort, formatDuration, formatNum, formatT
 import { haptic } from "../lib/telegram";
 import { useFormDraft } from "../lib/draft";
 import type { WorkoutExercise, WorkoutSession } from "../types";
-import { BottomSheet, ScorePicker, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
+import { BottomSheet, JalaliDateInput, ScorePicker, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { GymInsights } from "../components/activityGymPanels";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 import { SectionSettings } from "../components/SectionSettings";
@@ -596,14 +596,12 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
           <input className="input-base mt-1 min-h-11" value={editType} onChange={(e) => setEditType(e.target.value)} />
         </label>
         <div className="grid grid-cols-2 gap-2">
-          <label className="text-[11px] text-zinc-400">ورود
-            <input dir="ltr" type="datetime-local" className="input-base mt-1 min-h-11 tabular-nums"
-              value={editCheckIn} onChange={(e) => setEditCheckIn(e.target.value)} />
-          </label>
-          <label className="text-[11px] text-zinc-400">خروج
-            <input dir="ltr" type="datetime-local" className="input-base mt-1 min-h-11 tabular-nums"
-              value={editCheckOut} onChange={(e) => setEditCheckOut(e.target.value)} />
-          </label>
+          <div className="text-[11px] text-zinc-400">ورود (شمسی)
+            <JalaliDateInput withTime ariaLabel="ورود شمسی" value={editCheckIn || datetimeLocalValue()} onChange={setEditCheckIn} />
+          </div>
+          <div className="text-[11px] text-zinc-400">خروج (شمسی)
+            <JalaliDateInput withTime ariaLabel="خروج شمسی" value={editCheckOut || datetimeLocalValue()} onChange={setEditCheckOut} />
+          </div>
         </div>
         <ScorePicker label="انرژی قبل تمرین" value={editPreEnergy} onChange={setEditPreEnergy} onClear={() => setEditPreEnergy(null)} color="rose" />
         <ScorePicker label="استرس قبل تمرین" value={editPreStress} onChange={setEditPreStress} onClear={() => setEditPreStress(null)} color="amber" />

@@ -1,5 +1,5 @@
 import { api } from "./api";
-import { getAppTimezone, toLocalDateString } from "./format";
+import { getAppTimezone, jalaliParts, toLocalDateString } from "./format";
 
 /** Try an optional phase13 endpoint; null when absent/failing (fallback path). */
 export async function tryGet<T>(path: string): Promise<T | null> {
@@ -36,7 +36,10 @@ export function lastNDates(n: number): string[] {
   for (let i = n - 1; i >= 0; i--) out.push(new Date(base - i * 86400000).toISOString().slice(0, 10));
   return out;
 }
-export const dayLabel = (isoDate: string) => isoDate.slice(5).replace("-", "/");
+/** Jalali chart label «۸ دی» (phase 17). */
+export const dayLabel = (isoDate: string) => { const j = jalaliParts(isoDate); return `${j.d}/${j.m}`; };
+/** Gregorian chart label — trading log exception. */
+export const dayLabelGregorian = (isoDate: string) => isoDate.slice(5).replace("-", "/");
 export function dateOf(ts?: string | null, localDate?: string | null): string {
   if (localDate) return localDate;
   return ts ? toLocalDateString(ts) : "";

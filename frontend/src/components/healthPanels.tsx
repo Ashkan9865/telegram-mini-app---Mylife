@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Bell, BellOff, Pencil, Plus, Trash2, X } from "lucide-react";
 import { api, wasQueued } from "../lib/api";
-import { datetimeLocalValue, formatDuration, formatNum, formatTime, fromDatetimeLocal, toLocalDateString } from "../lib/format";
+import { datetimeLocalValue, formatDateShort, formatDuration, formatNum, formatTime, fromDatetimeLocal, toLocalDateString } from "../lib/format";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 import { arr, avg, lastNDates, num, stddev, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
 import type { MealLog, SleepLog } from "../types";
-import { BottomSheet, ChipMultiSelect, Field, SectionTitle, SubmitButton, SuggestionInput } from "./ui";
+import { BottomSheet, ChipMultiSelect, Field, JalaliDateInput, SectionTitle, SubmitButton, SuggestionInput } from "./ui";
 
 export type Toast = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -192,7 +192,7 @@ export function MedicationPanel({ onToast, compact = false }: { onToast: Toast; 
         <div className="grid grid-cols-2 gap-2">
           <Field label="تعداد"><input dir="ltr" inputMode="decimal" className="input-base tabular-nums" value={editAmount}
             onChange={(e) => setEditAmount(normalizeNumericText(e.target.value))} /></Field>
-          <Field label="ساعت مصرف"><input dir="ltr" type="datetime-local" className="input-base tabular-nums" value={editTime} onChange={(e) => setEditTime(e.target.value)} /></Field>
+          <Field label="زمان مصرف (شمسی)"><JalaliDateInput withTime ariaLabel="زمان مصرف شمسی" value={editTime || datetimeLocalValue()} onChange={setEditTime} /></Field>
         </div>
         <SubmitButton onClick={saveEdit}>ذخیره ویرایش</SubmitButton>
       </BottomSheet>
@@ -279,8 +279,8 @@ function MedPlanSheet({ kind, item, onToast, onClose, onSaved }: {
 
 /** Sleep efficiency / regularity / nap / reminder setting from sleep logs. */
 export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; onToast: Toast; onChanged: () => void }) {
-  const [napStart, setNapStart] = useState("");
-  const [napEnd, setNapEnd] = useState("");
+  const [napStart, setNapStart] = useState(() => datetimeLocalValue(new Date(Date.now() - 30 * 60000)));
+  const [napEnd, setNapEnd] = useState(() => datetimeLocalValue());
   const [saving, setSaving] = useState(false);
 
   const stats = useMemo(() => {
@@ -365,19 +365,18 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
             </button>
           ))}
         </div>
-        <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-2">
-          <Field label="شروع چرت">
-            <input type="datetime-local" dir="ltr" className="input-base tabular-nums w-full min-w-0" value={napStart}
-              onChange={(e) => setNapStart(e.target.value)} aria-label="ساعت شروع چرت" />
+        <div className="grid grid-cols-1 gap-2">
+          <Field label="شروع چرت (تاریخ شمسی و ساعت)">
+            <JalaliDateInput withTime ariaLabel="شروع چرت" value={napStart} onChange={setNapStart} />
           </Field>
-          <Field label="پایان چرت">
-            <div className="flex gap-1.5 min-w-0">
-              <input type="datetime-local" dir="ltr" className="input-base tabular-nums flex-1 min-w-0 w-full" value={napEnd}
-                onChange={(e) => setNapEnd(e.target.value)} aria-label="ساعت پایان چرت" />
-              <button type="button" onClick={() => setNapEnd(datetimeLocalValue())}
-                className="shrink-0 min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold">الان</button>
-            </div>
+          <Field label="پایان چرت (تاریخ شمسی و ساعت)">
+            <JalaliDateInput withTime ariaLabel="پایان چرت" value={napEnd} onChange={setNapEnd} />
           </Field>
+          <button type="button" onClick={() => setNapEnd(datetimeLocalValue())}
+            className="min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold">پایان = الان</button>
+          {napStart && napEnd && (
+            <p className="text-xs text-zinc-300">مدت چرت: <b className="tabular-nums">{(() => { const a = fromDatetimeLocal(napStart); const b = fromDatetimeLocal(napEnd); const m = a && b ? Math.round((Date.parse(b) - Date.parse(a)) / 60000) : 0; return m > 0 ? formatDuration(m) : "پایان باید بعد از شروع باشد"; })()}</b></p>
+          )}
         </div>
         <SubmitButton variant="secondary" loading={saving} disabled={!napStart || !napEnd} onClick={logNapWithTimes}>
           ثبت چرت با این ساعت‌ها
@@ -393,7 +392,7 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
                     : formatTime(n.timestamp)}
                 </span>
                 <span className="text-zinc-300">
-                  {n.duration_minutes ? formatDuration(n.duration_minutes) : ""} • {n.local_date}
+                  {n.duration_minutes ? formatDuration(n.duration_minutes) : ""} • {formatDateShort(n.local_date)}
                 </span>
               </div>
             ))}
@@ -401,7 +400,7 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
         )}
       </div>
       <p className="text-[11px] text-zinc-400 leading-5 border-t border-zinc-800 pt-3">
-        🔔 یادآوری قبل و بعد خواب و وعده‌ها در بخش «💊 قرص» → «یادآوری‌های تلگرام» تنظیم می‌شود؛ هر کدام ساعت و روشن/خاموش خودش را دارد.
+        🔔 یادآوری قبل و بعد خواب و وعده‌ها در «تنظیمات» → «یادآوری‌های تلگرام» تنظیم می‌شود؛ هر کدام ساعت و روشن/خاموش خودش را دارد.
       </p>
     </div>
   );
@@ -410,8 +409,10 @@ export function SleepInsights({ logs, onToast, onChanged }: { logs: SleepLog[]; 
 const SYMPTOMS = ["نفخ", "سنگینی", "رفلاکس", "دل‌درد", "تهوع", "خواب‌آلودگی", "سرگیجه", "تشنگی زیاد", "بدون علامت"];
 
 /** Repeat a recent meal + post-meal symptoms appended to the note. */
-export function MealExtras({ logs, onRepeat, note, setNote }: {
-  logs: MealLog[]; onRepeat: (m: MealLog) => void; note: string; setNote: (v: string) => void;
+export function MealExtras({ logs, onRepeat, symptoms, setSymptoms }: {
+  logs: MealLog[]; onRepeat: (m: MealLog) => void;
+  /** Post-meal only. Undefined in the pre-meal form: symptoms never show there. */
+  symptoms?: string[]; setSymptoms?: (v: string[]) => void;
 }) {
   const recent = useMemo(() => {
     const seen = new Set<string>(); const out: MealLog[] = [];
@@ -423,10 +424,10 @@ export function MealExtras({ logs, onRepeat, note, setNote }: {
     }
     return out;
   }, [logs]);
-  const selected = SYMPTOMS.filter((s) => note.includes(s));
+  const selected = symptoms ?? [];
   const toggle = (s: string) => {
-    if (note.includes(s)) setNote(note.replace(new RegExp(` ?علائم: ?${s}`), "").replace(s, "").replace(/\s{2,}/g, " ").trim());
-    else setNote(note.trim() ? `${note.trim()} • علائم: ${s}` : `علائم: ${s}`);
+    if (!setSymptoms) return;
+    setSymptoms(selected.includes(s) ? selected.filter((x) => x !== s) : [...selected, s]);
   };
   return (
     <div className="space-y-3">
@@ -443,8 +444,10 @@ export function MealExtras({ logs, onRepeat, note, setNote }: {
           </div>
         </div>
       )}
-      <ChipMultiSelect label="علائم بعد غذا (به یادداشت اضافه می‌شود)" options={SYMPTOMS.map((s) => ({ value: s, label: s }))}
-        selected={selected} onToggle={toggle} />
+      {symptoms !== undefined && (
+        <ChipMultiSelect label="علائم بعد غذا" options={SYMPTOMS.map((s) => ({ value: s, label: s }))}
+          selected={selected} onToggle={toggle} />
+      )}
     </div>
   );
 }
@@ -514,7 +517,9 @@ export function CheckinReminderSettings({ onToast }: { onToast: Toast }) {
       {!loaded ? <div className="skeleton h-24 rounded-2xl" /> : (
         <div className="space-y-1.5">
           {CHECKIN_REMINDER_SLOTS.map(({ slot, label }) => (
-            <div key={slot} className="glass-row rounded-2xl px-3 py-2 flex items-center gap-2">
+            <div key={slot} className="glass-row rounded-2xl p-3 space-y-2">
+              <div className="text-xs font-semibold">{label}</div>
+              <div className="flex items-center gap-2">
               <button type="button" aria-pressed={slots[slot].enabled}
                 aria-label={`یادآوری ${label} ${slots[slot].enabled ? "فعال" : "خاموش"}`}
                 onClick={() => setSlots((p) => ({ ...p, [slot]: { ...p[slot], enabled: !p[slot].enabled } }))}
@@ -522,11 +527,11 @@ export function CheckinReminderSettings({ onToast }: { onToast: Toast }) {
                 {slots[slot].enabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
                 {slots[slot].enabled ? "فعال" : "خاموش"}
               </button>
-              <span className="flex-1 text-xs font-medium min-w-0">{label}</span>
               <input type="time" dir="ltr" aria-label={`ساعت یادآوری ${label}`}
-                className="input-base tabular-nums w-32 shrink-0 disabled:opacity-40"
+                className="input-base tabular-nums flex-1 min-w-0 disabled:opacity-40"
                 disabled={!slots[slot].enabled} value={slots[slot].time}
                 onChange={(e) => setSlots((p) => ({ ...p, [slot]: { ...p[slot], time: e.target.value } }))} />
+              </div>
             </div>
           ))}
           <div className="glass-row rounded-2xl px-3 py-2 flex items-center gap-2">
@@ -542,6 +547,78 @@ export function CheckinReminderSettings({ onToast }: { onToast: Toast }) {
         </div>
       )}
       <SubmitButton loading={saving} disabled={!loaded} onClick={save}>ذخیره یادآوری‌ها</SubmitButton>
+    </div>
+  );
+}
+
+/** Food pattern analysis (phase 17): four indices, trend, sleep/mood links. */
+export function FoodInsightsPanel() {
+  const [days, setDays] = useState(30);
+  const [data, setData] = useState<any>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let live = true;
+    tryGet<any>(`/api/meals/insights?days=${days}`).then((r) => { if (live) { setData(r); setErr(r ? "" : "تحلیل غذا در دسترس نیست"); } });
+    return () => { live = false; };
+  }, [days]);
+  const corrLabel: Record<string, string> = {
+    sleep_duration_hunger: "مدت خواب شب قبل و گرسنگی",
+    sleep_quality_mindfulness: "کیفیت خواب و ذهن‌آگاهی غذا",
+    sleep_duration_distraction: "مدت خواب و حواس‌پرتی",
+    stress_pace: "استرس و سرعت خوردن",
+    emotion_mood_enjoyment: "خلق ثبت‌شده و لذت از غذا",
+  };
+  const idx = data?.indices ?? {};
+  const cell = (label: string, v: number | null | undefined) => (
+    <div className="glass-row rounded-2xl p-2.5 text-center">
+      <div className="text-[11px] text-zinc-400">{label}</div>
+      <div className="text-sm font-bold tabular-nums mt-0.5">{v === null || v === undefined ? "—" : `${v} از ۱۰`}</div>
+    </div>
+  );
+  return (
+    <div className="card p-4 space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <SectionTitle>تحلیل الگوی غذا</SectionTitle>
+        <div className="flex gap-1.5" role="group" aria-label="بازه تحلیل غذا">
+          {[7, 30].map((d) => (
+            <button key={d} type="button" aria-pressed={days === d} onClick={() => setDays(d)}
+              className={`min-h-11 px-3 rounded-xl text-xs font-semibold border ${days === d ? "bg-amber-600/25 border-amber-400 text-amber-100" : "border-zinc-700 text-zinc-300"}`}>{d} روز</button>
+          ))}
+        </div>
+      </div>
+      {err && !data ? <p className="text-xs text-zinc-400">{err}</p> : !data ? <p className="text-xs text-zinc-400">در حال بارگذاری…</p> : (
+        <>
+          <div className="grid grid-cols-2 min-[420px]:grid-cols-4 gap-2">
+            {cell("ذهن‌آگاهی", idx.mindfulness)}{cell("سرعت خوردن", idx.pace)}
+            {cell("آگاهی بدن", idx.body_awareness)}{cell("لذت از غذا", idx.enjoyment)}
+          </div>
+          <p className="text-[11px] text-zinc-400 leading-5">
+            میانگین کلی {data.overall === null ? "—" : `${data.overall} از ۱۰`} — {data.overall_formula}. نمره پایین شکست نیست؛ فقط الگو را نشان می‌دهد.
+          </p>
+          {!data.enough_data && <p className="text-xs text-amber-200">داده کافی نیست: {data.post_meals} وعده بعد غذا در این بازه ثبت شده؛ برای الگوی قابل اعتماد حداقل ۵ وعده لازم است.</p>}
+          {Array.isArray(data.trend) && data.trend.length > 1 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-zinc-400">روند ذهن‌آگاهی روزانه</div>
+              <div className="flex items-end gap-1 h-16" dir="ltr">
+                {data.trend.map((t: any) => (
+                  <div key={t.date} title={`${formatDateShort(t.date)}: ${t.mindfulness ?? "—"}`}
+                    className="flex-1 rounded-t bg-amber-500/70 min-w-1" style={{ height: `${Math.max(4, (t.mindfulness ?? 0) * 10)}%` }} />
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="space-y-1.5 border-t border-zinc-800 pt-3">
+            <div className="text-[11px] font-semibold text-zinc-400">همراهی با خواب و خلق</div>
+            {Object.entries(data.correlations ?? {}).map(([k, v]: [string, any]) => (
+              <div key={k} className="flex justify-between gap-2 text-xs">
+                <span>{corrLabel[k] || k}</span>
+                <span className="tabular-nums text-zinc-300">{v.enough ? `r=${v.r} (${v.n} روز)` : `داده کافی نیست (${v.n} روز)`}</span>
+              </div>
+            ))}
+            <p className="text-[11px] text-zinc-400 leading-5">{data.note}</p>
+          </div>
+        </>
+      )}
     </div>
   );
 }

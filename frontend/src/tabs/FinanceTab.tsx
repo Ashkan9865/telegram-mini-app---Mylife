@@ -5,9 +5,9 @@ import { datetimeLocalValue, formatDateFull, formatDateShort, formatMoney, forma
 import { haptic } from "../lib/telegram";
 import { useFormDraft } from "../lib/draft";
 import type { FinanceLog } from "../types";
-import { DraftIndicator, LiveClock, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
+import { DraftIndicator, JalaliDateInput, LiveClock, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
-import { FinanceInsights } from "../components/moneyPanels";
+import { FinanceInsights, FinanceMonthlyReport } from "../components/moneyPanels";
 import { normalizeNumericText, requiredNumber } from "../lib/numbers";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
@@ -301,6 +301,7 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
         );
       })}
 
+      <FinanceMonthlyReport items={items} />
       <FinanceInsights items={items} onToast={onToast} onChanged={load} />
 
       {/* Add / edit transaction form */}
@@ -336,10 +337,9 @@ export function FinanceTab({ onToast }: { onToast: ToastFn }) {
           </button>
           {showPastTime && (
             <div className="flex items-end gap-2">
-              <label className="flex-1 text-[11px] text-zinc-400">تاریخ و ساعت تراکنش
-                <input dir="ltr" type="datetime-local" className="input-base mt-1 min-h-11 tabular-nums"
-                  value={whenLocal} onChange={(e) => setWhenLocal(e.target.value)} />
-              </label>
+              <div className="flex-1 text-[11px] text-zinc-400">تاریخ شمسی و ساعت تراکنش
+                <JalaliDateInput withTime ariaLabel="تاریخ شمسی تراکنش" value={whenLocal || datetimeLocalValue()} onChange={setWhenLocal} />
+              </div>
               {whenLocal && !editing && (
                 <button type="button" onClick={() => setWhenLocal("")}
                   className="min-h-11 px-3 rounded-xl bg-zinc-800 text-xs text-zinc-300">الان</button>

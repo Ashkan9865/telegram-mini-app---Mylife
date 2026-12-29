@@ -2,6 +2,9 @@ import React from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { haptic } from "../lib/telegram";
+import {
+  JALALI_MONTHS, addDaysIso, isoToJalali, jalaliMonthDays, jalaliMonthLength, jalaliParts, jalaliToGregorian, jalaliToIso, toLocalDateString,
+} from "../lib/format";
 
 // Shared UI primitives. Touch targets >= 44px, helper text >= 11px,
 // every field gets a persistent label (placeholder is only an example).
@@ -227,6 +230,62 @@ export function SuggestionInput({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * Shamsi date picker (phase 17): quick «امروز/فردا/پس‌فردا» plus
+ * day/month/year selects in Jalali. Value in/out stays Gregorian ISO
+ * (local_date storage); the native Gregorian date input is never shown.
+ */
+export function JalaliDateField({ value, onChange, ariaLabel = "تاریخ شمسی" }: {
+  value: string; onChange: (iso: string) => void; ariaLabel?: string;
+}) {
+  const today = toLocalDateString();
+  const j = isoToJalali(value) ?? isoToJalali(today)!;
+  const faNum = (n: number) => n.toLocaleString("fa-IR", { useGrouping: false });
+  const quick: [string, string][] = [
+    ["امروز", today],
+    ["فردا", addDaysIso(today, 1)],
+    ["پس‌فردا", addDaysIso(today, 2)],
+  ];
+  const set = (jy: number, jm: number, jd: number) => {
+    const day = Math.min(jd, jalaliMonthDays(jy, jm));
+    onChange(jalaliToIso(jy, jm, day));
+  };
+  const years = [j.jy - 1, j.jy, j.jy + 1, j.jy + 2].filter((y, i, a) => a.indexOf(y) === i);
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap gap-1.5" role="group" aria-label={ariaLabel}>
+        {quick.map(([label, iso]) => (
+          <button key={label} type="button" aria-pressed={value === iso}
+            onClick={() => { haptic("select"); onChange(iso); }}
+            className={`min-h-11 px-3.5 rounded-xl text-xs font-semibold border ${value === iso ? "bg-indigo-600 text-white border-indigo-400" : "border-zinc-700 text-zinc-200"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-3 gap-1.5">
+        <select aria-label="روز شمسی" className="input-base text-sm" value={j.jd}
+          onChange={(e) => set(j.jy, j.jm, Number(e.target.value))}>
+          {Array.from({ length: jalaliMonthDays(j.jy, j.jm) }, (_, i) => i + 1).map((d) => (
+            <option key={d} value={d}>{faNum(d)}</option>
+          ))}
+        </select>
+        <select aria-label="ماه شمسی" className="input-base text-sm" value={j.jm}
+          onChange={(e) => set(j.jy, Number(e.target.value), j.jd)}>
+          {JALALI_MONTHS.map((name, i) => (
+            <option key={name} value={i + 1}>{name}</option>
+          ))}
+        </select>
+        <select aria-label="سال شمسی" className="input-base text-sm" value={j.jy}
+          onChange={(e) => set(Number(e.target.value), j.jm, j.jd)}>
+          {years.map((y) => (
+            <option key={y} value={y}>{faNum(y)}</option>
+          ))}
+        </select>
+      </div>
     </div>
   );
 }
@@ -477,5 +536,100 @@ export function BottomSheet({
       </div>
     </div>,
     document.body
+  );
+}
+
+
+/** Jalali date (+ optional time) picker. Value in/out stays Gregorian
+ *  YYYY-MM-DD or YYYY-MM-DDTHH:mm so storage never changes. */
+export function JalaliDateInput({ value, onChange, withTime = false, ariaLabel }: {
+  value: string; onChange: (v: string) => void; withTime?: boolean; ariaLabel?: string;
+}) {
+  const datePart = value ? value.slice(0, 10) : "";
+  const timePart = withTime && value.includes("T") ? value.slice(11, 16) : "12:00";
+  const jp = jalaliParts(datePart || undefined);
+  const years = [jp.y - 1, jp.y, jp.y + 1];
+  const emit = (y: number, m: number, d: number, t = timePart) => {
+    const g = jalaliToGregorian(y, m, Math.min(d, jalaliMonthLength(y, m)));
+    onChange(withTime ? `${g}T${t}` : g);
+  };
+  const sel = "input-base text-center tabular-nums min-w-0";
+  return (
+    <div className="space-y-1.5" role="group" aria-label={ariaLabel || "تاریخ شمسی"}>
+      <div className="grid grid-cols-3 gap-1.5">
+        <select aria-label="روز شمسی" className={sel} value={jp.d} onChange={(e) => emit(jp.y, jp.m, Number(e.target.value))}>
+          {Array.from({ length: jalaliMonthLength(jp.y, jp.m) }, (_, i) => i + 1).map((d) => <option key={d} value={d}>{d}</option>)}
+        </select>
+        <select aria-label="ماه شمسی" className={sel} value={jp.m} onChange={(e) => emit(jp.y, Number(e.target.value), jp.d)}>
+          {JALALI_MONTHS.map((name, i) => <option key={name} value={i + 1}>{name}</option>)}
+        </select>
+        <select aria-label="سال شمسی" className={sel} value={jp.y} onChange={(e) => emit(Number(e.target.value), jp.m, jp.d)}>
+          {years.map((y) => <option key={y} value={y}>{y}</option>)}
+        </select>
+      </div>
+      {withTime && (
+        <input type="time" dir="ltr" aria-label="ساعت" className="input-base tabular-nums w-full" value={timePart}
+          onChange={(e) => emit(jp.y, jp.m, jp.d, e.target.value || "12:00")} />
+      )}
+    </div>
+  );
+}
+
+/** 0–10 slider, null = not answered (never a fake default). */
+export function Slider10({ label, value, onChange, lowLabel, highLabel }: {
+  label: string; value: number | null; onChange: (v: number | null) => void; lowLabel?: string; highLabel?: string;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-xs text-zinc-300">
+        <span>{label}</span>
+        <span className="tabular-nums font-semibold">{value === null ? "ثبت نشده" : `${value} از ۱۰`}</span>
+      </div>
+      <input type="range" min={0} max={10} step={1} dir="ltr" aria-label={label}
+        className="w-full accent-indigo-500 min-h-11" value={value ?? 5}
+        onChange={(e) => onChange(Number(e.target.value))} />
+      <div className="flex justify-between text-[11px] text-zinc-400">
+        <span>{highLabel || "۱۰"}</span>
+        {value !== null && <button type="button" onClick={() => onChange(null)} className="min-h-11 px-2 text-zinc-300 font-semibold">پاک‌کردن</button>}
+        <span>{lowLabel || "۰"}</span>
+      </div>
+    </div>
+  );
+}
+
+/** Multi-value typing input: suggestions only while typing (standing rule). */
+export function TypingMultiInput({ label, selected, onChange, suggestions, placeholder }: {
+  label: string; selected: string[]; onChange: (v: string[]) => void;
+  suggestions: string[]; placeholder?: string;
+}) {
+  const [draft, setDraft] = React.useState("");
+  const add = (raw: string) => {
+    const v = raw.trim();
+    if (v && !selected.includes(v)) onChange([...selected, v]);
+    setDraft("");
+  };
+  return (
+    <div className="space-y-1.5">
+      <div className="text-xs font-medium text-zinc-300">{label}</div>
+      {selected.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {selected.map((v) => (
+            <button key={v} type="button" aria-label={`حذف ${v}`} onClick={() => onChange(selected.filter((x) => x !== v))}
+              className="min-h-11 px-3.5 rounded-xl text-xs font-medium border bg-indigo-600/30 border-indigo-400 text-indigo-100 inline-flex items-center gap-1">
+              {v} <X className="w-3.5 h-3.5" />
+            </button>
+          ))}
+        </div>
+      )}
+      <SuggestionInput ariaLabel={label} placeholder={placeholder || "تایپ کن"} onlyWhileTyping value={draft}
+        onChange={(v) => { if (suggestions.includes(v)) add(v); else setDraft(v); }}
+        suggestions={suggestions.filter((s) => !selected.includes(s)).map((s) => ({ value: s }))} />
+      {draft.trim() && (
+        <button type="button" onClick={() => add(draft)}
+          className="min-h-11 px-3.5 rounded-xl text-xs font-semibold border border-indigo-500/40 bg-indigo-600/15 text-indigo-100">
+          افزودن «{draft.trim()}»
+        </button>
+      )}
+    </div>
   );
 }

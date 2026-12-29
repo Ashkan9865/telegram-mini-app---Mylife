@@ -55,6 +55,11 @@ export interface MealLog {
   carbs_g: number | null;
   fats_g: number | null;
   attention_level?: number|null; distraction_level?: number|null; satisfaction_level?: number|null; intention?: string; eating_speed?: number|null;
+  symptoms?: string[]; foods?: string[]; portion_size?: string;
+  hunger_score?: number | null; pre_emotions?: string[]; eating_reason?: string;
+  mindfulness_score?: number | null; eating_pace?: string; distraction_score?: number | null;
+  distraction_sources?: string[]; body_awareness_score?: number | null; satiety_state?: string;
+  enjoyment_score?: number | null; post_mood?: string; noticed_satiety?: string;
   note: string;
 }
 
