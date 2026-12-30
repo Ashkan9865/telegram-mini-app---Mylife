@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Plus, Trash2, Dumbbell, Pencil, X } from "lucide-react";
+import { Plus, Trash2, Dumbbell, Pencil, X, ChevronDown } from "lucide-react";
 import { api } from "../lib/api";
 import { datetimeLocalValue, formatDateShort, formatDuration, formatNum, formatTime, fromDatetimeLocal } from "../lib/format";
 import { haptic } from "../lib/telegram";
@@ -16,6 +16,36 @@ type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) =
 const HISTORY_PAGE = 15;
 const dtLabel = (iso?: string | null) => (iso ? `${formatDateShort(iso)} • ${formatTime(iso)}` : "—");
 const dateOnlyLabel = (d?: string | null) => (d ? formatDateShort(d) : "—");
+
+/**
+ * V1.2.3 declutter: categorized foldable section. Children mount lazily on
+ * first open and stay mounted (hidden) afterwards, preserving their state.
+ * `openWhen` (e.g. a just-finished session id) opens the section when it
+ * changes to a non-null value.
+ */
+function Fold({ title, hint, openWhen, children }: {
+  title: string; hint?: string; openWhen?: number | null; children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    if (openWhen != null) { setMounted(true); setOpen(true); }
+  }, [openWhen]);
+  return (
+    <div className="card p-4 space-y-3">
+      <button type="button" aria-expanded={open}
+        onClick={() => { setMounted(true); setOpen(!open); }}
+        className="w-full min-h-11 flex items-center justify-between gap-2 text-right">
+        <span>
+          <span className="block text-sm font-bold text-zinc-100">{title}</span>
+          {hint && <span className="block text-[11px] text-zinc-400 mt-0.5">{hint}</span>}
+        </span>
+        <ChevronDown className={`w-5 h-5 shrink-0 text-zinc-400 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {mounted && <div hidden={!open} className="space-y-3">{children}</div>}
+    </div>
+  );
+}
 
 export function GymTab({ onToast }: { onToast: ToastFn }) {
   const [active, setActive] = useState<WorkoutSession | null>(null);
@@ -383,10 +413,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between"><h2 className="text-base font-extrabold">🏋️ باشگاه</h2>
-      <SectionSettings title="باشگاه" onToast={onToast} onChanged={load}
-        groups={[{title:`حرکات ${gymNames.push}`,source:"app",kind:"exercise_push"},{title:`حرکات ${gymNames.pull}`,source:"app",kind:"exercise_pull"},{title:`حرکات ${gymNames.legs}`,source:"app",kind:"exercise_legs"}]}
-        defaults={[{key:"default_sets",label:"ست پیش‌فرض"},{key:"default_reps",label:"تکرار پیش‌فرض"},{key:"gym_push_name",label:"نام دسته اول تمرین",type:"text"},{key:"gym_pull_name",label:"نام دسته دوم تمرین",type:"text"},{key:"gym_legs_name",label:"نام دسته سوم تمرین",type:"text"}]} /></div>
+      <h2 className="text-base font-extrabold">🏋️ باشگاه</h2>
       <GymWeeklyPlan onToast={onToast} onChanged={load} />
       {loadErr && <div className="glass p-4 text-xs text-rose-200 flex items-center justify-between gap-2"><span>{loadErr}</span><button type="button" className="min-h-11 px-4 rounded-xl bg-rose-600 text-white font-bold" onClick={() => { setLoadErr(""); setLoading(true); load(); }}>تلاش دوباره</button></div>}
       {!active ? (
@@ -515,6 +542,8 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
             )}
           </div>
 
+          <GymInsights section="session" active={active} exercises={exercises} history={history} lists={lists} onToast={onToast} onChanged={load} />
+
           <div className="card p-4 space-y-3">
             <SectionTitle>چک‌این بعد تمرین و ثبت خروج</SectionTitle>
             <ScorePicker label="انرژی بعد تمرین" value={postEnergy} onChange={setPostEnergy} onClear={() => setPostEnergy(null)} color="emerald" />
@@ -530,9 +559,11 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
         </>
       )}
 
-      <GymInsights active={active} exercises={exercises} history={history} lists={lists} onToast={onToast} onChanged={load} />
+      <Fold title="رکوردها و نمودارها" hint="آخرین بار، PR، e1RM و حجم عضلانی">
+        <GymInsights section="reports" active={active} exercises={exercises} history={history} lists={lists} onToast={onToast} onChanged={load} />
+      </Fold>
+      <Fold title={`تاریخچه جلسات (${history.length})`} hint="جلسات قبلی، ویرایش و حذف" openWhen={highlightId}>
       <div className="space-y-2">
-        <SectionTitle>جلسات اخیر ({history.length})</SectionTitle>
         {historyErr && (
           <div className="glass p-3.5 text-xs text-rose-200 flex items-center justify-between gap-2">
             <span>{historyErr}</span>
@@ -587,6 +618,16 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
           </>
         )}
       </div>
+
+      </Fold>
+      <Fold title="تنظیمات باشگاه و مخزن حرکات" hint="حرکات Push/Pull/Legs، ست و تکرار پیش‌فرض و نام دسته‌ها">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs text-zinc-300">ویرایش مخزن حرکات و پیش‌فرض‌ها</span>
+          <SectionSettings title="باشگاه" onToast={onToast} onChanged={load}
+        groups={[{title:`حرکات ${gymNames.push}`,source:"app",kind:"exercise_push"},{title:`حرکات ${gymNames.pull}`,source:"app",kind:"exercise_pull"},{title:`حرکات ${gymNames.legs}`,source:"app",kind:"exercise_legs"}]}
+        defaults={[{key:"default_sets",label:"ست پیش‌فرض"},{key:"default_reps",label:"تکرار پیش‌فرض"},{key:"gym_push_name",label:"نام دسته اول تمرین",type:"text"},{key:"gym_pull_name",label:"نام دسته دوم تمرین",type:"text"},{key:"gym_legs_name",label:"نام دسته سوم تمرین",type:"text"}]} />
+        </div>
+      </Fold>
 
       {/* Edit finished session */}
       <BottomSheet

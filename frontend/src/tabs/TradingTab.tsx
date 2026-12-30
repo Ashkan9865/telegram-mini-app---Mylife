@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Calculator, Download, Plus, ArrowLeftRight, Brain, CheckSquare, Trash2, LogOut, Pencil, ChevronDown, Clock } from "lucide-react";
 import { api } from "../lib/api";
-import { datetimeLocalValue, formatDateFullGregorian, formatDateGregorian, formatDuration, formatNum, formatTime, fromDatetimeLocal, getAppTimezone, timezoneLabel } from "../lib/format";
+import { datetimeLocalValue, formatDateFullGregorian, formatDateGregorian, formatDuration, formatNum, formatTime, fromDatetimeLocal, getAppTimezone, timezoneLabel, toLocalDateString } from "../lib/format";
 import { haptic, setBackButtonHandler } from "../lib/telegram";
 import { loadDraft, useFormDraft } from "../lib/draft";
 import type { Trade, TradingVariable } from "../types";
@@ -145,6 +145,32 @@ const dtLabel = (iso?: string | null) => (iso ? `${formatDateGregorian(iso)} •
 /** local_date is a bare YYYY-MM-DD; anchor at noon UTC so no tz shifts the day. */
 const dateOnlyLabel = (d?: string | null) => (d ? formatDateGregorian(d) : "—");
 
+/**
+ * V1.2.3 declutter: categorized foldable section. Children mount lazily on
+ * first open (heavy analysis panels do not fetch on the main view) and stay
+ * mounted afterwards, so their internal state survives closing/reopening.
+ */
+function Fold({ title, hint, defaultOpen = false, children }: {
+  title: string; hint?: string; defaultOpen?: boolean; children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [mounted, setMounted] = useState(defaultOpen);
+  return (
+    <div className="card p-4 space-y-3">
+      <button type="button" aria-expanded={open}
+        onClick={() => { setMounted(true); setOpen(!open); }}
+        className="w-full min-h-11 flex items-center justify-between gap-2 text-right">
+        <span>
+          <span className="block text-sm font-bold text-zinc-100">{title}</span>
+          {hint && <span className="block text-[11px] text-zinc-400 mt-0.5">{hint}</span>}
+        </span>
+        <ChevronDown className={`w-5 h-5 shrink-0 text-zinc-400 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {mounted && <div hidden={!open} className="space-y-3">{children}</div>}
+    </div>
+  );
+}
+
 
 export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const tz = getAppTimezone();
@@ -159,6 +185,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  // V1.2.3: screenshot/exits/check-ins live only in the expanded trade detail.
+  const [expandedTradeId, setExpandedTradeId] = useState<number | null>(null);
   const [confirmDeleteExitId, setConfirmDeleteExitId] = useState<number | null>(null);
   // Journal filters (backend: status=open|closed, market_type, symbol exact)
   const [filterStatus, setFilterStatus] = useState<"" | "open" | "closed">("");
@@ -1044,6 +1072,34 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
     ...journal.map((x) => x.title.trim()).filter(Boolean),
   ])).map((t) => ({ value: t, label: t }));
 
+  // V1.2.3: main view shows today's notebook entries; older ones fold away.
+  const todayStr = toLocalDateString();
+  const journalEntryDate = (x: JournalEntry) =>
+    x.local_date ?? (x.timestamp ? toLocalDateString(x.timestamp) : "");
+  const todayJournal = journal.filter((x) => journalEntryDate(x) === todayStr);
+  const olderJournal = journal.filter((x) => journalEntryDate(x) !== todayStr);
+  const journalEntryCard = (x: JournalEntry) => (
+            <div key={x.id} className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <b>{x.title || journalKindLabel(x.kind)}</b>
+                  <span className="text-zinc-400"> • {journalKindLabel(x.kind)}{x.symbol ? ` • ${x.symbol}` : ""}{x.timeframe ? ` • ${x.timeframe}` : ""} • {x.timestamp ? dtLabel(x.timestamp) : dateOnlyLabel(x.local_date)}</span>
+                </div>
+                <span className="flex shrink-0 gap-1.5">
+                <button type="button" onClick={() => startEditJournal(x)} aria-label="ویرایش دفترچه"
+                  className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                  <Pencil className="w-4 h-4" /> ویرایش
+                </button>
+                <button type="button" onClick={() => deleteJournalEntry(x)} aria-label="حذف از دفترچه"
+                  className="shrink-0 min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
+                  <Trash2 className="w-4 h-4" /> حذف
+                </button>
+                </span>
+              </div>
+              {x.body && <div className="text-zinc-400 mt-1 whitespace-pre-wrap leading-6">{x.body}</div>}
+            </div>
+  );
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between"><h2 className="text-base font-extrabold">📈 ترید</h2>
@@ -1072,12 +1128,6 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
             </div>
           </div>
         </div>
-        <div className="grid grid-cols-4 gap-1.5 text-center text-[11px] pt-2 border-t border-zinc-800/80">
-          <div><div className="text-zinc-400">Win Rate</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.win_rate_pct ?? 0}%</div></div>
-          <div><div className="text-zinc-400">PF</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.profit_factor ?? "—"}</div></div>
-          <div><div className="text-zinc-400">Avg R</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.avg_rr ?? "—"}</div></div>
-          <div><div className="text-zinc-400">DD%</div><div dir="ltr" className="font-semibold tabular-nums text-rose-300">{stats?.stats.max_drawdown_pct ?? 0}%</div></div>
-        </div>
       </div>
       {errBanner("stats")}
       {errBanner("vars")}
@@ -1095,7 +1145,9 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
         </button>
       </div>
 
-      {/* Dual Export + Transfer Quick Actions */}
+      {/* Dual Export + Transfer: tools, folded away from the main view */}
+      {subView === "journal" && (
+      <Fold title="ابزارها و حساب" hint="خروجی CSV و واریز/برداشت">
       <div className="grid grid-cols-3 gap-1.5">
         <button type="button" onClick={() => handleExport("personal")} className="card min-h-11 py-2 px-2 text-[11px] font-medium text-indigo-300 flex items-center justify-center gap-1">
           <Download className="w-4 h-4" /> CSV کامل (احساسات)
@@ -1107,6 +1159,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
           <ArrowLeftRight className="w-4 h-4" /> واریز/برداشت
         </button>
       </div>
+      </Fold>
+      )}
 
       {subView === "calc" && (
         <div className="card p-4">
@@ -1377,7 +1431,7 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
       {subView === "journal" && (
         <div className="space-y-2.5">
-          <div className="card p-4 space-y-2.5"><SectionTitle>دفترچه: تحلیل، سناریو، روز بدون پوزیشن</SectionTitle>
+          <div className="card p-4 space-y-2.5"><SectionTitle>دفترچه امروز: تحلیل، سناریو، روز بدون پوزیشن</SectionTitle>
           <p className="text-[11px] text-zinc-400">ریسک ثابت فعلی: {stats?.account.default_risk_pct ?? 1}٪ — از ⚙ تنظیمات عوضش کن. خروج پله‌ای از دکمه خروج هر پوزیشن با درصد بسته‌شدن ثبت می‌شود.</p>
           {errBanner("journal")}
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="نوع ثبت دفترچه">
@@ -1411,38 +1465,24 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
               لغو ویرایش دفترچه
             </button>
           )}
-          {journal.map((x) => (
-            <div key={x.id} className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <b>{x.title || journalKindLabel(x.kind)}</b>
-                  <span className="text-zinc-400"> • {journalKindLabel(x.kind)}{x.symbol ? ` • ${x.symbol}` : ""}{x.timeframe ? ` • ${x.timeframe}` : ""} • {x.timestamp ? dtLabel(x.timestamp) : dateOnlyLabel(x.local_date)}</span>
-                </div>
-                <span className="flex shrink-0 gap-1.5">
-                <button type="button" onClick={() => startEditJournal(x)} aria-label="ویرایش دفترچه"
-                  className="min-w-11 min-h-11 px-2 rounded-xl bg-indigo-600/20 border border-indigo-500/40 text-indigo-200 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
-                  <Pencil className="w-4 h-4" /> ویرایش
+          {todayJournal.length === 0 && !editingJournal && (
+            <p className="text-[11px] text-zinc-400">امروز هنوز چیزی در دفترچه ننوشته‌ای.</p>
+          )}
+          {todayJournal.map(journalEntryCard)}
+          {(olderJournal.length > 0 || journalHasMore) && (
+            <Fold title={`نوشته‌های قبلی دفترچه (${olderJournal.length})`} hint="تحلیل و سناریوهای روزهای قبل">
+              {olderJournal.map(journalEntryCard)}
+              {journalHasMore && (
+                <button type="button" onClick={loadMoreJournal} disabled={loadingMoreJournal}
+                  className="w-full min-h-11 rounded-xl border border-zinc-700 text-xs font-bold text-zinc-200 disabled:opacity-50">
+                  {loadingMoreJournal ? "در حال بارگذاری..." : "نمایش بیشتر دفترچه"}
                 </button>
-                <button type="button" onClick={() => deleteJournalEntry(x)} aria-label="حذف از دفترچه"
-                  className="shrink-0 min-w-11 min-h-11 px-2 rounded-xl bg-rose-600/15 border border-rose-500/40 text-rose-300 inline-flex items-center justify-center gap-1 text-[11px] font-semibold">
-                  <Trash2 className="w-4 h-4" /> حذف
-                </button>
-                </span>
-              </div>
-              {x.body && <div className="text-zinc-400 mt-1 whitespace-pre-wrap leading-6">{x.body}</div>}
-            </div>
-          ))}
-          {journalHasMore && (
-            <button type="button" onClick={loadMoreJournal} disabled={loadingMoreJournal}
-              className="w-full min-h-11 rounded-xl border border-zinc-700 text-xs font-bold text-zinc-200 disabled:opacity-50">
-              {loadingMoreJournal ? "در حال بارگذاری..." : "نمایش بیشتر دفترچه"}
-            </button>
+              )}
+            </Fold>
           )}
           </div>
 
-          <TradingInsights trades={trades} stats={stats} onToast={onToast} onChanged={load} />
-          <TradingJournalPanel onToast={onToast} />
-          <SectionTitle>ژورنال پوزیشن‌ها ({trades.length})</SectionTitle>
+          <SectionTitle>پوزیشن‌های اخیر ({trades.length})</SectionTitle>
           <div className="card p-3 space-y-2">
             <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="فیلتر وضعیت پوزیشن">
               {([["", "همه"], ["open", "باز"], ["closed", "بسته"]] as const).map(([v, l]) => (
@@ -1541,6 +1581,14 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
                     <div>TP: {t.take_profit_price ?? "—"}</div>
                   </div>
 
+                  <button type="button" aria-expanded={expandedTradeId === t.id}
+                    onClick={() => setExpandedTradeId(expandedTradeId === t.id ? null : t.id)}
+                    className="w-full min-h-11 rounded-xl border border-zinc-700 text-xs font-semibold text-zinc-200 inline-flex items-center justify-center gap-1">
+                    جزئیات پوزیشن (اسکرین‌شات، خروج‌ها، چک‌این‌ها)
+                    <ChevronDown className={`w-4 h-4 transition-transform ${expandedTradeId === t.id ? "rotate-180" : ""}`} />
+                  </button>
+                  {expandedTradeId === t.id && (
+                  <div className="space-y-2">
                   {/^https?:\/\//i.test(t.entry_screenshot_url || "") && (
                     <a href={t.entry_screenshot_url} target="_blank" rel="noreferrer"
                       className="block rounded-xl overflow-hidden border border-zinc-800">
@@ -1590,6 +1638,8 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
 
                   {t.duration_minutes !== null && (
                     <div className="text-[11px] text-zinc-400">مدت: {formatDuration(t.duration_minutes)}</div>
+                  )}
+                  </div>
                   )}
 
                   {confirmDeleteId === t.id ? (
@@ -1650,6 +1700,21 @@ export function TradingTab({ onToast }: { onToast: ToastFn }) {
             )}
             </>
           )}
+
+          {/* Analysis lives in folded report sections, not the main view.
+              Components are preserved unchanged; they mount on first open. */}
+          <Fold title="تحلیل و گزارش‌ها" hint="عملکرد، منحنی موجودی، تفکیک‌ها و مرور هفتگی">
+            <div className="grid grid-cols-4 gap-1.5 text-center text-[11px]">
+              <div><div className="text-zinc-400">Win Rate</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.win_rate_pct ?? 0}%</div></div>
+              <div><div className="text-zinc-400">PF</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.profit_factor ?? "—"}</div></div>
+              <div><div className="text-zinc-400">Avg R</div><div dir="ltr" className="font-semibold tabular-nums">{stats?.stats.avg_rr ?? "—"}</div></div>
+              <div><div className="text-zinc-400">DD%</div><div dir="ltr" className="font-semibold tabular-nums text-rose-300">{stats?.stats.max_drawdown_pct ?? 0}%</div></div>
+            </div>
+            <TradingInsights trades={trades} stats={stats} onToast={onToast} onChanged={load} />
+          </Fold>
+          <Fold title="ژورنال پیشرفته: بک‌تست، استراتژی و ریسک" hint="تحلیل عمیق، سقف‌های ریسک، استراتژی/ستاپ و ورود CSV">
+            <TradingJournalPanel onToast={onToast} />
+          </Fold>
         </div>
       )}
 

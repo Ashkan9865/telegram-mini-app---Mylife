@@ -23,16 +23,22 @@ test("sleep factors: empty is missing (null), explicit zero stays zero", () => {
   const zero = sleepFactorPayload({
     ...emptySleepFactors(),
     caffeineMg: "۰", // Persian zero digit
-    alcoholUnits: "0",
     napMinutes: "0",
   });
   assert.equal(zero.ok, true);
   if (zero.ok) {
     assert.equal(zero.payload.caffeine_mg, 0);
-    assert.equal(zero.payload.alcohol_units, 0);
     assert.equal(zero.payload.nap_minutes_daytime, 0);
+    // V1.2.3: alcohol is gone from the payload entirely.
+    assert.equal("alcohol_units" in zero.payload, false);
+    assert.equal("alcohol_last_at" in zero.payload, false);
   }
   assert.equal(hasFactorDetail(emptySleepFactors()), false);
+  // A legacy draft still carrying removed alcohol keys is not "detail".
+  assert.equal(
+    hasFactorDetail({ ...emptySleepFactors(), alcoholUnits: "2", alcoholLast: "x" } as never),
+    false
+  );
   assert.equal(hasFactorDetail({ ...emptySleepFactors(), stressScore: 7 }), true);
 });
 

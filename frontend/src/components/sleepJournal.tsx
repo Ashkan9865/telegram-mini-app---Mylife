@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "../lib/api";
+import { api, wasQueued } from "../lib/api";
 import {
   JALALI_MONTHS, datetimeLocalValue, formatDateShort, formatDuration, formatNum,
   formatTime, fromDatetimeLocal, jalaliParts, toLocalDateString,
@@ -13,13 +13,17 @@ export {
 } from "../lib/sleepJournal";
 import type { SleepLog } from "../types";
 import { BarChart } from "./charts";
-import { Field, JalaliDateInput, SectionTitle, Slider10, SuggestionInput, TypingMultiInput } from "./ui";
+import { Pencil } from "lucide-react";
+import { Field, JalaliDateInput, SectionTitle, Slider10, SubmitButton, SuggestionInput, TypingMultiInput } from "./ui";
 
 /**
- * Sleep Journal UI (V1.1.8). Quick entry stays the existing pre/post forms;
- * everything here is the optional detailed layer: evening factors, morning
- * condition, and the analytics dashboard. No chip walls — suggestions only
- * appear while typing; categorical factors are plain selects.
+ * Sleep Journal UI (V1.1.8; simplified V1.2.3). Quick entry stays the
+ * simple pre/post check-in (plus nap, dreams, awakenings in CheckInTab);
+ * everything here beyond the nap panel is the optional detailed layer,
+ * grouped into foldable categories that start closed unless they already
+ * hold data. The analytics dashboard lives in reports (AnalyticsTab),
+ * not in the health check-in. No chip walls — compact suggestions appear
+ * on focus and disappear on blur; categorical factors are plain selects.
  */
 
 type Toast = (msg: string, err?: boolean, undo?: () => void) => void;
@@ -87,63 +91,97 @@ const Score10 = ({ label, value, onChange, low, high }: {
 
 // --- Detailed form sections ----------------------------------------------
 
+/** One optional category of the detailed layer: foldable, starts open
+ *  only when it already holds data (edit / restored draft), so a fresh
+ *  form stays short and nothing already entered is hidden. */
+function CategoryFold({ title, hasData, children }: {
+  title: string; hasData: boolean; children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(hasData);
+  return (
+    <div className="glass-row rounded-2xl">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+        className="w-full min-h-11 px-3.5 flex items-center justify-between gap-2 text-xs font-bold text-zinc-100">
+        <span>{title}{hasData ? " •" : ""}</span>
+        <span aria-hidden="true" className="text-zinc-400">{open ? "▾" : "▸"}</span>
+      </button>
+      {open && <div className="px-3.5 pb-3.5 space-y-3.5">{children}</div>}
+    </div>
+  );
+}
+
 export function SleepFactorFields({ value, onChange }: {
   value: SleepFactorState; onChange: (v: SleepFactorState) => void;
 }) {
   const set = (patch: Partial<SleepFactorState>) => onChange({ ...value, ...patch });
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-2.5">
       <p className="text-[11px] text-zinc-400 leading-5">
-        همه اختیاری‌اند. خالی یعنی ثبت نشده؛ صفر یعنی صریحاً «نبود» (مثلاً کافئین ۰ = نخوردم).
+        همه اختیاری‌اند و دسته‌بندی‌شده‌اند؛ هر دسته را فقط اگر لازم بود باز کن.
+        خالی یعنی ثبت نشده؛ صفر یعنی صریحاً «نبود» (مثلاً کافئین ۰ = نخوردم).
       </p>
-      <OptionalDateTime label="رفتن به تخت" value={value.bedtime} onChange={(v) => set({ bedtime: v })} />
-      <div className="grid grid-cols-2 gap-2">
+      <CategoryFold title="زمان‌بندی و چرت روزانه"
+        hasData={Boolean(value.bedtime || value.napMinutes)}>
+        <OptionalDateTime label="رفتن به تخت" value={value.bedtime} onChange={(v) => set({ bedtime: v })} />
+        <NumField label="چرت امروز (مجموع، دقیقه)" placeholder="۰ = نداشتم" value={value.napMinutes} onChange={(v) => set({ napMinutes: v })} />
+      </CategoryFold>
+      <CategoryFold title="کافئین و غذا"
+        hasData={Boolean(value.caffeineMg || value.caffeineLast || value.lastMeal || value.lastMealNote)}>
         <NumField label="کافئین امروز (میلی‌گرم)" placeholder="مثلاً ۱۲۰" value={value.caffeineMg} onChange={(v) => set({ caffeineMg: v })} />
-        <NumField label="الکل (واحد)" placeholder="۰ = نخوردم" value={value.alcoholUnits} onChange={(v) => set({ alcoholUnits: v })} />
-      </div>
-      <OptionalDateTime label="آخرین کافئین" value={value.caffeineLast} onChange={(v) => set({ caffeineLast: v })} />
-      <OptionalDateTime label="آخرین الکل" value={value.alcoholLast} onChange={(v) => set({ alcoholLast: v })} />
-      <div className="grid grid-cols-2 gap-2">
-        <NumField label="ورزش امروز (دقیقه)" placeholder="۰ = نداشتم" value={value.exerciseMinutes} onChange={(v) => set({ exerciseMinutes: v })} />
-        <NumField label="چرت امروز (دقیقه)" placeholder="۰ = نداشتم" value={value.napMinutes} onChange={(v) => set({ napMinutes: v })} />
-      </div>
-      <OptionalDateTime label="پایان آخرین ورزش" value={value.exerciseLast} onChange={(v) => set({ exerciseLast: v })} />
-      <Score10 label="شدت ورزش" value={value.exerciseIntensity} onChange={(v) => set({ exerciseIntensity: v })} low="سبک" high="سنگین" />
-      <Score10 label="استرس قبل خواب (۱ تا ۱۰)" value={value.stressScore} onChange={(v) => set({ stressScore: v })} low="آرام" high="پراسترس" />
-      <Score10 label="خلق عصر (۱ تا ۱۰)" value={value.eveningMood} onChange={(v) => set({ eveningMood: v })} low="پایین" high="خوب" />
-      <NumField label="صفحه‌نمایش قبل تخت (دقیقه)" placeholder="۰ = نداشتم" value={value.screenMinutes} onChange={(v) => set({ screenMinutes: v })} />
-      <OptionalDateTime label="آخرین غذا" value={value.lastMeal} onChange={(v) => set({ lastMeal: v })} />
-      <Field label="یادداشت آخرین غذا">
-        <input className="input-base" placeholder="اختیاری؛ مثلاً شام سنگین" value={value.lastMealNote}
-          onChange={(e) => set({ lastMealNote: e.target.value })} />
-      </Field>
-      <SelectField label="دارو/مکمل شب" value={value.medicationStatus} onChange={(v) => set({ medicationStatus: v })}
-        options={[["none", "نخوردم"], ["taken", "خوردم"]]} />
-      <TypingMultiInput label="نام دارو/مکمل (تایپ کن)" selected={value.medications}
-        onChange={(v) => set({ medications: v })}
-        suggestions={["منیزیم", "ملاتونین", "ویتامین D", "امگا ۳", "کراتین"]}
-        placeholder="تایپ کن؛ مثلاً منیزیم" />
-      <Field label="یادداشت دارو">
-        <input className="input-base" placeholder="اختیاری" value={value.medicationNote}
-          onChange={(e) => set({ medicationNote: e.target.value })} />
-      </Field>
-      <div className="grid grid-cols-3 gap-2">
-        <SelectField label="صدای محیط" value={value.envNoise} onChange={(v) => set({ envNoise: v })}
-          options={[["quiet", "ساکت"], ["moderate", "متوسط"], ["noisy", "پرسروصدا"]]} />
-        <SelectField label="نور محیط" value={value.envLight} onChange={(v) => set({ envLight: v })}
-          options={[["dark", "تاریک"], ["dim", "کم‌نور"], ["bright", "روشن"]]} />
-        <SelectField label="دمای اتاق" value={value.envTemp} onChange={(v) => set({ envTemp: v })}
-          options={[["cold", "سرد"], ["comfortable", "مناسب"], ["warm", "گرم"], ["hot", "داغ"]]} />
-      </div>
-      <Field label="یادداشت محیط">
-        <SuggestionInput ariaLabel="یادداشت محیط" onlyWhileTyping placeholder="تایپ کن؛ یا یادداشت خودت"
-          value={value.envNote} onChange={(v) => set({ envNote: v })}
-          suggestions={["اتاق خنک و تاریک بود", "صدای خیابان می‌آمد", "نور راهرو اذیت می‌کرد", "پتو سنگین بود"].map((x) => ({ value: x }))} />
-      </Field>
-      <Field label="یادداشت عامل‌های امشب">
-        <textarea className="input-base" rows={2} placeholder="اختیاری" value={value.factorsNote}
-          onChange={(e) => set({ factorsNote: e.target.value })} />
-      </Field>
+        <OptionalDateTime label="آخرین کافئین" value={value.caffeineLast} onChange={(v) => set({ caffeineLast: v })} />
+        <OptionalDateTime label="آخرین غذا" value={value.lastMeal} onChange={(v) => set({ lastMeal: v })} />
+        <Field label="یادداشت آخرین غذا">
+          <input className="input-base" placeholder="اختیاری؛ مثلاً شام سنگین" value={value.lastMealNote}
+            onChange={(e) => set({ lastMealNote: e.target.value })} />
+        </Field>
+      </CategoryFold>
+      <CategoryFold title="ورزش و صفحه‌نمایش"
+        hasData={Boolean(value.exerciseMinutes || value.exerciseLast || value.exerciseIntensity !== null || value.screenMinutes)}>
+        <div className="grid grid-cols-2 gap-2">
+          <NumField label="ورزش امروز (دقیقه)" placeholder="۰ = نداشتم" value={value.exerciseMinutes} onChange={(v) => set({ exerciseMinutes: v })} />
+          <NumField label="صفحه‌نمایش قبل تخت (دقیقه)" placeholder="۰ = نداشتم" value={value.screenMinutes} onChange={(v) => set({ screenMinutes: v })} />
+        </div>
+        <OptionalDateTime label="پایان آخرین ورزش" value={value.exerciseLast} onChange={(v) => set({ exerciseLast: v })} />
+        <Score10 label="شدت ورزش" value={value.exerciseIntensity} onChange={(v) => set({ exerciseIntensity: v })} low="سبک" high="سنگین" />
+      </CategoryFold>
+      <CategoryFold title="حال عصر"
+        hasData={value.stressScore !== null || value.eveningMood !== null}>
+        <Score10 label="استرس قبل خواب (۱ تا ۱۰)" value={value.stressScore} onChange={(v) => set({ stressScore: v })} low="آرام" high="پراسترس" />
+        <Score10 label="خلق عصر (۱ تا ۱۰)" value={value.eveningMood} onChange={(v) => set({ eveningMood: v })} low="پایین" high="خوب" />
+      </CategoryFold>
+      <CategoryFold title="دارو و مکمل"
+        hasData={Boolean(value.medicationStatus || value.medications.length || value.medicationNote)}>
+        <SelectField label="دارو/مکمل شب" value={value.medicationStatus} onChange={(v) => set({ medicationStatus: v })}
+          options={[["none", "نخوردم"], ["taken", "خوردم"]]} />
+        <TypingMultiInput label="نام دارو/مکمل" selected={value.medications}
+          onChange={(v) => set({ medications: v })}
+          suggestions={["منیزیم", "ملاتونین", "ویتامین D", "امگا ۳", "کراتین"]}
+          placeholder="تایپ کن یا از پیشنهادها انتخاب کن" />
+        <Field label="یادداشت دارو">
+          <input className="input-base" placeholder="اختیاری" value={value.medicationNote}
+            onChange={(e) => set({ medicationNote: e.target.value })} />
+        </Field>
+      </CategoryFold>
+      <CategoryFold title="محیط خواب و یادداشت"
+        hasData={Boolean(value.envNoise || value.envLight || value.envTemp || value.envNote || value.factorsNote)}>
+        <div className="grid grid-cols-3 gap-2">
+          <SelectField label="صدای محیط" value={value.envNoise} onChange={(v) => set({ envNoise: v })}
+            options={[["quiet", "ساکت"], ["moderate", "متوسط"], ["noisy", "پرسروصدا"]]} />
+          <SelectField label="نور محیط" value={value.envLight} onChange={(v) => set({ envLight: v })}
+            options={[["dark", "تاریک"], ["dim", "کم‌نور"], ["bright", "روشن"]]} />
+          <SelectField label="دمای اتاق" value={value.envTemp} onChange={(v) => set({ envTemp: v })}
+            options={[["cold", "سرد"], ["comfortable", "مناسب"], ["warm", "گرم"], ["hot", "داغ"]]} />
+        </div>
+        <Field label="یادداشت محیط">
+          <SuggestionInput ariaLabel="یادداشت محیط" placeholder="تایپ کن؛ یا یادداشت خودت"
+            value={value.envNote} onChange={(v) => set({ envNote: v })}
+            suggestions={["اتاق خنک و تاریک بود", "صدای خیابان می‌آمد", "نور راهرو اذیت می‌کرد", "پتو سنگین بود"].map((x) => ({ value: x }))} />
+        </Field>
+        <Field label="یادداشت عامل‌های امشب">
+          <textarea className="input-base" rows={2} placeholder="اختیاری" value={value.factorsNote}
+            onChange={(e) => set({ factorsNote: e.target.value })} />
+        </Field>
+      </CategoryFold>
     </div>
   );
 }
@@ -153,26 +191,182 @@ export function SleepMorningFields({ value, onChange }: {
 }) {
   const set = (patch: Partial<SleepMorningState>) => onChange({ ...value, ...patch });
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-2.5">
       <p className="text-[11px] text-zinc-400 leading-5">
-        ساعت‌ها اختیاری‌اند؛ با ساعت به‌خواب‌رفتن و بیداری، مدت و بازده دقیق حساب می‌شود.
-        امتیازها ۱ تا ۱۰ و هر کدام جدا؛ خالی یعنی ثبت نشده.
+        همه اختیاری‌اند و دسته‌بندی‌شده‌اند. با ساعت به‌خواب‌رفتن و بیداری، مدت و
+        بازده دقیق حساب می‌شود. امتیازها ۱ تا ۱۰ و هر کدام جدا؛ خالی یعنی ثبت نشده.
       </p>
-      <OptionalDateTime label="به‌خواب‌رفتن (تقریبی)" value={value.onset} onChange={(v) => set({ onset: v })} />
-      <OptionalDateTime label="بیدارشدن نهایی" value={value.wake} onChange={(v) => set({ wake: v })} />
-      <OptionalDateTime label="بیرون‌آمدن از تخت" value={value.outOfBed} onChange={(v) => set({ outOfBed: v })} />
-      <div className="text-xs font-semibold text-zinc-200 pt-1">کیفیت خواب</div>
-      <Score10 label="کیفیت کلی خواب" value={value.qualityOverall} onChange={(v) => set({ qualityOverall: v })} low="خیلی بد" high="عالی" />
-      <Score10 label="رضایت از خواب" value={value.satisfaction} onChange={(v) => set({ satisfaction: v })} low="ناراضی" high="کاملاً راضی" />
-      <Score10 label="سرحالی بعد خواب" value={value.restfulness} onChange={(v) => set({ restfulness: v })} low="اصلاً" high="کاملاً سرحال" />
-      <Score10 label="انرژی صبح" value={value.morningEnergy} onChange={(v) => set({ morningEnergy: v })} low="بی‌انرژی" high="پرانرژی" />
-      <div className="text-xs font-semibold text-zinc-200 pt-1">وضعیت صبح</div>
-      <Score10 label="خواب‌آلودگی صبح" value={value.sleepiness} onChange={(v) => set({ sleepiness: v })} low="هوشیار" high="خیلی خواب‌آلود" />
-      <Score10 label="خستگی جسمی" value={value.physicalFatigue} onChange={(v) => set({ physicalFatigue: v })} low="ندارم" high="زیاد" />
-      <Score10 label="خستگی ذهنی" value={value.mentalFatigue} onChange={(v) => set({ mentalFatigue: v })} low="ندارم" high="زیاد" />
-      <Score10 label="تمرکز صبح" value={value.concentration} onChange={(v) => set({ concentration: v })} low="کم" high="زیاد" />
-      <Score10 label="خلق صبح" value={value.morningMood} onChange={(v) => set({ morningMood: v })} low="پایین" high="خوب" />
-      <Score10 label="انگیزه صبح" value={value.motivation} onChange={(v) => set({ motivation: v })} low="کم" high="زیاد" />
+      <CategoryFold title="ساعت‌های خواب"
+        hasData={Boolean(value.onset || value.wake || value.outOfBed)}>
+        <OptionalDateTime label="به‌خواب‌رفتن (تقریبی)" value={value.onset} onChange={(v) => set({ onset: v })} />
+        <OptionalDateTime label="بیدارشدن نهایی" value={value.wake} onChange={(v) => set({ wake: v })} />
+        <OptionalDateTime label="بیرون‌آمدن از تخت" value={value.outOfBed} onChange={(v) => set({ outOfBed: v })} />
+      </CategoryFold>
+      <CategoryFold title="کیفیت خواب"
+        hasData={[value.qualityOverall, value.satisfaction, value.restfulness, value.morningEnergy].some((v) => v !== null)}>
+        <Score10 label="کیفیت کلی خواب" value={value.qualityOverall} onChange={(v) => set({ qualityOverall: v })} low="خیلی بد" high="عالی" />
+        <Score10 label="رضایت از خواب" value={value.satisfaction} onChange={(v) => set({ satisfaction: v })} low="ناراضی" high="کاملاً راضی" />
+        <Score10 label="سرحالی بعد خواب" value={value.restfulness} onChange={(v) => set({ restfulness: v })} low="اصلاً" high="کاملاً سرحال" />
+        <Score10 label="انرژی صبح" value={value.morningEnergy} onChange={(v) => set({ morningEnergy: v })} low="بی‌انرژی" high="پرانرژی" />
+      </CategoryFold>
+      <CategoryFold title="وضعیت صبح"
+        hasData={[value.sleepiness, value.physicalFatigue, value.mentalFatigue, value.concentration, value.morningMood, value.motivation].some((v) => v !== null)}>
+        <Score10 label="خواب‌آلودگی صبح" value={value.sleepiness} onChange={(v) => set({ sleepiness: v })} low="هوشیار" high="خیلی خواب‌آلود" />
+        <Score10 label="خستگی جسمی" value={value.physicalFatigue} onChange={(v) => set({ physicalFatigue: v })} low="ندارم" high="زیاد" />
+        <Score10 label="خستگی ذهنی" value={value.mentalFatigue} onChange={(v) => set({ mentalFatigue: v })} low="ندارم" high="زیاد" />
+        <Score10 label="تمرکز صبح" value={value.concentration} onChange={(v) => set({ concentration: v })} low="کم" high="زیاد" />
+        <Score10 label="خلق صبح" value={value.morningMood} onChange={(v) => set({ morningMood: v })} low="پایین" high="خوب" />
+        <Score10 label="انگیزه صبح" value={value.motivation} onChange={(v) => set({ motivation: v })} low="کم" high="زیاد" />
+      </CategoryFold>
+    </div>
+  );
+}
+
+// --- Nap logging (simple check-in; stays in health, V1.2.3) ---------------
+
+/**
+ * Nap logging, moved here from the old SleepInsights panel so removing
+ * analysis from the health check-in does not remove the nap form.
+ * ONE typing field for duration is primary; ready durations are only
+ * compact suggestions under that field while it is focused (all of them
+ * on focus, filtered while typing) — never a wall of buttons.
+ * Start/end (Jalali) and duration stay in sync; recent naps are editable.
+ */
+export function SleepNapPanel({ logs, onToast, onChanged }: {
+  logs: SleepLog[]; onToast: Toast; onChanged: () => void;
+}) {
+  const [napStart, setNapStart] = useState(() => datetimeLocalValue(new Date(Date.now() - 30 * 60000)));
+  const [napEnd, setNapEnd] = useState(() => datetimeLocalValue());
+  const [durationText, setDurationText] = useState("30");
+  const [durationFocused, setDurationFocused] = useState(false);
+  const [durationTyped, setDurationTyped] = useState(false);
+  const [editingNap, setEditingNap] = useState<SleepLog | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const syncDurationFromTimes = (start: string, end: string) => {
+    const a = fromDatetimeLocal(start); const b = fromDatetimeLocal(end);
+    if (a && b) {
+      const m = Math.round((Date.parse(b) - Date.parse(a)) / 60000);
+      if (m > 0) setDurationText(String(m));
+    }
+  };
+  const applyDuration = (text: string, typed = false) => {
+    const clean = normalizeNumericText(text);
+    setDurationText(clean);
+    setDurationTyped(typed);
+    const minutes = Number(clean);
+    const endIso = fromDatetimeLocal(napEnd);
+    if (Number.isFinite(minutes) && minutes > 0 && minutes <= 720 && endIso) {
+      setNapStart(datetimeLocalValue(new Date(Date.parse(endIso) - minutes * 60000)));
+    }
+  };
+  const changeStart = (v: string) => { setNapStart(v); syncDurationFromTimes(v, napEnd); };
+  const changeEnd = (v: string) => { setNapEnd(v); syncDurationFromTimes(napStart, v); };
+
+  function resetForm() {
+    setEditingNap(null);
+    setNapEnd(datetimeLocalValue());
+    setNapStart(datetimeLocalValue(new Date(Date.now() - 30 * 60000)));
+    setDurationText("30");
+    setDurationTyped(false);
+  }
+  function startEdit(n: SleepLog) {
+    setEditingNap(n);
+    const end = n.ended_at || n.timestamp;
+    const start = n.started_at || (n.duration_minutes
+      ? new Date(Date.parse(end) - n.duration_minutes * 60000).toISOString() : end);
+    setNapStart(datetimeLocalValue(start));
+    setNapEnd(datetimeLocalValue(end));
+    setDurationText(String(n.duration_minutes ?? Math.max(1, Math.round((Date.parse(end) - Date.parse(start)) / 60000))));
+    setDurationTyped(false);
+  }
+
+  async function saveNap() {
+    const startIso = fromDatetimeLocal(napStart);
+    const endIso = fromDatetimeLocal(napEnd);
+    const minutes = Number(normalizeNumericText(durationText));
+    if (!startIso || !endIso) return onToast("ساعت شروع و پایان چرت را هر دو وارد کن", true);
+    if (Date.parse(endIso) <= Date.parse(startIso)) return onToast("ساعت پایان چرت باید بعد از شروع باشد", true);
+    if (!Number.isFinite(minutes) || minutes < 1 || minutes > 720) return onToast("مدت چرت را به دقیقه وارد کن", true);
+    setSaving(true);
+    try {
+      const payload = { started_at: startIso, ended_at: endIso, duration_minutes: Math.round(minutes) };
+      const res = editingNap
+        ? await api.patch<any>(`/api/sleep/${editingNap.id}`, payload)
+        : await api.post<any>("/api/sleep/nap", payload);
+      onToast(wasQueued(res) ? "آفلاین ذخیره شد" : editingNap ? "چرت ویرایش شد" : "چرت ثبت شد");
+      resetForm(); onChanged();
+    } catch (e) { onToast(e instanceof Error ? e.message : "خطا در ثبت چرت", true); }
+    finally { setSaving(false); }
+  }
+  const recentNaps = logs
+    .filter((s) => s.sleep_kind === "nap" || (s.note || "").includes("چرت"))
+    .slice(0, 5);
+  const suggestions = [20, 30, 45, 60, 90]
+    .filter((m) => !durationTyped || !durationText || String(m).startsWith(normalizeNumericText(durationText)));
+
+  return (
+    <div className="card p-4 space-y-3">
+      <SectionTitle>{editingNap ? "ویرایش چرت" : "ثبت چرت"}</SectionTitle>
+      <div className="space-y-2">
+        <Field label="مدت چرت (دقیقه)">
+          <input dir="ltr" inputMode="numeric" className="input-base tabular-nums" placeholder="مثلاً ۳۵"
+            aria-label="مدت چرت به دقیقه" value={durationText}
+            onChange={(e) => applyDuration(e.target.value, true)}
+            onFocus={() => { setDurationFocused(true); setDurationTyped(false); }}
+            onBlur={() => setDurationFocused(false)} />
+          {durationFocused && suggestions.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1.5" role="listbox" aria-label="پیشنهاد مدت چرت">
+              {suggestions.map((m) => (
+                <button key={m} type="button" role="option" aria-selected={durationText === String(m)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyDuration(String(m))}
+                  className="min-h-11 px-3 rounded-full text-xs font-medium border border-sky-500/40 bg-sky-600/15 text-sky-100">
+                  {m} دقیقه
+                </button>
+              ))}
+            </div>
+          )}
+        </Field>
+        <div className="grid grid-cols-1 gap-2">
+          <Field label="شروع چرت (تاریخ شمسی و ساعت)">
+            <JalaliDateInput withTime ariaLabel="شروع چرت" value={napStart} onChange={changeStart} />
+          </Field>
+          <Field label="پایان چرت (تاریخ شمسی و ساعت)">
+            <JalaliDateInput withTime ariaLabel="پایان چرت" value={napEnd} onChange={changeEnd} />
+          </Field>
+          <button type="button" onClick={() => changeEnd(datetimeLocalValue())}
+            className="min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold">پایان = الان</button>
+        </div>
+        <SubmitButton variant="secondary" loading={saving} onClick={saveNap}>
+          {editingNap ? "ذخیره ویرایش چرت" : "ثبت چرت"}
+        </SubmitButton>
+        {editingNap && (
+          <button type="button" onClick={resetForm}
+            className="w-full min-h-11 rounded-xl border border-zinc-700 text-xs font-semibold">لغو ویرایش</button>
+        )}
+        {recentNaps.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-zinc-400">چرت‌های اخیر</div>
+            {recentNaps.map((n) => (
+              <div key={n.id} className="glass-row rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2">
+                <span className="tabular-nums" dir="ltr">
+                  {n.started_at && n.ended_at
+                    ? `${formatTime(n.started_at)} – ${formatTime(n.ended_at)}`
+                    : formatTime(n.timestamp)}
+                </span>
+                <span className="text-zinc-300">
+                  {n.duration_minutes ? formatDuration(n.duration_minutes) : ""} • {formatDateShort(n.local_date)}
+                </span>
+                <button type="button" onClick={() => startEdit(n)} aria-label="ویرایش این چرت"
+                  className="min-h-11 px-3 rounded-xl border border-zinc-700 text-xs font-semibold inline-flex items-center gap-1">
+                  <Pencil className="w-3.5 h-3.5" /> ویرایش
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -7,10 +7,10 @@ import { loadDraft, useFormDraft } from "../lib/draft";
 import type { MealLog, SleepLog } from "../types";
 import { DraftIndicator, EmptyState, ErrorCard, Field, JalaliDateInput, ScorePicker, SectionTitle, Segmented, Skeleton, Slider10, SubmitButton, SuggestionInput, TypingMultiInput } from "../components/ui";
 import { SectionSettings } from "../components/SectionSettings";
-import { FoodInsightsPanel, MealExtras, MedicationPanel, SleepInsights } from "../components/healthPanels";
+import { FoodInsightsPanel, MealExtras, MedicationPanel } from "../components/healthPanels";
 import { EmotionJournalPanel } from "../components/emotionJournal";
 import {
-  SleepAnalyticsPanel, SleepFactorFields, SleepMorningFields,
+  SleepFactorFields, SleepMorningFields, SleepNapPanel,
   emptySleepFactors, emptySleepMorning, hasFactorDetail, hasMorningDetail,
   sleepFactorPayload, sleepFactorsFromLog, sleepMorningFromLog, sleepMorningPayload,
   type SleepFactorState, type SleepMorningState,
@@ -70,8 +70,10 @@ const SLEEP_MOODS = [
   { value: "stressed", label: "پراسترس" },
 ];
 
-/** Phase 16: mood tags by typing only (compact suggestions like trading
- *  symbols); no ready-made chip wall. Selected tags show as removable chips. */
+/** V1.2.3: compact mood suggestions appear on focus even while empty
+ *  («آرام» without typing «آ»), filter while typing, vanish on blur; a
+ *  typed mood outside the list gets an «افزودن …» button. No chip wall;
+ *  selected tags show as removable chips. */
 function MoodTagInput({ selected, onChange }: { selected: string[]; onChange: (v: string[]) => void }) {
   const [draft, setDraft] = useState("");
   const labelOf = (v: string) => SLEEP_MOODS.find((m) => m.value === v)?.label ?? v;
@@ -97,20 +99,15 @@ function MoodTagInput({ selected, onChange }: { selected: string[]; onChange: (v
           ))}
         </div>
       )}
-      <SuggestionInput ariaLabel="حال‌وهوا" placeholder="تایپ کن؛ مثلاً آرام" onlyWhileTyping
+      <SuggestionInput ariaLabel="حال‌وهوا" placeholder="انتخاب کن یا تایپ کن؛ مثلاً آرام"
         value={draft}
+        onAddCustom={add}
         onChange={(v) => {
           // Picking a suggestion adds the tag immediately.
           if (SLEEP_MOODS.some((m) => m.value === v)) add(v);
           else setDraft(v);
         }}
         suggestions={SLEEP_MOODS.filter((m) => !selected.includes(m.value))} />
-      {draft.trim() && (
-        <button type="button" onClick={() => add(draft)}
-          className="min-h-11 px-3.5 rounded-xl text-xs font-semibold border border-indigo-500/40 bg-indigo-600/15 text-indigo-100">
-          افزودن «{draft.trim()}»
-        </button>
-      )}
     </div>
   );
 }
@@ -188,7 +185,6 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
   const [postFactors, setPostFactors] = useState<SleepFactorState>(emptySleepFactors);
   const [postMorning, setPostMorning] = useState<SleepMorningState>(emptySleepMorning);
   const [showPostDetail, setShowPostDetail] = useState(false);
-  const [sleepRefreshKey, setSleepRefreshKey] = useState(0);
 
   /* ---- قبل غذا ---- */
   const [preSlot, setPreSlot] = useState<MealSlot>("lunch");
@@ -375,7 +371,6 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
       setEditingSleep(null);
       if (wasQueued(res)) onToast("آفلاین ذخیره شد؛ در انتظار ارسال می‌ماند");
       else onToast(wasEditing ? "ویرایش خواب ذخیره شد" : sleepMode === "pre_sleep" ? "چک‌این قبل خواب ثبت شد" : `چک‌این بیداری ثبت شد${res.duration_minutes ? ` (${formatDuration(res.duration_minutes)})` : ""}`);
-      setSleepRefreshKey((k) => k + 1);
       await loadSleep();
     } catch (err) {
       haptic("error");
@@ -585,7 +580,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               </Field>
               <button type="button" aria-expanded={showPreDetail} onClick={() => setShowPreDetail(!showPreDetail)}
                 className="w-full min-h-11 rounded-xl border border-zinc-700 text-zinc-100 text-xs font-bold">
-                {showPreDetail ? "بستن جزئیات عامل‌های امشب" : "جزئیات بیشتر: عامل‌های امشب (اختیاری)"}
+                {showPreDetail ? "بستن جزئیات عامل‌های امشب" : "جزئیات بیشتر (اختیاری، دسته‌بندی‌شده): عامل‌های امشب"}
               </button>
               {showPreDetail && (
                 <div className="border-t border-zinc-800 pt-3">
@@ -667,7 +662,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               </Field>
               <button type="button" aria-expanded={showPostDetail} onClick={() => setShowPostDetail(!showPostDetail)}
                 className="w-full min-h-11 rounded-xl border border-zinc-700 text-zinc-100 text-xs font-bold">
-                {showPostDetail ? "بستن جزئیات خواب و وضعیت صبح" : "جزئیات بیشتر: ساعت‌ها، کیفیت ۱ تا ۱۰ و وضعیت صبح (اختیاری)"}
+                {showPostDetail ? "بستن جزئیات خواب و وضعیت صبح" : "جزئیات بیشتر (اختیاری، دسته‌بندی‌شده): ساعت‌ها، کیفیت و وضعیت صبح"}
               </button>
               {showPostDetail && (
                 <div className="border-t border-zinc-800 pt-3 space-y-4">
@@ -684,9 +679,9 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
             </div>
           )}
 
-          <SleepAnalyticsPanel onToast={onToast} refreshKey={sleepRefreshKey}
-            onEditLog={(id) => { const rec = sleepLogs.find((x) => x.id === id); if (rec) editSleep(rec); else onToast("این رکورد در فهرست فعلی نیست؛ از تاریخچه پایین پیداش کن", true); }} />
-          <SleepInsights logs={sleepLogs} onToast={onToast} onChanged={() => { setSleepRefreshKey((k) => k + 1); void loadSleep(); }} />
+          {/* V1.2.3: sleep analysis lives only in reports (AnalyticsTab);
+              the simple nap form stays here in health. */}
+          <SleepNapPanel logs={sleepLogs} onToast={onToast} onChanged={() => { void loadSleep(); }} />
           <div className="space-y-2">
             <SectionTitle>آخرین لاگ‌های خواب</SectionTitle>
             {sleepState.loading && sleepLogs.length === 0 ? <Skeleton rows={3} />
@@ -753,7 +748,7 @@ export function CheckInTab({ onToast }: { onToast: Toast }) {
               <MealExtras logs={mealLogs}
                 onRepeat={(m) => { setPreMealName(m.meal_name || ""); setPreSlot((m.meal_slot === "other" ? "lunch" : m.meal_slot) as MealSlot); onToast("غذای قبلی تکرار شد"); }} />
               <Field label="نیت قبل غذا">
-                <SuggestionInput ariaLabel="نیت قبل غذا" onlyWhileTyping placeholder="تایپ کن؛ یا نیت شخصی بنویس" value={intention} onChange={setIntention}
+                <SuggestionInput ariaLabel="نیت قبل غذا" placeholder="تایپ کن؛ یا نیت شخصی بنویس" value={intention} onChange={setIntention}
                   suggestions={["قرار نیست عجله کنم", "به طعم و بو و بافت غذا توجه می‌کنم", "بین لقمه‌ها مکث می‌کنم", "به نشانه‌های سیری بدنم توجه می‌کنم", "قرار نیست تمام بشقاب را بخورم"].map((x) => ({ value: x }))} />
               </Field>
               <Field label="یادداشت">

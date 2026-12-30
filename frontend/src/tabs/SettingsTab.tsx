@@ -173,8 +173,8 @@ export function SettingsTab({ onToast, onNavigate }: { onToast: ToastFn; onNavig
     <div className="glass p-4 space-y-1">
       <SectionTitle>نسخه برنامه</SectionTitle>
       <p className="text-xs text-zinc-300 leading-6">
-        نسخه فعلی: <b dir="ltr" className="tabular-nums">V{APP_VERSION}</b> (ژورنال احساسات)
-        {" • "}نسخه قبلی: <span dir="ltr" className="tabular-nums">V{PREVIOUS_APP_VERSION}</span> (ژورنال خواب)
+        نسخه فعلی: <b dir="ltr" className="tabular-nums">V{APP_VERSION}</b> (مرتب‌سازی و خلوت‌سازی)
+        {" • "}نسخه قبلی: <span dir="ltr" className="tabular-nums">V{PREVIOUS_APP_VERSION}</span> (برنامه هفتگی باشگاه)
       </p>
     </div>
 
