@@ -8,6 +8,7 @@ import type { WorkoutExercise, WorkoutSession } from "../types";
 import { BottomSheet, JalaliDateInput, ScorePicker, SectionTitle, SubmitButton, SuggestionInput } from "../components/ui";
 import { GymInsights } from "../components/activityGymPanels";
 import { GymWeeklyPlan } from "../components/gymWeeklyPlan";
+import type { GymDayKey } from "../lib/gymProgram";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
 import { SectionSettings } from "../components/SectionSettings";
 
@@ -208,11 +209,16 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
     } finally { setLoadingMore(false); }
   }
 
-  async function startSession() {
+  async function startSession(dayKey?: GymDayKey) {
+    const dayType = dayKey === "push" ? gymNames.push : dayKey === "pull" ? gymNames.pull : dayKey === "legs" ? gymNames.legs : null;
+    if (dayKey) {
+      setSplit(dayKey === "push" ? "exercise_push" : dayKey === "pull" ? "exercise_pull" : "exercise_legs");
+      if (dayType) setWorkoutType(dayType);
+    }
     setSaving(true);
     try {
       await api.post("/api/workout/start", {
-        workout_type: workoutType.trim() || "strength",
+        workout_type: (dayType ?? workoutType).trim() || "strength",
         pre_energy: preEnergy,
         pre_stress: preStress,
         pre_mood: preMood.trim(),
@@ -414,7 +420,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
   return (
     <div className="space-y-4">
       <h2 className="text-base font-extrabold">🏋️ باشگاه</h2>
-      <GymWeeklyPlan onToast={onToast} onChanged={load} />
+      <GymWeeklyPlan variant="summary" canStart={!active && !saving} onStartDay={(day) => startSession(day)} onToast={onToast} onChanged={load} />
       {loadErr && <div className="glass p-4 text-xs text-rose-200 flex items-center justify-between gap-2"><span>{loadErr}</span><button type="button" className="min-h-11 px-4 rounded-xl bg-rose-600 text-white font-bold" onClick={() => { setLoadErr(""); setLoading(true); load(); }}>تلاش دوباره</button></div>}
       {!active ? (
         <div className="card p-4 space-y-3.5">
@@ -441,7 +447,7 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
           <label className="block text-[11px] text-zinc-400">یادداشت
             <input className="input-base mt-1 min-h-11" placeholder="اختیاری" value={preNote} onChange={(e) => setPreNote(e.target.value)} />
           </label>
-          <SubmitButton variant="primary" loading={saving} onClick={startSession}>
+          <SubmitButton variant="primary" loading={saving} onClick={() => startSession()}>
             <span className="inline-flex items-center gap-1.5 justify-center">
               <Dumbbell className="w-4 h-4" /> ثبت ورود و شروع تمرین
             </span>
@@ -462,6 +468,9 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
               </span>
             </div>
 
+            <GymWeeklyPlan variant="active" onToast={onToast} onChanged={load}
+              activeDayKey={active.workout_type === gymNames.pull || active.workout_type === "Pull" ? "pull"
+                : active.workout_type === gymNames.legs || active.workout_type === "Legs" ? "legs" : "push"} />
             <div className="grid grid-cols-3 gap-2">
               {splitBtn("exercise_push", gymNames.push)}
               {splitBtn("exercise_pull", gymNames.pull)}
@@ -509,9 +518,9 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
             {exercises.length > 0 && (
               <div className="space-y-1.5 pt-2 border-t border-zinc-800">
                 {exercises.map((ex) => (
-                  <div key={ex.id} className="flex items-center justify-between gap-2 bg-zinc-950/70 rounded-xl px-3 py-2 text-xs">
+                  <div key={ex.id} className="space-y-2 bg-zinc-950/70 rounded-xl px-3 py-2 text-xs">
                     <div className="min-w-0">
-                      <div className="font-medium text-zinc-200">{ex.exercise_name}</div>
+                      <div className="font-medium text-zinc-200 leading-6 break-words">{ex.exercise_name}</div>
                       <div dir="ltr" className="text-[11px] text-zinc-400 tabular-nums text-right">
                         {ex.sets} × {ex.reps} @ {ex.weight}{ex.weight_unit}
                         {ex.rpe ? ` • RPE ${ex.rpe}` : ""}
@@ -620,7 +629,8 @@ export function GymTab({ onToast }: { onToast: ToastFn }) {
       </div>
 
       </Fold>
-      <Fold title="تنظیمات باشگاه و مخزن حرکات" hint="حرکات Push/Pull/Legs، ست و تکرار پیش‌فرض و نام دسته‌ها">
+      <Fold title="تنظیمات باشگاه و مخزن حرکات" hint="برنامه هفتگی و حرکات Push/Pull/Legs هرکدام تاشو، ست و تکرار پیش‌فرض و نام دسته‌ها">
+        <GymWeeklyPlan variant="settings" onToast={onToast} onChanged={load} />
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs text-zinc-300">ویرایش مخزن حرکات و پیش‌فرض‌ها</span>
           <SectionSettings title="باشگاه" onToast={onToast} onChanged={load}

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Check, Pencil, Plus, RefreshCw, Repeat, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Pencil, Play, Plus, RefreshCw, Repeat, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
 import { formatDateShort } from "../lib/format";
 import { haptic } from "../lib/telegram";
@@ -12,9 +12,17 @@ import {
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
-/** V1.2.2: this week's program, clear until Friday; next week resets fresh.
- * Editable, swappable variants, done links into the workout log. */
-export function GymWeeklyPlan({ onToast, onChanged }: { onToast: ToastFn; onChanged: () => void }) {
+/** V1.2.2 weekly program; V1.2.4 layout: main gym shows only a clean
+ * summary with a start button per day, the full exercise lists live
+ * foldable in settings (Push/Pull/Legs each its own section), and the
+ * active session shows only that day's exercises. Cards are stacked
+ * full-width rows so name/sets never squeeze beside the kg input. */
+export function GymWeeklyPlan({ onToast, onChanged, variant = "settings", activeDayKey, canStart = true, onStartDay }: {
+  onToast: ToastFn; onChanged: () => void;
+  variant?: "summary" | "settings" | "active";
+  activeDayKey?: GymDayKey; canStart?: boolean;
+  onStartDay?: (day: GymDayKey) => void;
+}) {
   const [plan, setPlan] = useState<GymPlan | null>(null);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -28,6 +36,7 @@ export function GymWeeklyPlan({ onToast, onChanged }: { onToast: ToastFn; onChan
   const [adjustSlot, setAdjustSlot] = useState("");
   const [addingDay, setAddingDay] = useState<GymDayKey | null>(null);
   const [newName, setNewName] = useState("");
+  const [openDays, setOpenDays] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     try {
@@ -90,29 +99,69 @@ export function GymWeeklyPlan({ onToast, onChanged }: { onToast: ToastFn; onChan
 
   const progress = planProgress(plan.items);
 
-  return (
-    <div className="card p-4 space-y-3">
-      <div className="flex items-start justify-between gap-2">
+  if (variant === "summary") {
+    return (
+      <div className="card p-4 space-y-3">
         <div>
           <SectionTitle>برنامه این هفته باشگاه</SectionTitle>
           <div className="text-[11px] text-zinc-400 mt-0.5">
             شنبه {formatDateShort(plan.week_start)} تا جمعه {formatDateShort(plan.week_end)} • {progress.done} از {progress.total} انجام شده
           </div>
+          <div className="text-[11px] text-zinc-500">حرکت‌ها در تنظیمات باشگاه‌اند؛ شروع تمرین، حرکت‌های همان روز را نشان می‌دهد.</div>
+        </div>
+        {GYM_DAYS.map((day) => {
+          const dayItems = plan.items.filter((i) => i.day_key === day.key);
+          const dp = planProgress(dayItems);
+          return (
+            <div key={day.key} className="flex items-center justify-between gap-2 rounded-xl bg-zinc-950/70 px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-zinc-100 break-words">{day.label}</div>
+                <div className="text-[11px] text-zinc-400 tabular-nums">{dp.done} از {dp.total} حرکت انجام شده</div>
+              </div>
+              <button type="button" disabled={!canStart || busy} onClick={() => onStartDay?.(day.key)}
+                className="min-h-11 px-3 rounded-xl bg-emerald-600 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 whitespace-nowrap disabled:opacity-50">
+                <Play className="w-4 h-4" /> شروع تمرین
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  const visibleDays = variant === "active" && activeDayKey
+    ? GYM_DAYS.filter((d) => d.key === activeDayKey) : GYM_DAYS;
+
+  return (
+    <div className="card p-4 space-y-3">
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <SectionTitle>{variant === "active" ? "حرکت‌های این تمرین" : "برنامه این هفته و حرکت‌ها"}</SectionTitle>
+          <div className="text-[11px] text-zinc-400 mt-0.5">
+            شنبه {formatDateShort(plan.week_start)} تا جمعه {formatDateShort(plan.week_end)} • {progress.done} از {progress.total} انجام شده
+          </div>
           <div className="text-[11px] text-zinc-500">هفته بعد برنامه تازه ساخته می‌شود؛ تاریخچه می‌ماند.</div>
         </div>
-        <button type="button" disabled={busy}
+        {variant !== "active" && <button type="button" disabled={busy}
           onClick={() => act(() => api.post("/api/gym/plan/generate", { regenerate: true }), "برنامه این هفته از نو ساخته شد")}
           className="min-h-11 px-3 rounded-xl bg-zinc-800 text-zinc-200 text-[11px] font-bold inline-flex items-center gap-1 shrink-0 disabled:opacity-50">
           <RefreshCw className="w-4 h-4" /> ساخت دوباره
-        </button>
+        </button>}
       </div>
 
-      {GYM_DAYS.map((day) => {
+      {visibleDays.map((day) => {
         const items = plan.items.filter((i) => i.day_key === day.key);
+        const dayOpen = variant === "active" ? true : Boolean(openDays[day.key]);
         return (
-          <div key={day.key} className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <div className="text-xs font-extrabold text-zinc-200">{day.label}</div>
+          <div key={day.key} className="space-y-1.5 rounded-xl border border-zinc-800/80 p-2">
+            <div className="flex items-center justify-between gap-2">
+              <button type="button" aria-expanded={dayOpen}
+                onClick={() => setOpenDays((o) => ({ ...o, [day.key]: !dayOpen }))}
+                className="min-h-11 flex-1 min-w-0 flex items-center gap-1.5 text-right">
+                <ChevronDown className={`w-4 h-4 shrink-0 text-zinc-400 transition-transform ${dayOpen ? "rotate-180" : ""}`} />
+                <span className="text-xs font-extrabold text-zinc-200 break-words">{day.label}</span>
+                <span className="text-[11px] text-zinc-500 tabular-nums shrink-0">({items.length} حرکت)</span>
+              </button>
               <button type="button" onClick={() => { setAddingDay(day.key); setNewName(""); }}
                 className="min-h-11 px-2 rounded-lg text-[11px] text-indigo-300 inline-flex items-center gap-1">
                 <Plus className="w-4 h-4" /> حرکت
@@ -135,12 +184,12 @@ export function GymWeeklyPlan({ onToast, onChanged }: { onToast: ToastFn; onChan
                   className="min-w-11 min-h-11 rounded-xl bg-zinc-800 text-zinc-200 inline-flex items-center justify-center"><X className="w-4 h-4" /></button>
               </div>
             )}
-            {items.map((item) => (
+            {dayOpen && <>{items.map((item) => (
               <div key={item.id}
                 className={`rounded-xl px-3 py-2 text-xs space-y-1.5 ${item.included ? "bg-zinc-950/70" : "bg-zinc-950/40 opacity-70"}`}>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className={`font-medium ${item.status === "done" ? "text-emerald-300" : item.status === "skipped" ? "text-zinc-500 line-through" : "text-zinc-200"}`}>
+                <div className="space-y-2">
+                  <div className="w-full min-w-0">
+                    <div className={`font-medium leading-6 break-words ${item.status === "done" ? "text-emerald-300" : item.status === "skipped" ? "text-zinc-500 line-through" : "text-zinc-200"}`}>
                       {item.exercise_name}
                       {item.optional && <span className="text-[10px] text-amber-300"> • اختیاری</span>}
                       {item.status === "done" && <span className="text-[10px]"> • انجام شد ✓</span>}
@@ -151,32 +200,32 @@ export function GymWeeklyPlan({ onToast, onChanged }: { onToast: ToastFn; onChan
                     </div>
                   </div>
                   {item.included && item.status === "planned" && (
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center gap-1.5 w-full">
                       <input dir="ltr" inputMode="decimal" placeholder="kg" aria-label={`وزنه ${item.exercise_name}`}
-                        className="input-base w-16 min-h-11 text-center tabular-nums"
+                        className="input-base flex-1 min-w-0 min-h-11 text-center tabular-nums"
                         value={weights[item.id] ?? ""}
                         onChange={(e) => setWeights((w) => ({ ...w, [item.id]: normalizeNumericText(e.target.value) }))} />
                       <button type="button" disabled={busy}
                         onClick={() => act(() => api.post(`/api/gym/plan/item/${item.id}/done`,
                           { weight: weights[item.id] ? Number(weights[item.id]) : undefined }),
                           "ثبت شد و به لاگ تمرین رفت")}
-                        className="min-h-11 px-3 rounded-xl bg-emerald-600 text-white text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-50">
+                        className="min-h-11 px-3 rounded-xl bg-emerald-600 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 shrink-0 whitespace-nowrap disabled:opacity-50">
                         <Check className="w-4 h-4" /> انجام شد
                       </button>
                     </div>
                   )}
                 </div>
                 {item.status !== "done" && (
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="grid grid-cols-2 min-[420px]:grid-cols-4 gap-1.5">
                     {item.alternatives.length > 1 && (
                       <button type="button" disabled={busy}
                         onClick={() => patch(item, { exercise_name: nextVariant(item) }, "حرکت عوض شد")}
-                        className="min-h-11 px-2.5 rounded-lg bg-zinc-800 text-zinc-200 text-[11px] inline-flex items-center gap-1">
+                        className="min-h-11 px-2.5 rounded-lg bg-zinc-800 text-zinc-200 text-[11px] inline-flex items-center gap-1 w-full justify-center whitespace-nowrap">
                         <Repeat className="w-3.5 h-3.5" /> جایگزین
                       </button>
                     )}
                     <button type="button" onClick={() => startEdit(item)}
-                      className="min-h-11 px-2.5 rounded-lg bg-zinc-800 text-zinc-200 text-[11px] inline-flex items-center gap-1">
+                      className="min-h-11 px-2.5 rounded-lg bg-zinc-800 text-zinc-200 text-[11px] inline-flex items-center gap-1 w-full justify-center whitespace-nowrap">
                       <Pencil className="w-3.5 h-3.5" /> ویرایش
                     </button>
                     {item.included ? (
@@ -184,18 +233,18 @@ export function GymWeeklyPlan({ onToast, onChanged }: { onToast: ToastFn; onChan
                         onClick={() => patch(item,
                           item.optional ? { included: false } : { status: item.status === "skipped" ? "planned" : "skipped" },
                           item.optional ? "از برنامه این هفته برداشته شد" : item.status === "skipped" ? "به برنامه برگشت" : "این هفته رد شد")}
-                        className="min-h-11 px-2.5 rounded-lg bg-zinc-800 text-zinc-300 text-[11px]">
+                        className="min-h-11 px-2.5 rounded-lg bg-zinc-800 text-zinc-300 text-[11px] w-full justify-center whitespace-nowrap">
                         {item.optional ? "برداشتن" : item.status === "skipped" ? "برگرداندن" : "رد کردن"}
                       </button>
                     ) : (
                       <button type="button" onClick={() => { setOptionalChoice(item); setAdjustSlot(adjustableLegItems(plan.items, item.id)[0]?.slot_key ?? ""); }}
-                        className="min-h-11 px-2.5 rounded-lg bg-amber-600/25 border border-amber-500/40 text-amber-200 text-[11px] font-bold">
+                        className="min-h-11 px-2.5 rounded-lg bg-amber-600/25 border border-amber-500/40 text-amber-200 text-[11px] font-bold w-full justify-center whitespace-nowrap">
                         اضافه کردن به این هفته
                       </button>
                     )}
                     <button type="button" disabled={busy} aria-label={`حذف ${item.exercise_name}`}
                       onClick={() => act(async () => { await api.del(`/api/gym/plan/item/${item.id}`); return {}; }, "حرکت حذف شد")}
-                      className="min-h-11 px-2.5 rounded-lg bg-rose-600/15 border border-rose-500/40 text-rose-300 text-[11px] inline-flex items-center gap-1">
+                      className="min-h-11 px-2.5 rounded-lg bg-rose-600/15 border border-rose-500/40 text-rose-300 text-[11px] inline-flex items-center gap-1 w-full justify-center whitespace-nowrap">
                       <Trash2 className="w-3.5 h-3.5" /> حذف
                     </button>
                   </div>
@@ -253,7 +302,7 @@ export function GymWeeklyPlan({ onToast, onChanged }: { onToast: ToastFn; onChan
                   </div>
                 )}
               </div>
-            ))}
+            ))}</>}
           </div>
         );
       })}
