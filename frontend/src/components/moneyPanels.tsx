@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ExternalLink, Pencil, Plus, Trash2, X } from "lucide-react";
+import { AlertTriangle, Pencil, Plus, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
 import { formatDateGregorian, formatMoney, formatNum, toLocalDateString } from "../lib/format";
 import { normalizeNumericText, optionalNumber, requiredNumber } from "../lib/numbers";
@@ -33,8 +33,6 @@ export function TradingInsights({ trades, stats, onToast, onChanged }: {
   const [cap, setCap] = useState("");
   const [account, setAccount] = useState("");
   const [newAccount, setNewAccount] = useState("");
-  const [shotFor, setShotFor] = useState<number | null>(null);
-  const [shotUrl, setShotUrl] = useState("");
   const [saving, setSaving] = useState(false);
   const [breakBy, setBreakBy] = useState<"strategy" | "symbol" | "timeframe" | "session" | "account">("strategy");
 
@@ -118,16 +116,6 @@ export function TradingInsights({ trades, stats, onToast, onChanged }: {
       setDefaults(await saveDefaults({ trading_accounts: [...new Set([...accounts, name])], trading_active_account: name }));
       setAccount(name); setNewAccount(""); onToast(`حساب «${name}» اضافه و فعال شد`);
     } catch (e) { onToast(e instanceof Error ? e.message : "خطا در افزودن حساب", true); }
-    finally { setSaving(false); }
-  }
-  async function saveScreenshot(t: Trade) {
-    const url = shotUrl.trim();
-    if (url && !/^https?:\/\//i.test(url)) return onToast("لینک اسکرین‌شات باید با http شروع شود", true);
-    setSaving(true);
-    try {
-      await api.patch(`/api/trading/trades/${t.id}`, { entry_screenshot_url: url });
-      onToast("لینک اسکرین‌شات ذخیره شد"); setShotFor(null); onChanged();
-    } catch (e) { onToast(e instanceof Error ? e.message : "خطا در ذخیره لینک", true); }
     finally { setSaving(false); }
   }
   async function saveWeeklyReview() {
@@ -220,7 +208,8 @@ export function TradingInsights({ trades, stats, onToast, onChanged }: {
         <SubmitButton variant="secondary" loading={saving} onClick={saveWeeklyReview}>ثبت مرور هفتگی در دفترچه</SubmitButton>
       </div>
       <div className="space-y-1.5 border-t border-zinc-800 pt-3">
-        <div className="text-xs font-semibold text-zinc-200">امتیاز و اسکرین‌شات پوزیشن‌های اخیر</div>
+        <div className="text-xs font-semibold text-zinc-200">امتیاز پوزیشن‌های اخیر</div>
+        <p className="text-[11px] text-zinc-400">اسکرین‌شات هر پوزیشن فقط داخل «جزئیات پوزیشن» همان کارت در ژورنال دیده و از ویرایش پوزیشن تغییر می‌کند.</p>
         {scoped.slice(0, 6).map((t) => {
           const score = tradeScore(t);
           return (
@@ -229,24 +218,6 @@ export function TradingInsights({ trades, stats, onToast, onChanged }: {
                 <span className="font-medium">{t.symbol} <span className="text-zinc-400">{t.side} • {formatDateGregorian(t.entry_local_date)}</span></span>
                 <span className="tabular-nums shrink-0">امتیاز: <b>{score === null ? "—" : `${score}/۱۰۰`}</b></span>
               </div>
-              <div className="flex gap-1.5">
-                {t.entry_screenshot_url ? (
-                  <a href={t.entry_screenshot_url} target="_blank" rel="noreferrer"
-                    className="flex-1 min-h-11 rounded-xl border border-sky-500/50 text-sky-200 inline-flex items-center justify-center gap-1 font-semibold">
-                    <ExternalLink className="w-4 h-4" /> دیدن اسکرین‌شات
-                  </a>
-                ) : null}
-                <button type="button" onClick={() => { setShotFor(shotFor === t.id ? null : t.id); setShotUrl(t.entry_screenshot_url || ""); }}
-                  className="flex-1 min-h-11 rounded-xl border border-zinc-700 text-zinc-200 font-semibold">
-                  {t.entry_screenshot_url ? "ویرایش لینک اسکرین‌شات" : "افزودن لینک اسکرین‌شات"}
-                </button>
-              </div>
-              {shotFor === t.id && (
-                <div className="flex gap-2">
-                  <input dir="ltr" inputMode="url" className="input-base flex-1 text-left" placeholder="https://…" value={shotUrl} onChange={(e) => setShotUrl(e.target.value)} aria-label="لینک اسکرین‌شات" />
-                  <button type="button" disabled={saving} onClick={() => saveScreenshot(t)} className="min-h-11 px-4 rounded-xl bg-indigo-600 text-white text-xs font-bold disabled:opacity-50 shrink-0">ذخیره</button>
-                </div>
-              )}
             </div>
           );
         })}

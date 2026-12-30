@@ -135,6 +135,14 @@ import {
   updateWorkout,
 } from "./routes/workout.ts";
 import {
+  addGymPlanItem,
+  deleteGymPlanItem,
+  doneGymPlanItem,
+  generateGymPlan,
+  getGymPlan,
+  patchGymPlanItem,
+} from "./routes/gymPlan.ts";
+import {
   aiAnalyzeRequestSchema,
   aiDataLevelSchema,
   deleteAiReport,
@@ -520,6 +528,26 @@ export default {
         if (workoutId) {
           if (method === "PATCH") return jsonResponse(await updateWorkout(request, env, workoutId, tz), cors);
           if (method === "DELETE") return jsonResponse(await deleteWorkout(env, workoutId), cors);
+        }
+
+        // --- Weekly gym plan (V1.2.2) ---
+        if (pathname === "/api/gym/plan" && method === "GET") {
+          return jsonResponse(await getGymPlan(request, env, tz), cors);
+        }
+        if (pathname === "/api/gym/plan/generate" && method === "POST") {
+          return jsonResponse(await generateGymPlan(request, env, tz), cors);
+        }
+        if (pathname === "/api/gym/plan/item" && method === "POST") {
+          return jsonResponse(await addGymPlanItem(request, env, tz), cors, 201);
+        }
+        const gymDoneId = matchId(pathname, /^\/api\/gym\/plan\/item\/(\d+)\/done$/);
+        if (gymDoneId && method === "POST") {
+          return jsonResponse(await doneGymPlanItem(request, env, gymDoneId, tz), cors);
+        }
+        const gymItemId = matchId(pathname, /^\/api\/gym\/plan\/item\/(\d+)$/);
+        if (gymItemId) {
+          if (method === "PATCH") return jsonResponse(await patchGymPlanItem(request, env, gymItemId), cors);
+          if (method === "DELETE") return jsonResponse(await deleteGymPlanItem(env, gymItemId), cors);
         }
 
         // --- Trading ---

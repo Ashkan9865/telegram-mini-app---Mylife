@@ -5,6 +5,9 @@ import type { SleepLog } from "../types";
 /**
  * Sleep journal form state + payload mapping (V1.1.8), pure and tested.
  * Empty string / null = not recorded; explicit "0" stays 0 ("none").
+ * V1.2.3: alcohol fields removed from form state and payload (any legacy
+ * alcohol data already stored is left untouched — it is simply no longer
+ * read into the form or sent back).
  */
 
 // --- Form state ---------------------------------------------------------
@@ -12,7 +15,6 @@ import type { SleepLog } from "../types";
 export interface SleepFactorState {
   bedtime: string;
   caffeineMg: string; caffeineLast: string;
-  alcoholUnits: string; alcoholLast: string;
   exerciseMinutes: string; exerciseLast: string; exerciseIntensity: number | null;
   napMinutes: string;
   stressScore: number | null; eveningMood: number | null;
@@ -23,7 +25,7 @@ export interface SleepFactorState {
   factorsNote: string;
 }
 export const emptySleepFactors = (): SleepFactorState => ({
-  bedtime: "", caffeineMg: "", caffeineLast: "", alcoholUnits: "", alcoholLast: "",
+  bedtime: "", caffeineMg: "", caffeineLast: "",
   exerciseMinutes: "", exerciseLast: "", exerciseIntensity: null, napMinutes: "",
   stressScore: null, eveningMood: null, screenMinutes: "", lastMeal: "", lastMealNote: "",
   medicationStatus: "", medications: [], medicationNote: "",
@@ -51,7 +53,6 @@ export function sleepFactorsFromLog(s: SleepLog): SleepFactorState {
   return {
     bedtime: dtLocal(s.bedtime_at),
     caffeineMg: numStr(s.caffeine_mg), caffeineLast: dtLocal(s.caffeine_last_at),
-    alcoholUnits: numStr(s.alcohol_units), alcoholLast: dtLocal(s.alcohol_last_at),
     exerciseMinutes: numStr(s.exercise_minutes), exerciseLast: dtLocal(s.exercise_last_at),
     exerciseIntensity: s.exercise_intensity_score ?? null,
     napMinutes: numStr(s.nap_minutes_daytime),
@@ -80,10 +81,16 @@ export function sleepMorningFromLog(s: SleepLog): SleepMorningState {
     motivation: s.motivation_score ?? null,
   };
 }
+// Compare only known fields, so legacy draft keys (e.g. removed alcohol
+// fields) never count as detail or leak back into a payload.
+const differsFromEmpty = <T extends object>(value: T, empty: T) =>
+  (Object.keys(empty) as (keyof T)[]).some(
+    (k) => JSON.stringify(value[k]) !== JSON.stringify(empty[k])
+  );
 export const hasFactorDetail = (f: SleepFactorState) =>
-  JSON.stringify(f) !== JSON.stringify(emptySleepFactors());
+  differsFromEmpty(f, emptySleepFactors());
 export const hasMorningDetail = (m: SleepMorningState) =>
-  JSON.stringify(m) !== JSON.stringify(emptySleepMorning());
+  differsFromEmpty(m, emptySleepMorning());
 
 type PayloadResult = { ok: true; payload: Record<string, unknown> } | { ok: false; error: string };
 
@@ -92,7 +99,6 @@ const isoOrNull = (local: string) => (local ? fromDatetimeLocal(local) : null);
 export function sleepFactorPayload(f: SleepFactorState): PayloadResult {
   const nums: [string, string, { min: number; integer?: boolean }][] = [
     ["caffeine_mg", f.caffeineMg, { min: 0 }],
-    ["alcohol_units", f.alcoholUnits, { min: 0 }],
     ["exercise_minutes", f.exerciseMinutes, { min: 0, integer: true }],
     ["nap_minutes_daytime", f.napMinutes, { min: 0, integer: true }],
     ["screen_minutes_before_bed", f.screenMinutes, { min: 0, integer: true }],
@@ -100,7 +106,6 @@ export function sleepFactorPayload(f: SleepFactorState): PayloadResult {
   const payload: Record<string, unknown> = {
     bedtime_at: isoOrNull(f.bedtime),
     caffeine_last_at: isoOrNull(f.caffeineLast),
-    alcohol_last_at: isoOrNull(f.alcoholLast),
     exercise_last_at: isoOrNull(f.exerciseLast),
     exercise_intensity_score: f.exerciseIntensity,
     stress_score: f.stressScore,
@@ -117,7 +122,7 @@ export function sleepFactorPayload(f: SleepFactorState): PayloadResult {
     factors_note: f.factorsNote.trim(),
   };
   const labels: Record<string, string> = {
-    caffeine_mg: "کافئین (میلی‌گرم)", alcohol_units: "الکل (واحد)",
+    caffeine_mg: "کافئین (میلی‌گرم)",
     exercise_minutes: "دقیقه ورزش", nap_minutes_daytime: "چرت روزانه (دقیقه)",
     screen_minutes_before_bed: "صفحه‌نمایش قبل تخت (دقیقه)",
   };

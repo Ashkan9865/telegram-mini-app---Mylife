@@ -1,13 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Sparkles, AlertTriangle, CheckCircle2, Trash2, Eye, ShieldCheck } from "lucide-react";
 import { api } from "../lib/api";
-import { formatDateShort, formatMoney, formatNum, formatTime } from "../lib/format";
+import { formatDateShort, formatMoney, formatNum, formatTime, toLocalDateString } from "../lib/format";
 import { BarChart, Sparkline, type ChartPoint } from "../components/charts";
 import { dayLabel, dayLabelGregorian, lastNDates, sum, tryGet } from "../lib/phase13";
 import { haptic } from "../lib/telegram";
 import { SectionTitle, SubmitButton } from "../components/ui";
 import { SleepAnalyticsPanel } from "../components/sleepJournal";
 import { EmotionInsightsPanel } from "../components/emotionInsights";
+import { FoodInsightsPanel } from "../components/healthPanels";
+import { TradingJournalPanel } from "../components/tradingJournal";
+import { FinanceInsights, FinanceMonthlyReport, TradingInsights } from "../components/moneyPanels";
+import { GymInsights } from "../components/activityGymPanels";
+import type { FinanceLog, Trade, WorkoutExercise, WorkoutSession } from "../types";
 
 type ToastFn = (msg: string, err?: boolean, undo?: () => void | Promise<void>) => void;
 
@@ -78,6 +83,52 @@ const LEVEL_PREVIEW: Record<1 | 2 | 3, { title: string; included: string[]; excl
 const dtLabel = (iso?: string | null) => (iso ? `${formatDateShort(iso)} • ${formatTime(iso)}` : "—");
 const dateOnlyLabel = (d?: string | null) => (d ? formatDateShort(d) : "—");
 
+/* ---- V1.2.3 part C: per-journal report pages ----
+ * Each journal (sleep/emotion/food/trading/finance/gym) is its own
+ * selectable section; cross-journal analysis (charts, AI, reports, daily
+ * digest) is a separate section. The shared range filter (selectedDays)
+ * drives the summary numbers below and the AI analysis. The existing
+ * panels take no range prop, so they keep their own internal range
+ * controls — that is stated in the UI rather than faked. */
+type ReportSection = "sleep" | "emotion" | "food" | "trading" | "finance" | "gym" | "cross";
+
+const REPORT_SECTIONS: { key: ReportSection; label: string }[] = [
+  { key: "sleep", label: "🌙 خواب" },
+  { key: "emotion", label: "💭 احساس" },
+  { key: "food", label: "🍽️ غذا" },
+  { key: "trading", label: "📈 ترید" },
+  { key: "finance", label: "💰 مالی" },
+  { key: "gym", label: "🏋️ باشگاه" },
+  { key: "cross", label: "🔀 بین‌ژورنالی" },
+];
+
+interface SectionSummary {
+  numbers: { label: string; value: string; hint?: string }[];
+  conclusion: string;
+}
+
+/** Foldable detail block; children mount only once opened (lazy panels). */
+function Fold({ title, defaultOpen = false, children }: {
+  title: string; defaultOpen?: boolean; children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [mounted, setMounted] = useState(defaultOpen);
+  return (
+    <div className="space-y-2">
+      <button type="button" aria-expanded={open}
+        onClick={() => { setOpen(!open); setMounted(true); }}
+        className="w-full min-h-11 rounded-2xl border border-zinc-700 bg-zinc-900/60 px-3.5 text-xs font-bold text-zinc-100 flex items-center justify-between gap-2">
+        <span>{title}</span>
+        <span aria-hidden="true" className="text-zinc-400">{open ? "▾ بستن" : "▸ باز کردن"}</span>
+      </button>
+      {open && mounted && children}
+    </div>
+  );
+}
+
+const numOrDash = (v: unknown, digits = 1) =>
+  typeof v === "number" && Number.isFinite(v) ? formatNum(v, digits) : "—";
+
 export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
   const [chartData, setChartData] = useState<{ sleep: ChartPoint[]; equity: ChartPoint[]; spending: ChartPoint[] } | null>(null);
   const [days, setDays] = useState<DigestDay[]>([]);
@@ -91,6 +142,51 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
   const [loadErrs, setLoadErrs] = useState<Record<string, string>>({});
   const [confirmDeleteReportId, setConfirmDeleteReportId] = useState<number | null>(null);
   const [showAllReports, setShowAllReports] = useState(false);
+  const [section, setSection] = useState<ReportSection>("sleep");
+  // Raw rows the existing trading/finance/gym panels need as props, plus the
+  // per-journal summary payloads; all scoped by the shared range filter.
+  const [trades, setTrades] = useState<Trade[]>([]);
+  const [tradeStats, setTradeStats] = useState<any>(null);
+  const [financeItems, setFinanceItems] = useState<FinanceLog[]>([]);
+  const [gymActive, setGymActive] = useState<WorkoutSession | null>(null);
+  const [gymExercises, setGymExercises] = useState<WorkoutExercise[]>([]);
+  const [gymHistory, setGymHistory] = useState<WorkoutSession[]>([]);
+  const [lists, setLists] = useState<Record<string, { id: number; value: string; label?: string }[]>>({});
+  const [journalData, setJournalData] = useState<{ sleep: any; emotion: any; food: any }>({
+    sleep: null, emotion: null, food: null,
+  });
+  const [summaryLoading, setSummaryLoading] = useState(true);
+  const [summaryTick, setSummaryTick] = useState(0);
+
+  useEffect(() => {
+    let live = true;
+    setSummaryLoading(true);
+    Promise.all([
+      tryGet<any>(`/api/sleep/analytics?days=${selectedDays}`),
+      tryGet<any>(`/api/emotion-journal/insights?days=${selectedDays}`),
+      tryGet<any>(`/api/meals/insights?days=${selectedDays}`),
+      tryGet<{ ok: true; items: Trade[] }>("/api/trading/trades?limit=200"),
+      tryGet<any>("/api/trading/stats"),
+      tryGet<{ ok: true; items: FinanceLog[] }>("/api/finance?range=all&limit=200"),
+      tryGet<{ ok: true; session: WorkoutSession | null; exercises: WorkoutExercise[] }>("/api/workout/active"),
+      tryGet<{ ok: true; items: WorkoutSession[] }>("/api/workouts?limit=200"),
+      tryGet<{ ok: true; lists: Record<string, { id: number; value: string; label?: string }[]> }>("/api/lists"),
+    ]).then(([sleep, emotion, food, tr, stats, fin, active, workouts, ls]) => {
+      if (!live) return;
+      setJournalData({ sleep, emotion, food });
+      setTrades(tr?.items ?? []);
+      setTradeStats(stats);
+      setFinanceItems(fin?.items ?? []);
+      setGymActive(active?.session ?? null);
+      setGymExercises(active?.exercises ?? []);
+      setGymHistory(workouts?.items ?? []);
+      setLists(ls?.lists ?? {});
+      setSummaryLoading(false);
+    });
+    return () => { live = false; };
+  }, [selectedDays, summaryTick]);
+
+  const reloadSummaries = useCallback(() => setSummaryTick((t) => t + 1), []);
 
   // AI data preview (required confirmation at level 3, summary at level 2)
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -248,6 +344,135 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
     };
   }, [days]);
 
+  /** 3 key numbers + one honest conclusion per section, from existing
+   *  endpoints only. Below each journal's own minimum sample the
+   *  conclusion says data is insufficient instead of inventing a pattern. */
+  const summaries = useMemo<Record<ReportSection, SectionSummary>>(() => {
+    const cutoff = toLocalDateString(new Date(Date.now() - (selectedDays - 1) * 86400000));
+    const inRange = (d?: string | null) => Boolean(d && d >= cutoff);
+    const capped = (n: number) => (n >= 200 ? " (بر اساس آخرین ۲۰۰ رکورد)" : "");
+
+    const sl = journalData.sleep;
+    const sleep: SectionSummary = {
+      numbers: [
+        { label: "میانگین مدت خواب", value: sl?.summary?.tst_minutes?.avg != null ? `${numOrDash(sl.summary.tst_minutes.avg / 60)} ساعت` : "—", hint: sl ? `${sl.nights_complete ?? 0} شب کامل` : undefined },
+        { label: "بازده خواب", value: sl?.summary?.efficiency_pct?.avg != null ? `${numOrDash(sl.summary.efficiency_pct.avg, 0)}٪` : "—" },
+        { label: "کیفیت کلی (از ۱۰)", value: numOrDash(sl?.summary?.quality_overall?.avg) },
+      ],
+      conclusion: !sl
+        ? "داده تحلیل خواب در دسترس نیست؛ نتیجه‌ای نمی‌شود گرفت."
+        : !sl.enough_data
+          ? `داده کافی نیست: ${sl.nights_complete ?? 0} شب کامل در این بازه ثبت شده و برای الگوی قابل اعتماد دست‌کم ۵ شب کامل لازم است.`
+          : `در ${sl.nights_complete} شب کامل، میانگین خواب ${numOrDash((sl.summary?.tst_minutes?.avg ?? 0) / 60)} ساعت با بازده ${numOrDash(sl.summary?.efficiency_pct?.avg, 0)}٪ بوده است.`,
+    };
+
+    const em = journalData.emotion;
+    const emotion: SectionSummary = {
+      numbers: [
+        { label: "ثبت‌ها", value: em?.summary ? String(em.summary.entries) : "—", hint: em?.summary ? `${em.summary.days_with_entries} روز از ${em.summary.days_in_range} روز` : undefined },
+        { label: "میانگین حال کلی (از ۵)", value: numOrDash(em?.summary?.mood?.avg, 2), hint: em?.summary ? `n=${em.summary.mood.n}` : undefined },
+        { label: "میانگین شدت احساس‌ها (از ۱۰)", value: numOrDash(em?.summary?.intensity?.avg), hint: em?.summary ? `n=${em.summary.intensity.n}` : undefined },
+      ],
+      conclusion: !em?.summary
+        ? "داده تحلیل احساس در دسترس نیست؛ نتیجه‌ای نمی‌شود گرفت."
+        : !em.enough_data
+          ? `داده کافی نیست: در این بازه ${em.summary.entries} ثبت داری و الگوها از ۵ جفت داده به بعد عدد می‌دهند.`
+          : `در این بازه ${em.summary.entries} ثبت در ${em.summary.days_with_entries} روز داری؛ میانگین حال کلی ${numOrDash(em.summary.mood.avg, 2)} از ۵ و میانگین شدت احساس‌ها ${numOrDash(em.summary.intensity.avg)} از ۱۰ است.`,
+    };
+
+    const fd = journalData.food;
+    const food: SectionSummary = {
+      numbers: [
+        { label: "میانگین کلی غذا (از ۱۰)", value: numOrDash(fd?.overall) },
+        { label: "ذهن‌آگاهی (از ۱۰)", value: numOrDash(fd?.indices?.mindfulness) },
+        { label: "وعده‌های بعد غذا", value: fd ? String(fd.post_meals ?? 0) : "—" },
+      ],
+      conclusion: !fd
+        ? "داده تحلیل غذا در دسترس نیست؛ نتیجه‌ای نمی‌شود گرفت."
+        : !fd.enough_data
+          ? `داده کافی نیست: ${fd.post_meals ?? 0} وعده بعد غذا در این بازه ثبت شده و برای الگوی قابل اعتماد حداقل ۵ وعده لازم است.`
+          : `میانگین کلی غذا ${numOrDash(fd.overall)} از ۱۰ است و ذهن‌آگاهی ${numOrDash(fd.indices?.mindfulness)} از ۱۰؛ این فقط الگو را نشان می‌دهد، نه موفقیت یا شکست.`,
+    };
+
+    const rangedTrades = trades.filter((t) => inRange(t.entry_local_date));
+    const closed = rangedTrades.filter((t) => t.status === "closed" || t.outcome === "win" || t.outcome === "loss");
+    const netPnl = sum(closed.map((t) => t.total_net_pnl_usdt ?? 0));
+    const winRate = closed.length ? (closed.filter((t) => t.total_net_pnl_usdt > 0).length / closed.length) * 100 : null;
+    const trading: SectionSummary = {
+      numbers: [
+        { label: "پوزیشن‌های بسته", value: String(closed.length), hint: `${rangedTrades.length} پوزیشن در بازه` },
+        { label: "PnL خالص", value: closed.length ? `${netPnl >= 0 ? "+" : ""}${formatNum(netPnl, 2)}$` : "—" },
+        { label: "نرخ برد", value: winRate === null ? "—" : `${formatNum(winRate, 0)}٪` },
+      ],
+      conclusion: closed.length < 5
+        ? `داده کافی نیست: فقط ${closed.length} پوزیشن بسته در این بازه داری و از روی کمتر از ۵ پوزیشن الگوی قابل اعتمادی درنمی‌آید${capped(trades.length)}.`
+        : `از ${closed.length} پوزیشن بسته، PnL خالص ${netPnl >= 0 ? "+" : ""}${formatNum(netPnl, 2)}$ با نرخ برد ${formatNum(winRate ?? 0, 0)}٪ بوده است${capped(trades.length)}.`,
+    };
+
+    const rangedFin = financeItems.filter((i) => inRange(i.local_date) && !i.is_transfer);
+    const irt = rangedFin.filter((i) => i.currency === "IRT");
+    const expense = sum(irt.filter((i) => i.kind === "expense").map((i) => i.amount));
+    const income = sum(irt.filter((i) => i.kind === "income").map((i) => i.amount));
+    const finance: SectionSummary = {
+      numbers: [
+        { label: "خرج (تومان)", value: irt.length ? formatMoney(expense, "IRT") : "—" },
+        { label: "درآمد (تومان)", value: irt.length ? formatMoney(income, "IRT") : "—" },
+        { label: "تراز خرج/درآمد", value: irt.length ? formatMoney(income - expense, "IRT") : "—", hint: `${rangedFin.length} تراکنش در بازه` },
+      ],
+      conclusion: irt.length === 0
+        ? "داده کافی نیست: در این بازه تراکنش تومانی ثبت نشده تا خرج و درآمد مقایسه شود."
+        : `در این بازه خرج تومانی ${formatMoney(expense, "IRT")} و درآمد ${formatMoney(income, "IRT")} بوده؛ تراز ${formatMoney(income - expense, "IRT")} است${capped(financeItems.length)}.`,
+    };
+
+    const rangedGym = gymHistory.filter((s) => inRange(s.local_date));
+    const gymVolume = sum(rangedGym.map((s) => s.total_volume_kg ?? 0));
+    const gymPerWeek = (rangedGym.length / selectedDays) * 7;
+    const gym: SectionSummary = {
+      numbers: [
+        { label: "جلسه‌های باشگاه", value: String(rangedGym.length) },
+        { label: "میانگین در هفته", value: formatNum(gymPerWeek, 1) },
+        { label: "حجم کل تمرین", value: gymVolume > 0 ? `${formatNum(gymVolume, 0)} kg` : "—" },
+      ],
+      conclusion: rangedGym.length < 3
+        ? `داده کافی نیست: فقط ${rangedGym.length} جلسه در این بازه ثبت شده و برای دیدن الگوی تمرین دست‌کم ۳ جلسه لازم است${capped(gymHistory.length)}.`
+        : `در این بازه ${rangedGym.length} جلسه تمرین داشتی، یعنی میانگین ${formatNum(gymPerWeek, 1)} جلسه در هفته${capped(gymHistory.length)}.`,
+    };
+
+    const cross: SectionSummary = {
+      numbers: [
+        { label: "روز دارای ثبت (۱۴ روز اخیر)", value: `${digestStats.withData} از ${digestStats.shown}` },
+        { label: "پوزیشن‌ها (۱۴ روز اخیر)", value: String(digestStats.trades) },
+        { label: "جلسه باشگاه (۱۴ روز اخیر)", value: String(digestStats.gym) },
+      ],
+      conclusion: latest
+        ? `آخرین گزارش بین‌ژورنالی: ${latest.headline}`
+        : "هنوز گزارش بین‌ژورنالی ساخته نشده؛ از بخش تحلیل هوشمند پایین همین صفحه می‌توانی اولین گزارش را بسازی.",
+    };
+
+    return { sleep, emotion, food, trading, finance, gym, cross };
+  }, [journalData, trades, financeItems, gymHistory, selectedDays, digestStats, latest]);
+
+  const summaryCard = (key: ReportSection) => {
+    const s = summaries[key];
+    return (
+      <div className="card p-4 space-y-3">
+        <div className="grid grid-cols-3 gap-2">
+          {s.numbers.map((n) => (
+            <div key={n.label} className="glass-row rounded-2xl p-2.5 text-center">
+              <div className="text-[11px] text-zinc-400">{n.label}</div>
+              <div className="text-sm font-bold tabular-nums mt-0.5 break-words">{summaryLoading ? "…" : n.value}</div>
+              {n.hint && <div className="text-[10px] text-zinc-500 tabular-nums">{n.hint}</div>}
+            </div>
+          ))}
+        </div>
+        <p className="text-xs text-zinc-200 leading-6">
+          <span className="font-bold text-indigo-300">نتیجه: </span>
+          {summaryLoading ? "در حال بارگذاری اعداد این بازه…" : s.conclusion}
+        </p>
+      </div>
+    );
+  };
+
   const errBanner = (key: string) =>
     loadErrs[key] ? (
       <div className="glass p-3.5 text-xs text-rose-200 flex items-center justify-between gap-2">
@@ -344,23 +569,133 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
   return (
     <div className="space-y-4">
       <h2 className="text-base font-extrabold">📊 گزارش‌ها</h2>
-      <div className="card p-4 space-y-3">
-        <SectionTitle>نمودارها</SectionTitle>
-        <div>
-          <div className="text-[11px] font-semibold text-zinc-400 mb-1">خواب (ساعت در شب)</div>
-          <BarChart points={chartData?.sleep ?? []} color="#38BDF8" format={(v) => `${formatNum(v, 1)}h`} />
+
+      {/* Shared range filter: drives summary numbers + AI analysis.
+          Existing panels take no range prop and keep their own internal
+          range controls, stated here instead of pretending otherwise. */}
+      <div className="card p-4 space-y-2">
+        <div className="text-[11px] font-semibold text-zinc-400">بازه گزارش (مشترک همه بخش‌ها)</div>
+        <div className="grid grid-cols-4 gap-1.5" role="group" aria-label="بازه گزارش">
+          {[7, 14, 30, 90].map((d) => (
+            <button key={d} type="button" aria-pressed={selectedDays === d}
+              onClick={() => setSelectedDays(d)}
+              className={`min-h-11 rounded-xl border text-xs font-bold transition ${
+                selectedDays === d
+                  ? "bg-indigo-600/25 border-indigo-500 text-indigo-100"
+                  : "bg-zinc-900 border-zinc-800 text-zinc-400"
+              }`}>
+              {d} روز
+            </button>
+          ))}
         </div>
-        <div>
-          <div className="text-[11px] font-semibold text-zinc-400 mb-1">روند موجودی/PnL تجمعی ترید ($)</div>
-          <Sparkline points={chartData?.equity ?? []} height={72} format={(v) => `${formatNum(v, 0)}$`} />
-        </div>
-        <div>
-          <div className="text-[11px] font-semibold text-zinc-400 mb-1">خرج روزانه (تومان)</div>
-          <BarChart points={chartData?.spending ?? []} color="#F59E0B" format={(v) => formatMoney(v, "IRT")} />
-        </div>
+        <p className="text-[11px] text-zinc-400 leading-5">
+          این بازه اعداد بالای هر بخش و تحلیل هوشمند بین‌ژورنالی را تعیین می‌کند.
+          پنل‌های جزئیات پایین هر بخش کنترل بازه داخلی خودشان را دارند (خواب و احساس: ۷/۳۰/۹۰ روز و بازه دلخواه؛ غذا: ۷/۳۰ روز؛ مالی: ماه شمسی).
+        </p>
       </div>
-      <SleepAnalyticsPanel onToast={onToast} />
-      <EmotionInsightsPanel onToast={onToast} full />
+
+      {/* Journal list: each journal is its own selectable report page;
+          cross-journal analysis is separate. */}
+      <nav className="grid grid-cols-3 min-[420px]:grid-cols-4 gap-1.5" aria-label="بخش‌های گزارش">
+        {REPORT_SECTIONS.map((s) => (
+          <button key={s.key} type="button" aria-pressed={section === s.key}
+            onClick={() => setSection(s.key)}
+            className={`min-h-11 rounded-xl border text-xs font-bold transition ${
+              section === s.key
+                ? "bg-indigo-600/25 border-indigo-500 text-indigo-100"
+                : "bg-zinc-900 border-zinc-800 text-zinc-300"
+            }`}>
+            {s.label}
+          </button>
+        ))}
+      </nav>
+
+      {summaryCard(section)}
+
+      {section === "sleep" && (
+        <>
+          <Fold title="جزئیات: تحلیل کامل ژورنال خواب" defaultOpen>
+            <SleepAnalyticsPanel onToast={onToast} />
+          </Fold>
+          <Fold title="نمودار: خواب (ساعت در شب)">
+            <div className="card p-4">
+              <BarChart points={chartData?.sleep ?? []} color="#38BDF8" format={(v) => `${formatNum(v, 1)}h`} />
+            </div>
+          </Fold>
+        </>
+      )}
+
+      {section === "emotion" && (
+        <Fold title="جزئیات: تحلیل کامل ژورنال احساسی" defaultOpen>
+          <EmotionInsightsPanel onToast={onToast} full />
+        </Fold>
+      )}
+
+      {section === "food" && (
+        <Fold title="جزئیات: تحلیل الگوی غذا" defaultOpen>
+          <FoodInsightsPanel />
+        </Fold>
+      )}
+
+      {section === "trading" && (
+        <>
+          <Fold title="جزئیات: عملکرد و شکست‌بندی ترید" defaultOpen>
+            <TradingInsights trades={trades} stats={tradeStats} onToast={onToast} onChanged={reloadSummaries} />
+          </Fold>
+          <Fold title="جزئیات: ژورنال ترید (استراتژی، انضباط، ریسک)">
+            <TradingJournalPanel onToast={onToast} />
+          </Fold>
+          <Fold title="نمودار: روند موجودی/PnL تجمعی ترید ($)">
+            <div className="card p-4">
+              <Sparkline points={chartData?.equity ?? []} height={72} format={(v) => `${formatNum(v, 0)}$`} />
+            </div>
+          </Fold>
+        </>
+      )}
+
+      {section === "finance" && (
+        <>
+          <Fold title="جزئیات: گزارش مالی ماهانه" defaultOpen>
+            <FinanceMonthlyReport items={financeItems} />
+          </Fold>
+          <Fold title="جزئیات: حساب‌ها، بودجه و هدف">
+            <FinanceInsights items={financeItems} onToast={onToast} onChanged={reloadSummaries} />
+          </Fold>
+          <Fold title="نمودار: خرج روزانه (تومان)">
+            <div className="card p-4">
+              <BarChart points={chartData?.spending ?? []} color="#F59E0B" format={(v) => formatMoney(v, "IRT")} />
+            </div>
+          </Fold>
+        </>
+      )}
+
+      {section === "gym" && (
+        <Fold title="جزئیات: ست‌به‌ست، رکورد و حجم عضلانی" defaultOpen>
+          <GymInsights active={gymActive} exercises={gymExercises} history={gymHistory}
+            lists={lists} onToast={onToast} onChanged={reloadSummaries} />
+        </Fold>
+      )}
+
+      {section === "cross" && (
+        <>
+          <Fold title="نمودارها (خواب، ترید، خرج)">
+            <div className="card p-4 space-y-3">
+              <SectionTitle>نمودارها</SectionTitle>
+              <div>
+                <div className="text-[11px] font-semibold text-zinc-400 mb-1">خواب (ساعت در شب)</div>
+                <BarChart points={chartData?.sleep ?? []} color="#38BDF8" format={(v) => `${formatNum(v, 1)}h`} />
+              </div>
+              <div>
+                <div className="text-[11px] font-semibold text-zinc-400 mb-1">روند موجودی/PnL تجمعی ترید ($)</div>
+                <Sparkline points={chartData?.equity ?? []} height={72} format={(v) => `${formatNum(v, 0)}$`} />
+              </div>
+              <div>
+                <div className="text-[11px] font-semibold text-zinc-400 mb-1">خرج روزانه (تومان)</div>
+                <BarChart points={chartData?.spending ?? []} color="#F59E0B" format={(v) => formatMoney(v, "IRT")} />
+              </div>
+            </div>
+          </Fold>
+          <Fold title="کشف الگوی هوشمند بین‌ژورنالی (AI)" defaultOpen>
       {/* Gemini AI Pattern-Mining Panel */}
       <div className="card p-4 space-y-3 border-indigo-500/30">
         <SectionTitle
@@ -508,6 +843,8 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         </SubmitButton>
       </div>
 
+          </Fold>
+          <Fold title="گزارش‌های AI ساخته‌شده" defaultOpen>
       {/* AI Reports */}
       {loading ? (
         <div className="space-y-2">{[1, 2].map((i) => <div key={i} className="skeleton h-32 rounded-3xl" />)}</div>
@@ -535,6 +872,8 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
         )
       )}
 
+          </Fold>
+          <Fold title="نمای روزانه داده (۱۴ روز اخیر)">
       {/* Daily Digest Preview */}
       <div className="space-y-2">
         <SectionTitle>نمای روزانه داده (۱۴ روز اخیر)</SectionTitle>
@@ -564,7 +903,9 @@ export function AnalyticsTab({ onToast }: { onToast: ToastFn }) {
           ))
         )}
       </div>
-
+          </Fold>
+        </>
+      )}
     </div>
   );
 }

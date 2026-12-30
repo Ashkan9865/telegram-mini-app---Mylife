@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { ChevronDown } from "lucide-react";
 import { api } from "../lib/api";
 import { SectionTitle, SuggestionInput } from "./ui";
 import {
@@ -29,6 +30,29 @@ type ToastFn = (msg: string, err?: boolean) => void;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
+
+/**
+ * V1.2.3 declutter: categorized foldable section. Children mount on first
+ * open and stay mounted (hidden) afterwards, preserving form state.
+ */
+function Fold({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  return (
+    <div className="card p-4 space-y-3">
+      <button type="button" aria-expanded={open}
+        onClick={() => { setMounted(true); setOpen(!open); }}
+        className="w-full min-h-11 flex items-center justify-between gap-2 text-right">
+        <span>
+          <span className="block text-sm font-bold text-zinc-100">{title}</span>
+          {hint && <span className="block text-[11px] text-zinc-400 mt-0.5">{hint}</span>}
+        </span>
+        <ChevronDown className={`w-5 h-5 shrink-0 text-zinc-400 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {mounted && <div hidden={!open} className="space-y-3">{children}</div>}
+    </div>
+  );
+}
 
 function LineChart({ title, values, color }: { title: string; values: number[]; color: string }) {
   const { points, min, max } = chartPoints(values, 320, 90);
@@ -206,8 +230,9 @@ export function TradingJournalPanel({ onToast }: { onToast: ToastFn }) {
 
   return (
     <div className="space-y-4">
+      <Fold title="تحلیل و گزارش‌ها" hint="عملکرد واقعی/بک‌تست، نمودارها، تفکیک‌ها و الگوها">
       <div className="card p-3.5 space-y-3">
-        <SectionTitle>ژورنال پیشرفته ترید (V1.2.0)</SectionTitle>
+        <SectionTitle>عملکرد و مقایسه واقعی / بک‌تست</SectionTitle>
         <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="حالت داده">
           {([["live", "معاملات واقعی"], ["backtest", "بک‌تست"], ["all", "همه"]] as const).map(([v, label]) => (
             <button key={v} type="button" aria-pressed={mode === v} onClick={() => setMode(v)}
@@ -331,6 +356,9 @@ export function TradingJournalPanel({ onToast }: { onToast: ToastFn }) {
         {patternBlock("تعداد معامله در روز", data.patterns?.tradesPerDay)}
       </div>
 
+      </Fold>
+
+      <Fold title="ریسک و سقف‌ها" hint="تنظیمات: سقف ضرر، ریسک هر معامله و وزن انضباط">
       <div className="card p-3.5 space-y-3">
         <SectionTitle>ریسک و سقف‌ها</SectionTitle>
         <div className="grid grid-cols-3 gap-1.5">
@@ -388,6 +416,9 @@ export function TradingJournalPanel({ onToast }: { onToast: ToastFn }) {
           }, "سقف‌های ریسک ذخیره شد")}>ذخیره سقف‌های ریسک</button>
       </div>
 
+      </Fold>
+
+      <Fold title="استراتژی‌ها و ستاپ‌ها" hint="تنظیمات: تعریف نسخه‌دار قوانین ورود، خروج و ریسک">
       <div className="card p-3.5 space-y-3">
         <SectionTitle>استراتژی‌ها و ستاپ‌ها (نسخه‌دار)</SectionTitle>
         {([["strategies", "استراتژی", strategies], ["setups", "ستاپ", setups]] as const).map(([kind, label, items]) => (
@@ -447,6 +478,9 @@ export function TradingJournalPanel({ onToast }: { onToast: ToastFn }) {
         )}
       </div>
 
+      </Fold>
+
+      <Fold title="ارزیابی اجرا و جزئیات هر معامله" hint="اسکرین‌شات‌ها فقط داخل جزئیات همان معامله دیده می‌شوند">
       <div className="card p-3.5 space-y-2">
         <SectionTitle>معاملات (برای ارزیابی اجرا و اسکرین‌شات انتخاب کن)</SectionTitle>
         {(data.trades ?? []).length === 0 ? <p className="text-[11px] text-zinc-500">معامله‌ای با این فیلتر نیست.</p> :
@@ -588,6 +622,9 @@ export function TradingJournalPanel({ onToast }: { onToast: ToastFn }) {
         </div>
       )}
 
+      </Fold>
+
+      <Fold title="ورود و خروج CSV" hint="وارد کردن معاملات و دانلود خروجی ژورنال">
       <div className="card p-3.5 space-y-3">
         <SectionTitle>ورود / خروج CSV</SectionTitle>
         <p className="text-[11px] text-zinc-400">
@@ -641,6 +678,7 @@ export function TradingJournalPanel({ onToast }: { onToast: ToastFn }) {
             URL.revokeObjectURL(url);
           }, "خروجی CSV دانلود شد")}>دانلود خروجی CSV ژورنال</button>
       </div>
+      </Fold>
     </div>
   );
 }

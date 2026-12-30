@@ -1,13 +1,13 @@
 {
   "name": "life-tracker-backend",
-  "version": "1.2.1",
+  "version": "1.2.3",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/core.test.ts tests/integration.test.ts tests/phase13.test.ts tests/phase15.test.ts tests/phase16.test.ts tests/phase17.test.ts tests/v1_1_8.test.ts tests/v1_1_9.test.ts tests/v1_2_0_trading.test.ts tests/v1_2_0_finance.test.ts",
+    "test": "node --test tests/core.test.ts tests/integration.test.ts tests/phase13.test.ts tests/phase15.test.ts tests/phase16.test.ts tests/phase17.test.ts tests/v1_1_8.test.ts tests/v1_1_9.test.ts tests/v1_2_0_trading.test.ts tests/v1_2_0_finance.test.ts tests/v1_2_2.test.ts",
     "db:local": "wrangler d1 execute life_tracker_db --local --file=./schema.sql",
     "db:remote": "wrangler d1 execute life_tracker_db --remote --file=./schema.sql"
   },

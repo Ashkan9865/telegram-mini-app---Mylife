@@ -407,7 +407,7 @@ test("food insights direction: sleep of morning D pairs with meals of day D", as
   const env = makeEnv();
   // Isolated days 3 apart: only same-day pairing can produce pairs.
   for (let i = 0; i < 6; i++) {
-    const d = new Date(Date.now() - i * 3 * 86400000);
+    const d = new Date(Date.now() - (1 + i * 3) * 86400000); // start yesterday: fixed clock times must not be future
     const date = d.toISOString().slice(0, 10);
     const sleep = await api(env, "POST", "/api/sleep", {
       type: "post_sleep", pair_id: `fd${i}`,

@@ -170,12 +170,15 @@ export function ChipMultiSelect({
 }
 
 /**
- * Compact suggestion input (phase 7): preset chips no longer sit on the
- * form permanently. They appear small, right under the field, only while
- * the field is focused / being typed in, filtered by the typed text, and
- * disappear on blur or after picking one. Typing a custom value always
- * works. If the current value exactly matches a preset, refocusing shows
- * the other presets so the user can still browse/switch.
+ * Compact suggestion input (V1.2.3): preset chips never sit on the form
+ * permanently, but they DO appear small, right under the field, as soon
+ * as it is focused — even while still empty (e.g. post-sleep «آرام» is
+ * tappable without first typing «آ»). Typing filters them; blur hides
+ * them. Typing a custom value always works: in multi-value fields
+ * (`onAddCustom`) a typed value that is not in the list gets an
+ * «افزودن …» button, and the list stays open after each pick so several
+ * values can be added in a row. If the current value exactly matches a
+ * preset, refocusing shows the other presets to browse/switch.
  */
 export function SuggestionInput({
   value,
@@ -183,14 +186,19 @@ export function SuggestionInput({
   suggestions,
   placeholder,
   ariaLabel,
-  onlyWhileTyping = false,
+  onAddCustom,
 }: {
   value: string;
   onChange: (v: string) => void;
   suggestions: { value: string; label?: string }[];
   placeholder?: string;
   ariaLabel?: string;
-  /** Phase 16: hide the ready-made list until the user actually types. */
+  /** Multi-value fields: adds the typed custom value to the selection. */
+  onAddCustom?: (v: string) => void;
+  /**
+   * @deprecated V1.2.3: suggestions now show on focus even when empty,
+   * app-wide. Accepted (and ignored) so older call sites keep compiling.
+   */
   onlyWhileTyping?: boolean;
 }) {
   const [open, setOpen] = React.useState(false);
@@ -198,10 +206,14 @@ export function SuggestionInput({
     t.trim().toLowerCase().replace(/\u064a/g, "\u06cc").replace(/\u0643/g, "\u06a9").replace(/[\u200c\s]+/g, " ");
   const q = norm(value);
   const exact = suggestions.some((x) => norm(x.value) === q && q !== "");
+  const inList = q !== "" && suggestions.some(
+    (x) => norm(x.value) === q || norm(x.label || x.value) === q
+  );
   const visible = suggestions
     .filter((x) => norm(x.value) !== q)
     .filter((x) => q === "" || exact || norm(x.label || x.value).includes(q) || norm(x.value).includes(q))
     .slice(0, 12);
+  const showCustomAdd = Boolean(onAddCustom) && value.trim() !== "" && !inList;
   return (
     <div>
       <input
@@ -213,7 +225,7 @@ export function SuggestionInput({
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
       />
-      {open && (!onlyWhileTyping || q !== "") && visible.length > 0 && (
+      {open && (visible.length > 0 || showCustomAdd) && (
         <div className="flex flex-wrap gap-1.5 pt-1.5" role="listbox" aria-label={ariaLabel}>
           {visible.map((x) => (
             <button
@@ -222,12 +234,27 @@ export function SuggestionInput({
               role="option"
               aria-selected={value === x.value}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => { haptic("select"); onChange(x.value); setOpen(false); }}
-              className="min-h-11 px-3.5 rounded-full text-xs font-medium border border-indigo-500/40 bg-indigo-600/15 text-indigo-100"
+              onClick={() => {
+                haptic("select");
+                onChange(x.value);
+                // Multi-value: stay open (still focused) for the next pick.
+                if (!onAddCustom) setOpen(false);
+              }}
+              className="min-h-11 px-3 rounded-full text-xs font-medium border border-indigo-500/40 bg-indigo-600/15 text-indigo-100"
             >
               {x.label || x.value}
             </button>
           ))}
+          {showCustomAdd && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { haptic("select"); onAddCustom!(value.trim()); }}
+              className="min-h-11 px-3 rounded-full text-xs font-semibold border border-dashed border-indigo-400/70 bg-indigo-600/25 text-indigo-50"
+            >
+              افزودن «{value.trim()}»
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -599,7 +626,12 @@ export function Slider10({ label, value, onChange, lowLabel, highLabel, min = 0 
   );
 }
 
-/** Multi-value typing input: suggestions only while typing (standing rule). */
+/**
+ * Multi-value typing input (V1.2.3): compact suggestions appear on focus
+ * even while empty, filter as you type, and vanish on blur; a typed
+ * value outside the list gets an «افزودن …» button. Selected values stay
+ * visible as removable chips (those are the selection, not suggestions).
+ */
 export function TypingMultiInput({ label, selected, onChange, suggestions, placeholder }: {
   label: string; selected: string[]; onChange: (v: string[]) => void;
   suggestions: string[]; placeholder?: string;
@@ -623,15 +655,10 @@ export function TypingMultiInput({ label, selected, onChange, suggestions, place
           ))}
         </div>
       )}
-      <SuggestionInput ariaLabel={label} placeholder={placeholder || "تایپ کن"} onlyWhileTyping value={draft}
+      <SuggestionInput ariaLabel={label} placeholder={placeholder || "تایپ کن"} value={draft}
+        onAddCustom={add}
         onChange={(v) => { if (suggestions.includes(v)) add(v); else setDraft(v); }}
         suggestions={suggestions.filter((s) => !selected.includes(s)).map((s) => ({ value: s }))} />
-      {draft.trim() && (
-        <button type="button" onClick={() => add(draft)}
-          className="min-h-11 px-3.5 rounded-xl text-xs font-semibold border border-indigo-500/40 bg-indigo-600/15 text-indigo-100">
-          افزودن «{draft.trim()}»
-        </button>
-      )}
     </div>
   );
 }

@@ -171,11 +171,20 @@ export function ActivityPanel({ activities, suggestions, onToast, onChanged }: {
   );
 }
 
-/** Gym: last-time, set-by-set entry, PR/e1RM, rest timer, muscle volume. */
-export function GymInsights({ active, exercises, history, lists, onToast, onChanged }: {
+/**
+ * Gym: last-time, set-by-set entry, PR/e1RM, rest timer, muscle volume.
+ * V1.2.3 declutter sections:
+ *  - "session": set-by-set entry + rest timer only (inside the active session)
+ *  - "reports": last-time/PR/e1RM records + muscle-volume chart (folded reports)
+ *  - "all" (default): everything, as before.
+ */
+export function GymInsights({ active, exercises, history, lists, onToast, onChanged, section = "all" }: {
   active: WorkoutSession | null; exercises: WorkoutExercise[]; history: WorkoutSession[];
   lists: Record<string, { id: number; value: string; label?: string }[]>; onToast: Toast; onChanged: () => void;
+  section?: "session" | "reports" | "all";
 }) {
+  const showSets = section !== "reports";
+  const showRecords = section !== "session";
   const [past, setPast] = useState<WorkoutExercise[]>([]);
   const [name, setName] = useState("");
   const [rows, setRows] = useState<{ reps: string; weight: string; rpe: string }[]>([{ reps: "", weight: "", rpe: "" }]);
@@ -259,9 +268,9 @@ export function GymInsights({ active, exercises, history, lists, onToast, onChan
     .flatMap((k) => (lists[k] ?? []).map((x) => ({ value: x.value, label: x.label })));
   return (
     <div className="card p-4 space-y-3">
-      <SectionTitle>ست‌به‌ست، رکورد و استراحت</SectionTitle>
+      <SectionTitle>{section === "reports" ? "رکوردها و حجم عضلانی" : section === "session" ? "ست‌به‌ست و تایمر استراحت" : "ست‌به‌ست، رکورد و استراحت"}</SectionTitle>
       <Field label="حرکت"><SuggestionInput ariaLabel="حرکت ست‌به‌ست" placeholder="نام حرکت" value={name} onChange={setName} suggestions={suggestions} /></Field>
-      {name.trim() && (
+      {showRecords && name.trim() && (
         <div className="grid grid-cols-3 gap-2 text-center text-xs">
           <div className="glass-row rounded-2xl p-2.5"><div className="text-[11px] text-zinc-400">آخرین بار</div>
             <div dir="ltr" className="font-bold tabular-nums">{lastTime ? `${lastTime.sets}×${lastTime.reps} @ ${formatNum(lastTime.weight)}kg` : "—"}</div></div>
@@ -271,7 +280,8 @@ export function GymInsights({ active, exercises, history, lists, onToast, onChan
             <div dir="ltr" className="font-bold tabular-nums">{bestE1rm === null ? "—" : `${formatNum(bestE1rm, 1)}kg`}</div></div>
         </div>
       )}
-      {name.trim() && !past.length && <p className="text-[11px] text-zinc-400">تاریخچه حرکت‌ها از سرور نیامد؛ رکورد فقط از جلسه فعلی حساب می‌شود.</p>}
+      {showRecords && name.trim() && !past.length && <p className="text-[11px] text-zinc-400">تاریخچه حرکت‌ها از سرور نیامد؛ رکورد فقط از جلسه فعلی حساب می‌شود.</p>}
+      {showSets && (<>
       <div className="space-y-2">
         {rows.map((r, i) => (
           <div key={i} className="grid grid-cols-[auto_1fr_1fr_1fr_auto] gap-1.5 items-end">
@@ -304,7 +314,8 @@ export function GymInsights({ active, exercises, history, lists, onToast, onChan
             className="min-h-11 px-3.5 rounded-xl border border-rose-500/50 text-rose-200 text-xs font-semibold">توقف استراحت</button>}
         </div>
       </div>
-      {muscleVolume.length > 0 && (
+      </>)}
+      {showRecords && muscleVolume.length > 0 && (
         <div className="space-y-1 border-t border-zinc-800 pt-3">
           <div className="text-[11px] font-semibold text-zinc-400">حجم عضلانی (ست×تکرار×وزنه)</div>
           {muscleVolume.map(([g, v]) => (
