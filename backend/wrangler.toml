@@ -46,3 +46,4 @@ GEMINI_MODEL = "gemini-3.8-flash"
 # - GDRIVE_BACKUP_SECRET
 # - GEMINI_API_KEY (optional, reserved for future AI analysis phase)
 # - MUSE_API_TOKEN (optional, >=32 chars; enables /api/muse/*, see MUSE-API.md)
+# - PICKLE_MCP_TOKEN (optional, >=32 chars; enables POST /mcp, see PICKLE-MCP.md)
