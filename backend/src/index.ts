@@ -69,6 +69,7 @@ import {
   stopActivityTimer,
 } from "./routes/phase13.ts";
 import { handleMuseRequest } from "./routes/muse.ts";
+import { handlePickleMcpRequest } from "./routes/pickleMcp.ts";
 import { createMeal, deleteMeal, getMealInsights, listMeals, updateMeal } from "./routes/meals.ts";
 import {
   createEmotionJournal,
@@ -174,12 +175,18 @@ export default {
 
     // Public health check (no sensitive data)
     if (pathname === "/health" && method === "GET") {
-      return jsonResponse({ ok: true, service: "life-tracker-api", version: "1.2.0", previous_version: "1.1.9" }, cors);
+      return jsonResponse({ ok: true, service: "life-tracker-api", version: "1.2.5", previous_version: "1.2.4" }, cors);
     }
 
     // Telegram Bot Webhook (protected by X-Telegram-Bot-Api-Secret-Token + user allowlist)
     if (pathname === "/bot" && method === "POST") {
       return handleBotWebhook(request, env, ctx);
+    }
+
+    // Pickle MCP server (V1.2.5): own PICKLE_MCP_TOKEN auth, broad
+    // read/write/delete tools. Must run BEFORE Telegram initData auth.
+    if (pathname === "/mcp" || pathname === "/mcp/") {
+      return handlePickleMcpRequest(request, env, ctx);
     }
 
     // Muse API (phase 9): own MUSE_API_TOKEN auth, least-privilege surface.

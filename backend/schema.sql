@@ -835,3 +835,17 @@ CREATE TABLE IF NOT EXISTS gym_plan_items (
 CREATE INDEX IF NOT EXISTS idx_gym_plan_items_plan ON gym_plan_items(plan_id, day_key, order_index);
 INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
   ('0017_v1_2_2_gym_weekly_plan', datetime('now'));
+
+-- V1.2.5 Pickle MCP audit log (parity with migration 0018).
+CREATE TABLE IF NOT EXISTS pickle_mcp_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool TEXT NOT NULL,
+  table_name TEXT,
+  record_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('ok', 'error')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pickle_mcp_log_created
+  ON pickle_mcp_log(created_at DESC, id DESC);
+INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES
+  ('0018_v1_2_5_pickle_mcp', datetime('now'));
